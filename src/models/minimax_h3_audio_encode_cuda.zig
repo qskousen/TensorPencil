@@ -161,8 +161,8 @@ pub const Session = struct {
 
         const h = &enc.head;
         const din = h.in_dim;
-        return .{
-            .arena = arena,
+        var out: Session = .{
+            .arena = undefined,
             .conv_in = try devConv(a, enc.conv_in),
             .stages = stages,
             .act_out = enc.act_out,
@@ -191,6 +191,9 @@ pub const Session = struct {
             },
             .mean_proj = try devConv(a, enc.mean_proj),
         };
+        // Last: a copy taken before the fields above allocate misses their chunks.
+        out.arena = arena;
+        return out;
     }
 };
 

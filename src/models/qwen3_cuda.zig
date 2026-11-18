@@ -514,8 +514,10 @@ pub const CudaLM = struct {
         // capacity is baked into the layout, so tree sessions stay fixed.
         std.debug.assert(self.capacity == self.max_capacity);
         const kv_bytes = (self.capacity + spec_limits.max_tree_nodes) * c.kvDim() * 4;
-        var nk: [qwen3.Config.max_layers]Growable = undefined;
-        var nv: [qwen3.Config.max_layers]Growable = undefined;
+        // Empty past `n_layers`, not undefined: these become the live arrays, and
+        // `seqFree` destroys every entry.
+        var nk: [qwen3.Config.max_layers]Growable = @splat(.{});
+        var nv: [qwen3.Config.max_layers]Growable = @splat(.{});
         var created: usize = 0;
         errdefer for (0..created) |i| {
             be.growableDestroy(if (i < c.n_layers) &nk[i] else &nv[i - c.n_layers]);

@@ -159,8 +159,8 @@ pub const Vit = struct {
         const post_ln_b = try loader.vector(alloc, store, "v.post_ln.bias", cfg.dim);
         const mm0_b = try loader.vector(alloc, store, "mm.0.bias", merged_dim);
         const mm2_b = try loader.vector(alloc, store, "mm.2.bias", cfg.proj_dim);
-        return .{
-            .arena = arena,
+        var out: Vit = .{
+            .arena = undefined,
             .cfg = cfg,
             .patch_w = patch_w,
             .patch_b = patch_b,
@@ -173,6 +173,9 @@ pub const Vit = struct {
             .mm2 = try loader.matrix(store, "mm.2.weight", cfg.proj_dim, merged_dim),
             .mm2_b = mm2_b,
         };
+        // Last: a copy taken before the fields above allocate misses their chunks.
+        out.arena = arena;
+        return out;
     }
 
     pub fn deinit(self: *Vit) void {

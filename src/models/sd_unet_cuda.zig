@@ -162,7 +162,7 @@ pub const Session = struct {
         @memset(zeros, 0);
 
         var self: Session = .{
-            .arena = arena,
+            .arena = undefined,
             .ctx_seq = ctx_seq,
             .adm = adm,
             .proj_host = proj_host,
@@ -174,13 +174,15 @@ pub const Session = struct {
             .lora = u.lora,
             .plan = try planFor(be, u),
         };
+        // Last: a copy taken before the fields above allocate misses their chunks.
+        self.arena = arena;
 
         // The context is a GEMM source like any other, so it is stored at the
         // activation stream's width. Converted once per image on the host: it is
         // 77 rows, against a forward that reads it 32 times.
         const sdt = streamDt(be, u);
         if (sdt != .f32) {
-            const half = try alloc.alloc(u16, context.len);
+            const half = try self.arena.allocator().alloc(u16, context.len);
             for (context, half) |v, *o| o.* = if (sdt == .f16) @bitCast(@as(f16, @floatCast(v))) else tp_core.dtype.f32ToBf16(v);
             try be.ensureDeviceBuffer(&self.ctx_d, half.len * 2);
             try be.tensorUpload(self.ctx_d, std.mem.sliceAsBytes(half));

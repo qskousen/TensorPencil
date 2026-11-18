@@ -215,8 +215,8 @@ pub const Model = struct {
             if (vit.?.cfg.proj_dim != hidden) return error.ShapeMismatch;
         }
         errdefer if (vit) |*v| v.deinit();
-        return .{
-            .arena = arena,
+        var out: Model = .{
+            .arena = undefined,
             .st = st,
             .embed_w = try loader.matrix(store, "language_model.embed_tokens.weight", vocab, hidden),
             .ple_model_proj = try loader.matrix(store, "language_model.ple.per_layer_model_projection.weight", n_layers * ple_dim, hidden),
@@ -226,6 +226,9 @@ pub const Model = struct {
             .out_proj = try loader.matrix(store, "language_model.embedding_projection.weight", embed_dim, hidden),
             .vit = vit,
         };
+        // Last: a copy taken before the fields above allocate misses their chunks.
+        out.arena = arena;
+        return out;
     }
 
     pub fn deinit(self: *Model) void {

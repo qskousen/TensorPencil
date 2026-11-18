@@ -492,8 +492,8 @@ pub const DiT = struct {
         var final_linear = try l.mat("final_layer.linear.weight", .{}, cfg.outPatchDim(), cfg.dim);
         final_linear = try ops.matmul.materializeF32(alloc, final_linear);
 
-        return .{
-            .arena = arena,
+        var out: DiT = .{
+            .arena = undefined,
             .cfg = cfg,
             .x_embedder = x_embedder,
             .t_linear1 = try l.mat("t_embedder.1.linear_1.weight", .{}, cfg.dim, cfg.dim),
@@ -517,6 +517,9 @@ pub const DiT = struct {
                 .norm = try l.vec("llm_adapter.norm.weight", .{}, ac.dim),
             },
         };
+        // Last: a copy taken before the fields above allocate misses their chunks.
+        out.arena = arena;
+        return out;
     }
 
     pub fn deinit(self: *DiT) void {

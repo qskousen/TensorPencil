@@ -253,8 +253,8 @@ pub const DiT = struct {
         var final_linear = try l.linear("final_layer.linear", cfg.patchDim(), cfg.dim, true);
         final_linear.w = try ops.matmul.materializeF32(alloc, final_linear.w);
 
-        return .{
-            .arena = arena,
+        var out: DiT = .{
+            .arena = undefined,
             .cfg = cfg,
             .x_embedder = x_embedder,
             .x_pad_token = try l.vec("x_pad_token", .{}, cfg.dim),
@@ -273,6 +273,9 @@ pub const DiT = struct {
             .final_ada = try l.linear("final_layer.adaLN_modulation.1", cfg.dim, cfg.mod_dim, true),
             .final_linear = final_linear,
         };
+        // Last: a copy taken before the fields above allocate misses their chunks.
+        out.arena = arena;
+        return out;
     }
 
     pub fn deinit(self: *DiT) void {

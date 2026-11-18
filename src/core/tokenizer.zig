@@ -480,7 +480,7 @@ pub const Tokenizer = struct {
         }
 
         var t: Tokenizer = .{
-            .arena = arena,
+            .arena = undefined,
             .id_to_bytes = id_to_bytes,
             .byte_id = byte_id,
             .merges = merges,
@@ -488,6 +488,8 @@ pub const Tokenizer = struct {
             .newline = byte_id['\n'],
             .pretok = pretok,
         };
+        // Last: a copy taken before the fields above allocate misses their chunks.
+        t.arena = arena;
         const eos: ?u32 = if (g.getUint("tokenizer.ggml.eos_token_id")) |e| @intCast(e) else null;
         t.turn_end = findSpecial(t.specials, "<|im_end|>") orelse
             findSpecial(t.specials, "<|ifm|im_end|>") orelse eos orelse return error.MissingTokenizer;
@@ -564,7 +566,7 @@ pub const Tokenizer = struct {
         }
 
         var t: Tokenizer = .{
-            .arena = arena,
+            .arena = undefined,
             .id_to_bytes = id_to_bytes,
             .byte_id = @splat(0), // unused for SPM
             .merges = .empty,
@@ -576,6 +578,8 @@ pub const Tokenizer = struct {
             .spm_unk = unk,
             .add_space_prefix = g.getBool("tokenizer.ggml.add_space_prefix") orelse true,
         };
+        // Last: a copy taken before the fields above allocate misses their chunks.
+        t.arena = arena;
         const eos: ?u32 = if (g.getUint("tokenizer.ggml.eos_token_id")) |e| @intCast(e) else null;
         t.turn_end = findSpecial(t.specials, "<end_of_turn>") orelse eos orelse return error.MissingTokenizer;
         t.eos = eos;
@@ -669,7 +673,7 @@ pub const Tokenizer = struct {
         }
 
         var t: Tokenizer = .{
-            .arena = arena,
+            .arena = undefined,
             .id_to_bytes = id_to_bytes,
             .byte_id = @splat(0), // unused for gemma4
             .merges = .empty,
@@ -680,6 +684,8 @@ pub const Tokenizer = struct {
             .spm_unk = unk,
             .gemma4_ranks = ranks,
         };
+        // Last: a copy taken before the fields above allocate misses their chunks.
+        t.arena = arena;
         const eos: ?u32 = if (g.getUint("tokenizer.ggml.eos_token_id")) |e| @intCast(e) else null;
         // Gemma 4 turn markers: <|turn> (open) / <turn|> (close); the model
         // stops on the closing marker or eos.
@@ -853,7 +859,7 @@ pub const Tokenizer = struct {
         }
 
         var t: Tokenizer = .{
-            .arena = arena,
+            .arena = undefined,
             .id_to_bytes = id_to_bytes,
             .byte_id = @splat(0), // unused for gemma4
             .merges = .empty,
@@ -864,6 +870,8 @@ pub const Tokenizer = struct {
             .spm_unk = unk,
             .gemma4_ranks = ranks,
         };
+        // Last: a copy taken before the fields above allocate misses their chunks.
+        t.arena = arena;
         // Best-effort template/stop ids; embedding callers add their own frame.
         t.turn_end = findSpecial(t.specials, "<end_of_turn>") orelse
             findSpecial(t.specials, "<eos>") orelse unk;
@@ -970,7 +978,7 @@ pub const Tokenizer = struct {
         }) else 3;
 
         var t: Tokenizer = .{
-            .arena = arena,
+            .arena = undefined,
             .id_to_bytes = id_to_bytes,
             .byte_id = @splat(0), // unused for unigram
             .merges = .empty,
@@ -981,6 +989,8 @@ pub const Tokenizer = struct {
             .spm_unk = unk,
             .unigram_max_piece = max_piece,
         };
+        // Last: a copy taken before the fields above allocate misses their chunks.
+        t.arena = arena;
         t.turn_end = findSpecial(t.specials, "</s>") orelse text_id.get("</s>") orelse unk;
         t.pad = findSpecial(t.specials, "<pad>") orelse text_id.get("<pad>") orelse t.turn_end;
         t.newline = text_id.get("\n") orelse 0;

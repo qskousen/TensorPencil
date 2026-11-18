@@ -215,10 +215,13 @@ fn syntheticDecoder(gpa: std.mem.Allocator) !taehv.Decoder {
         tg.b = tg.b[0..s.n];
         stage.* = .{ .mb = mb, .tgrow = tg, .sc = try mkConv(a, rand, s.n, s.sc_co, 3), .n = s.n };
     }
-    return .{
-        .arena = arena,
+    var out: taehv.Decoder = .{
+        .arena = undefined,
         .conv_in = conv_in,
         .stages = stages,
         .head_conv = try mkConv(a, rand, 64, 3, 3),
     };
+    // Last: a copy taken before the fields above allocate misses their chunks.
+    out.arena = arena;
+    return out;
 }

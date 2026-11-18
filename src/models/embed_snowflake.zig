@@ -440,6 +440,8 @@ test "snowflake embedBatch matches per-item" {
         .emb_ln_b = try vecf(a, r, cfg.hidden, 0),
         .layers = layers,
     };
+    // Last: a copy taken before the fields above allocate misses their chunks.
+    model.arena = undefined;
 
     // Ragged batch: three items of different lengths.
     const item0 = [_]u32{ 0, 5, 9, 2 };

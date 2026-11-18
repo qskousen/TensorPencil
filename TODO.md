@@ -204,10 +204,6 @@
   CUDA-only and the CLI arms no cancel), but any CPU-backed frontend needs it
 - even a tiny bit of offloading of gemma4 31b is extremely slow
 - diffusion model weights are "bouncing" during steps, vram-wise
-- sdxl `perfectdeliberate_v10` renders SOLID WHITE at 1024^2 on the `cuda` backend and
-  correctly on `zig-cuda`; `blackMAGICXL_v145` is fine on both. One arm AND one file, so
-  an interaction, and white with no error is the f16 overflow signature. Next probe is
-  `sd_vae.Config.act_f16` off for this file, plus a non-finite check on the residual
 - cond noise: a trajectory axis (noise varying over the denoising steps; high sigma sets
   composition, low sigma texture). Needs a per-step re-upload on each device session
   (5 families x 2 backends), or `Cond.Schedule` with K buckets at K sessions' worth of
@@ -496,9 +492,6 @@
   EmbeddingGemma 300M's device time (8.6 ms a layer on the 3090, ~0.5 TFLOPS) and a batch
   of 8 is slower per item than one. A tiled encoder kernel (key blocks in shared memory,
   per-row `[start, end)` bounds kept) on both arms is the lever.
-- `anima.zig`'s "the Anima adapter and DiT match ComfyUI on a real checkpoint" leaks one
-  1,647,358-byte allocation (no stack trace) at HEAD too, which fails the `-Dintegration`
-  step with every test green. Not yet traced.
 - LiveGrid, a tp-gui mode for seeing how parameters change a model's output: one prompt,
   N axes, a render per cell, the grid filling in live as cells finish. A1111's X/Y/Z plot
   is the prior art; this one is N-dimensional, live, and can grow after it is made.

@@ -128,8 +128,8 @@ pub const Session = struct {
             dst.space_stride = cfg.space_down[i];
         }
 
-        return .{
-            .arena = arena,
+        var out: Session = .{
+            .arena = undefined,
             .conv_in = try devConv(a, enc.conv_in),
             .levels = levels,
             .norm_out = try catNorm(a, enc.norm_out_w, enc.norm_out_b),
@@ -138,6 +138,9 @@ pub const Session = struct {
             .groups = cfg.norm_groups,
             .eps = cfg.norm_eps,
         };
+        // Last: a copy taken before the fields above allocate misses their chunks.
+        out.arena = arena;
+        return out;
     }
 };
 

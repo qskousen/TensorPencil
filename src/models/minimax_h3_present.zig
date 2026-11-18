@@ -211,12 +211,15 @@ pub fn buildWith(
     // rather than an empty sequence.
     if (ids.items.len == 0) try ids.append(alloc, tokenizer_mod.pad_token);
 
-    return .{
-        .arena = arena,
+    var out: Presentation = .{
+        .arena = undefined,
         .ids = try ids.toOwnedSlice(alloc),
         .blocks = try blocks.toOwnedSlice(alloc),
         .grids = try grids.toOwnedSlice(alloc),
     };
+    // Last: a copy taken before the fields above allocate misses their chunks.
+    out.arena = arena;
+    return out;
 }
 
 /// `<|vision_start|>` + `n` placeholder rows + `<|vision_end|>`.

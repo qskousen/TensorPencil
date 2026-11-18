@@ -293,8 +293,8 @@ pub const AudioEncoder = struct {
 
         const mean_proj = try l.conv("mean_proj", .{});
         const c_lat = mean_proj.out_ch;
-        return .{
-            .arena = arena,
+        var out: AudioEncoder = .{
+            .arena = undefined,
             .conv_in = conv_in,
             .stages = stages,
             .act_out = act_out,
@@ -304,6 +304,9 @@ pub const AudioEncoder = struct {
             .latents_mean = try l.vec("latents_mean", .{}, c_lat),
             .latents_std = try l.vec("latents_std", .{}, c_lat),
         };
+        // Last: a copy taken before the fields above allocate misses their chunks.
+        out.arena = arena;
+        return out;
     }
 };
 

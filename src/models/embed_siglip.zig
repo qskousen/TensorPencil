@@ -392,8 +392,8 @@ pub const VisualModel = struct {
             };
         }
 
-        return .{
-            .arena = arena,
+        var out: VisualModel = .{
+            .arena = undefined,
             .st = st,
             .cfg = cfg,
             .patch_w = patch_w,
@@ -416,6 +416,9 @@ pub const VisualModel = struct {
             .head_fc2 = try loader.matrix(store, "visual.trunk.attn_pool.mlp.fc2.weight", w, cfg.mlp_dim),
             .head_fc2_b = try loader.vector(a, store, "visual.trunk.attn_pool.mlp.fc2.bias", w),
         };
+        // Last: a copy taken before the fields above allocate misses their chunks.
+        out.arena = arena;
+        return out;
     }
 
     pub fn deinit(self: *VisualModel) void {
