@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
-"""Reference fixtures for the stochastic samplers — DPM++ 2M SDE (Heun and midpoint)
-and Euler ancestral — each with its own noise source.
+"""Reference fixtures for every sampler in `core/sampler.zig`, the schedulers and
+the Brownian tree, driven through ComfyUI's own code. The stochastic samplers each
+pin their own noise source; `extra` covers the multistep and UniPC samplers, and
+`deis_coeffs` pins DEIS's weights on their own.
 
 Needs a CUDA device: the ancestral samplers draw on the latent's own device, so a
 CPU-only run would pin the wrong generator (see the `2b` section).

@@ -410,19 +410,15 @@
   (`placeExcluding` with a skip list, the `Asked` bookkeeping); what is not is that the
   replayed enqueue reaches the wire. A `Remote` that can be stood up with a link that
   answers nothing would close it, and `hosts-probe` is where it would run
-- sampler: ComfyUI's samplers not yet in `core/sampler.zig`, roughly by how often anyone
-  picks one: `uni_pc` / `uni_pc_bh2` (its own
-  multistep predictor-corrector, the biggest single addition left), `ddim` (needs its
-  own eta and an alpha-bar walk rather than a sigma one), `lms` (Adams-Bashforth, whose
-  coefficients the reference gets from `scipy.integrate.quad` over a polynomial, so the
-  port integrates it in closed form), `res_multistep`, `ipndm` / `ipndm_v`, `deis`,
-  `heunpp2`, and the `_cfg_pp` family (which needs the UNCONDITIONAL prediction as well
-  as the guided one, i.e. a second output from the denoiser rather than a second call).
-  `dpm_fast` / `dpm_adaptive` do not fit at all: they pick their own step count.
-  A new one is a `Kind`, an arm on whichever stepper machine it belongs to, and a
-  fixture in `tools/gen_sampler_fixtures.py`; the trap is that ComfyUI ships a SEPARATE
-  `_RF` body for several of them and dispatches on `CONST`, which a port that reads
-  only the eps form gets plausibly wrong on krea2 and Z-Image
+- sampler: ComfyUI's samplers not yet in `core/sampler.zig`: the `_cfg_pp` family, which
+  needs the UNCONDITIONAL prediction as well as the guided one (a second output from the
+  denoiser, not a second call), and the ones ComfyUI has added since (`seeds_2`,
+  `seeds_3`, `sa_solver`, `exp_heun_2_x0`, `gradient_estimation`, `lcm`, `ddpm`).
+  `dpm_fast` / `dpm_adaptive` pick their own step count and do not fit. A new one is a
+  `Kind`, a stepper arm and a fixture in `tools/gen_sampler_fixtures.py`, then a whole
+  render against `tools/render_sd_ref.py`: the toy fixtures cannot see a schedule-side
+  difference (`dropPenultimate`) or a weight a real model is sensitive to below their
+  bound (deis). ComfyUI ships a separate `_RF` body for several and dispatches on `CONST`
 - tp-gui fonts: the faces embed uncompressed, 21.5 MB. Measured on the 10 MB CJK
   face in ReleaseFast: std zstd inflates at 22 MB/s (0.77 ratio, ~1 s for the set,
   8 s in Debug), std xz at 27 MB/s (0.70), std flate at 190 MB/s but only 0.86, so
@@ -438,10 +434,9 @@
      217 ms, attention 165 ms, elementwise 89 ms (464 launches: the `v_div` pair, rmsMod,
      situ, gatedAdd, both qk norms and ropes per block) on the 3090. `situ` could fold
      into the down projection's activation quant as ComfyUI's does.
-  3. `er_sde`, the sampler ComfyUI's MOSS templates use. Not in `core/sampler.zig`.
-  4. `MOSSImageLayoutPrompt`, ComfyUI's bounding-box layout prompt (a JSON caption with
+  3. `MOSSImageLayoutPrompt`, ComfyUI's bounding-box layout prompt (a JSON caption with
      per-box captions and colours), for tp-gui.
-  5. `effectiveAct(.encoder)` still answers f32 for MOSS: the Qwen3.5 encode runs on the
+  4. `effectiveAct(.encoder)` still answers f32 for MOSS: the Qwen3.5 encode runs on the
      device (`runQwen35`) at whatever `CudaLM`/`VulkanLM` store, which was never read off.
      The PNG's activation field says f32 regardless.
 - Fibo 2.0, what support left open:

@@ -207,9 +207,12 @@ fn ipndmVCoeffs(t: []const f32, i: usize, order: usize) [4]f32 {
 }
 
 /// `deis.get_deis_coeff_list(sigmas, 3, N=10000, 'tab')`, in the reference's own f32
-/// arithmetic: on a real model DEIS is sensitive enough that computing these weights
-/// exactly in f64 (a 1e-5 relative difference) moves ComfyUI's own render 30 dB.
-/// Only the 10000-term sum is wider, as torch's reduction order is not reproducible.
+/// arithmetic, because a real model amplifies a 1e-5 relative change in these weights
+/// into a different image. Two pieces are not reproduced: the 10000-term sum (torch's
+/// reduction order) and `log(sigma^2 + 1)`, which torch takes from MKL's `vsLn` and
+/// which is correctly rounded here. Given MKL's log, the rest lands within the render's
+/// precision floor; without it, weights are within ~1e-5 and an SD render differs
+/// visibly from ComfyUI's.
 fn deisCoeffs(sigmas: []const f32, out: [][max_past]f32) void {
     // edm2t's betas: `torch.tensor(0.002)` is f32 but `torch.tensor(80)` is an int64
     // tensor, whose log is f64, and that promotes the rest to f64. Each is cast to
@@ -321,6 +324,8 @@ test "deis weights match ComfyUI's get_deis_coeff_list" {
                 worst = @max(worst, @abs(g[j] - want) / @abs(want));
             }
         }
-        std.debug.print("DEIS {s} worst rel {e}\n", .{ name, worst });
+        // MKL's log costs up to ~8e-6 (see `deisCoeffs`); a wrong integrand is far past this.
+        errdefer std.debug.print("DEIS {s} worst rel {e}\n", .{ name, worst });
+        try std.testing.expect(worst < 2e-5);
     }
 }
