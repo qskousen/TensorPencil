@@ -1316,7 +1316,7 @@ pub const Session = struct {
             });
         // What the model's own template says its thought markers are, which outranks
         // the per-family guess (see `chat.reasoning`). Whichever template won above.
-        chat.observeReasoning(if (self.template) |t| t.src else null);
+        chat.observeReasoning(gpa, if (self.template != null) &self.template.? else null);
         self.pending_markers = cfg.reasoning_markers;
         self.pending_markers.adopt();
         self.bos_str = if (self.tok.bos) |b| (self.tok.decodeAlloc(gpa, &.{b}) catch "") else "";

@@ -892,7 +892,7 @@ fn setupChatTemplateWith(arena: std.mem.Allocator, ct: ?llm.chat_template.ChatTe
     llm.chat_template.active = ct;
     // What the model's own template says its thought markers are, which outranks the
     // per-family guess (see `chat.reasoning`).
-    llm.chat.observeReasoning(if (llm.chat_template.active) |t| t.src else null);
+    llm.chat.observeReasoning(arena, if (llm.chat_template.active) |*t| t else null);
     llm.chat_template.system_prompt = system;
     llm.chat_template.bos = if (tok.bos) |b| (tok.decodeAlloc(arena, &.{b}) catch "") else "";
     llm.chat_template.eos = if (tok.eos) |e| (tok.decodeAlloc(arena, &.{e}) catch "") else "";

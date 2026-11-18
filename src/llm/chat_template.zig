@@ -19,6 +19,7 @@ const tp_core = @import("tp_core");
 const jinja = tp_core.jinja;
 const Tokenizer = tp_core.tokenizer.Tokenizer;
 const Gguf = tp_core.gguf.Gguf;
+const Reasoning = @import("tool_call.zig").Reasoning;
 
 pub const Role = enum {
     system,
@@ -303,6 +304,49 @@ pub const ChatTemplate = struct {
 
     const probe_fn = "tp_probe_fn_9a3";
     const probe_result = "tp_probe_result_9a3";
+    const probe_thought = "tp_probe_thought_9a3";
+    const probe_answer = "tp_probe_answer_9a3";
+
+    /// The marker words on either side of `probe_thought` in `with`, given `without`,
+    /// the same turn rendered with no thought. An open marker that is also the last
+    /// word before the answer in `without` is the assistant header, which is what a
+    /// template that leaves the open marker to the generation prompt puts there.
+    fn markersAround(with: []const u8, without: []const u8) ?Reasoning {
+        const ws = " \t\r\n";
+        const r = std.mem.find(u8, with, probe_thought) orelse return null;
+        const rest = with[r + probe_thought.len ..];
+        const a = std.mem.find(u8, rest, probe_answer) orelse return null;
+        const pa = std.mem.find(u8, without, probe_answer) orelse return null;
+        // A header glued to the marker shares the word; the renders part where the
+        // marker starts.
+        const split = std.mem.findDiff(u8, with[0..r], without[0..pa]) orelse @min(r, pa);
+        const head = std.mem.trimEnd(u8, with[0..r], ws);
+        var from = wordStart(head);
+        if (split > from and split < head.len) from = split;
+        const open = head[from..];
+        const close = std.mem.trim(u8, rest[0..a], ws);
+        if (!isMarker(open) or !isMarker(close) or std.mem.eql(u8, open, close)) return null;
+        if (std.mem.eql(u8, open, lastWord(without[0..pa]))) return null;
+        return .{ .open = open, .close = close };
+    }
+
+    fn wordStart(s: []const u8) usize {
+        return if (std.mem.findLastAny(u8, s, " \t\r\n")) |i| i + 1 else 0;
+    }
+
+    fn lastWord(s: []const u8) []const u8 {
+        const t = std.mem.trimEnd(u8, s, " \t\r\n");
+        return t[wordStart(t)..];
+    }
+
+    /// One word holding an angle- or square-bracket pair, as every marker a model is
+    /// trained on does; plain prose before a thought is not a marker to split on.
+    fn isMarker(s: []const u8) bool {
+        if (s.len == 0 or std.mem.findAny(u8, s, " \t\r\n") != null) return false;
+        const angle = std.mem.findScalar(u8, s, '<') != null and std.mem.findScalar(u8, s, '>') != null;
+        const square = std.mem.findScalar(u8, s, '[') != null and std.mem.findScalar(u8, s, ']') != null;
+        return angle or square;
+    }
 
     /// Whether declaring `RenderOpts.tools` actually reaches the model.
     pub fn supportsTools(self: *const ChatTemplate, gpa: std.mem.Allocator) bool {
@@ -326,6 +370,23 @@ pub const ChatTemplate = struct {
             .messages = &msgs,
             .tools = &.{.{ .name = probe_fn, .description = "probe" }},
         }, probe_result);
+    }
+
+    /// The markers this template wraps an assistant turn's `reasoning_content` in, read
+    /// off a render rather than the template's text, so it finds a pair this build has
+    /// never seen or one built by concatenation. Slices into `out`. Null when the
+    /// template drops the thought or wraps it in no marker of its own.
+    pub fn renderedReasoning(self: *const ChatTemplate, gpa: std.mem.Allocator, out: *std.ArrayList(u8)) ?Reasoning {
+        var plain: std.ArrayList(u8) = .empty;
+        defer plain.deinit(gpa);
+        const with = [_]Message{
+            .{ .role = .user, .content = "hi" },
+            .{ .role = .assistant, .content = probe_answer, .reasoning_content = probe_thought },
+        };
+        const without = [_]Message{ with[0], .{ .role = .assistant, .content = probe_answer } };
+        self.renderString(gpa, .{ .messages = &with, .add_generation_prompt = false }, out) catch return null;
+        self.renderString(gpa, .{ .messages = &without, .add_generation_prompt = false }, &plain) catch return null;
+        return markersAround(out.items, plain.items);
     }
 
     fn probeContains(self: *const ChatTemplate, gpa: std.mem.Allocator, opts: *const RenderOpts, needle: []const u8) bool {

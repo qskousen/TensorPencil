@@ -81,6 +81,7 @@ pub fn liveThink() Think {
 /// a family's markers pass into `answerText`/`endsInsideThought` with no
 /// conversion step that could quietly disagree.
 pub const Reasoning = @import("tool_call.zig").Reasoning;
+const chat_template = @import("chat_template.zig");
 
 /// A given family's reasoning-block markers, or null if it can't reason. What a
 /// family's ARCHITECTURE implies; the model's own template can say otherwise, which
@@ -90,33 +91,32 @@ pub fn reasoningFor(f: Family) ?Reasoning {
     return reasoningForEffort(f, .high);
 }
 
-/// Markers read out of the loaded model's own chat template, when it names a pair
-/// this build knows. Set by `observeReasoning` at load, and what `reasoning()`
-/// prefers over the family guess: a fine-tune that emits another family's markers
-/// is otherwise mis-split LIVE, not merely on reload.
+/// Markers read out of the loaded model's own chat template. Set by `observeReasoning`
+/// at load, and what `reasoning()` prefers over the family guess: a fine-tune that
+/// emits another family's markers is otherwise mis-split LIVE, not merely on reload.
 pub var reasoning_observed: ?Reasoning = null;
 
 /// An explicit answer from the user (`tp-llm --reasoning-markers`), which wins over
-/// both. The escape hatch for a model whose markers are in neither list: the CLOSE
-/// marker cannot be observed from a generation prompt, and a template that builds
-/// its markers by concatenation names neither.
+/// both. The escape hatch for a model whose template shows no pair: one that drops
+/// every thought it is handed and names no known pair in its text.
 pub var reasoning_override: ?Reasoning = null;
 
 pub const max_marker = 64;
 var override_store: [2][max_marker]u8 = undefined;
+var observed_store: [2][max_marker]u8 = undefined;
+
+fn store(buf: *[2][max_marker]u8, r: Reasoning) error{MarkerTooLong}!Reasoning {
+    if (r.open.len > max_marker or r.close.len > max_marker) return error.MarkerTooLong;
+    @memcpy(buf[0][0..r.open.len], r.open);
+    @memcpy(buf[1][0..r.close.len], r.close);
+    return .{ .open = buf[0][0..r.open.len], .close = buf[1][0..r.close.len] };
+}
 
 /// Set `reasoning_override` from markers the caller does not keep alive, or clear
 /// it with null. Not safe while a reply is being split: callers adopt it between
 /// turns.
 pub fn setReasoningOverride(r: ?Reasoning) error{MarkerTooLong}!void {
-    const m = r orelse {
-        reasoning_override = null;
-        return;
-    };
-    if (m.open.len > max_marker or m.close.len > max_marker) return error.MarkerTooLong;
-    @memcpy(override_store[0][0..m.open.len], m.open);
-    @memcpy(override_store[1][0..m.close.len], m.close);
-    reasoning_override = .{ .open = override_store[0][0..m.open.len], .close = override_store[1][0..m.close.len] };
+    reasoning_override = if (r) |m| try store(&override_store, m) else null;
 }
 
 /// Every marker pair this build can split, longest open marker first so a template
@@ -127,6 +127,7 @@ const known_reasoning = [_]Reasoning{
     .{ .open = "<ifm|think_fast>", .close = "</ifm|think_fast>" },
     .{ .open = "<ifm|think>", .close = "</ifm|think>" },
     .{ .open = "<think>", .close = "</think>" },
+    .{ .open = "[THINK]", .close = "[/THINK]" },
 };
 
 /// The markers `src` (a chat template's text) writes, or null when it names none.
@@ -140,9 +141,20 @@ pub fn reasoningFromTemplate(src: []const u8) ?Reasoning {
     return null;
 }
 
-/// Record what the loaded model's template says. Pass null (no template) to clear.
-pub fn observeReasoning(src: ?[]const u8) void {
-    reasoning_observed = if (src) |t| reasoningFromTemplate(t) else null;
+/// Record the markers the loaded model's template writes: the pair it wraps a rendered
+/// thought in, else a known pair its text names. Pass null (no template) to clear.
+pub fn observeReasoning(gpa: std.mem.Allocator, t: ?*const chat_template.ChatTemplate) void {
+    reasoning_observed = null;
+    const tmpl = t orelse return;
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(gpa);
+    if (tmpl.renderedReasoning(gpa, &out)) |r| {
+        if (store(&observed_store, r)) |kept| {
+            reasoning_observed = kept;
+            return;
+        } else |_| {}
+    }
+    reasoning_observed = reasoningFromTemplate(tmpl.src);
 }
 
 pub fn reasoningForEffort(f: Family, effort: ReasoningEffort) ?Reasoning {
@@ -658,6 +670,12 @@ test "reasoning descriptor is family-scoped" {
     try std.testing.expectEqual(@as(?Reasoning, null), reasoning());
 }
 
+fn observeSrc(src: []const u8) !void {
+    var ct = try chat_template.ChatTemplate.fromSource(std.testing.allocator, src);
+    defer ct.deinit();
+    observeReasoning(std.testing.allocator, &ct);
+}
+
 test "the model's own template outranks its family, and an override outranks both" {
     const saved_f = family;
     const saved_o = reasoning_observed;
@@ -672,13 +690,13 @@ test "the model's own template outranks its family, and an override outranks bot
     // A gemma3 fine-tune that emits ChatML thoughts: the family says it cannot
     // reason at all, the template says otherwise, and the template is right.
     setFamily(.gemma);
-    observeReasoning("{% if enable_thinking %}<think>\n{% endif %}...</think>");
+    try observeSrc("{% if enable_thinking %}<think>\n{% endif %}...</think>");
     try std.testing.expect(supportsThinking());
     try std.testing.expectEqualStrings("<think>", reasoning().?.open);
     // No template, or one that names no markers: back to the family's answer.
-    observeReasoning(null);
+    observeReasoning(std.testing.allocator, null);
     try std.testing.expect(!supportsThinking());
-    observeReasoning("{{ bos_token }}{% for m in messages %}{{ m.content }}{% endfor %}");
+    try observeSrc("{{ bos_token }}{% for m in messages %}{{ m.content }}{% endfor %}");
     try std.testing.expect(!supportsThinking());
 
     // An open marker with no close is not a pair: guessing the close is how a
@@ -691,16 +709,88 @@ test "the model's own template outranks its family, and an override outranks bot
     // Effort-selectable families keep the family answer: their template names all
     // three variants, and only the request says which one this turn asked for.
     setFamily(.k2_horizon);
-    observeReasoning("<think>x</think>");
+    try observeSrc("<think>x</think>");
     setReasoningEffort(.medium);
     try std.testing.expectEqualStrings("<ifm|think_fast>", reasoning().?.open);
     setReasoningEffort(.high);
 
     // The user's answer wins over both.
     setFamily(.chatml);
-    observeReasoning(null);
+    observeReasoning(std.testing.allocator, null);
     reasoning_override = .{ .open = "<reason>", .close = "</reason>" };
     try std.testing.expectEqualStrings("<reason>", reasoning().?.open);
+}
+
+test "a template's thought markers are read off a render, whatever the pair" {
+    const saved_f = family;
+    const saved_o = reasoning_observed;
+    const saved_ov = reasoning_override;
+    defer {
+        setFamily(saved_f);
+        reasoning_observed = saved_o;
+        reasoning_override = saved_ov;
+    }
+    reasoning_override = null;
+    setFamily(.chatml);
+
+    // A pair no list knows, built by concatenation so the text names neither half.
+    try observeSrc(
+        \\{% for m in messages %}<|im_start|>{{ m.role }}
+        \\{% if m.reasoning_content %}{{ '<' ~ 'reflect>' }}
+        \\{{ m.reasoning_content }}
+        \\{{ '</' ~ 'reflect>' }}
+        \\{% endif %}{{ m.content }}<|im_end|>
+        \\{% endfor %}
+    );
+    try std.testing.expectEqualStrings("<reflect>", reasoning().?.open);
+    try std.testing.expectEqualStrings("</reflect>", reasoning().?.close);
+
+    // The open marker comes from the generation prompt only, so the word before a
+    // replayed thought is the assistant header: not a marker. The text's known pair
+    // is the answer.
+    try observeSrc(
+        \\{% for m in messages %}{% if m.role == 'user' %}<|User|>{{ m.content }}{% else %}<|Assistant|>
+        \\{% if m.reasoning_content %}{{ m.reasoning_content }}</think>{% endif %}{{ m.content }}{% endif %}{% endfor %}
+        \\{% if add_generation_prompt %}<|Assistant|><think>
+        \\{% endif %}
+    );
+    try std.testing.expectEqualStrings("<think>", reasoning().?.open);
+    reasoning_observed = null;
+    try observeSrc(
+        \\{% for m in messages %}{% if m.role == 'user' %}<|User|>{{ m.content }}{% else %}<|Assistant|>
+        \\{% if m.reasoning_content %}{{ m.reasoning_content }}<|end_reflect|>{% endif %}{{ m.content }}{% endif %}{% endfor %}
+    );
+    try std.testing.expectEqual(@as(?Reasoning, null), reasoning_observed);
+
+    // Square brackets are markers too.
+    try observeSrc(
+        \\{% for m in messages %}[{{ m.role }}]{% if m.reasoning_content %}{{ '[' ~ 'PONDER]' }}{{ m.reasoning_content }}{{ '[/' ~ 'PONDER]' }}{% endif %}{{ m.content }}{% endfor %}
+    );
+    try std.testing.expectEqualStrings("[PONDER]", reasoning().?.open);
+
+    // Magistral keeps its thought inside `content` and never renders a separate one,
+    // so only its text names the pair.
+    try observeSrc(
+        \\[SYSTEM_PROMPT]Think inside [THINK]drafts[/THINK] first.[/SYSTEM_PROMPT]{% for m in messages %}{{ m.content }}{% endfor %}
+    );
+    try std.testing.expectEqualStrings("[/THINK]", reasoning().?.close);
+}
+
+test "the shipped templates render the pair their text names" {
+    const gpa = std.testing.allocator;
+    const ChatTemplate = chat_template.ChatTemplate;
+    const makers = [_]*const fn (std.mem.Allocator) anyerror!ChatTemplate{ ChatTemplate.qwen3Embedded, ChatTemplate.qwen35Fixed, ChatTemplate.gemma4Canonical };
+    for (makers) |make| {
+        var ct = try make(gpa);
+        defer ct.deinit();
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(gpa);
+        const want = reasoningFromTemplate(ct.src).?;
+        const got = ct.renderedReasoning(gpa, &out) orelse return error.NoRenderedPair;
+        errdefer std.debug.print("rendered {s} {s}, text names {s} {s}\n", .{ got.open, got.close, want.open, want.close });
+        try std.testing.expectEqualStrings(want.open, got.open);
+        try std.testing.expectEqualStrings(want.close, got.close);
+    }
 }
 
 test "arch→family mapping and family-scoped thinking probe (no global mutation)" {
