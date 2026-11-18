@@ -100,8 +100,8 @@ pub const ShardSet = struct {
 
 const index_suffix = ".safetensors.index.json";
 
-/// The shards `path` names, or null when it is a single file: a folder holding one
-/// `*.safetensors.index.json`, that index itself, or one shard (`-0000k-of-0000n`).
+/// The shards `path` names, or null when it is not a split checkpoint: a folder holding
+/// one `*.safetensors.index.json`, that index itself, or one shard (`-0000k-of-0000n`).
 pub fn resolve(gpa: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, path: []const u8) !?ShardSet {
     const st = try dir.statFile(io, path, .{});
     if (st.kind == .directory) {
@@ -115,7 +115,7 @@ pub fn resolve(gpa: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, path: []cons
             if (found != null) return error.SeveralIndexesInFolder;
             found = try gpa.dupe(u8, e.name);
         }
-        const idx = found orelse return error.NoIndexInFolder;
+        const idx = found orelse return null;
         return try fromIndex(gpa, io, dir, path, idx);
     }
     const base = std.Io.Dir.path.basename(path);
@@ -151,6 +151,35 @@ pub fn displayName(io: std.Io, path: []const u8) []const u8 {
         }
     }
     return name;
+}
+
+/// For a folder that is not a split checkpoint, its one checkpoint file (`.safetensors`
+/// or `.gguf`), as a diffusers component folder holds; caller frees. Null when `path`
+/// is not a folder.
+pub fn singleInFolder(gpa: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, path: []const u8) !?[]u8 {
+    const st = dir.statFile(io, path, .{}) catch return null;
+    if (st.kind != .directory) return null;
+    var sub = try dir.openDir(io, path, .{ .iterate = true });
+    defer sub.close(io);
+    var found: ?[]u8 = null;
+    errdefer if (found) |f| gpa.free(f);
+    var it = sub.iterate();
+    while (try it.next(io)) |e| {
+        if (e.kind != .file) continue;
+        if (!std.mem.endsWith(u8, e.name, ".safetensors") and !std.mem.endsWith(u8, e.name, ".gguf")) continue;
+        if (found != null) return error.SeveralCheckpointsInFolder;
+        found = try joinOwned(gpa, path, e.name);
+    }
+    return found orelse error.NoCheckpointInFolder;
+}
+
+/// Whether `name` is a shard after the first, which a folder scan skips: the first
+/// one stands for the whole set.
+pub fn isLaterShard(name: []const u8) bool {
+    const sh = parseShardName(name) orelse return false;
+    const core = name[0 .. name.len - ".safetensors".len];
+    const of = std.mem.findLast(u8, core, "-of-").?;
+    return (std.fmt.parseInt(u32, core[sh.stem.len + 1 .. of], 10) catch return false) != 1;
 }
 
 const ShardName = struct { stem: []const u8, total: u32, width: usize };
@@ -276,9 +305,17 @@ test "a split checkpoint opens from its folder, its index or one shard" {
         try std.testing.expectEqual(@as(f32, 2.0), try sh.get("b").?.asScalarF32());
         try std.testing.expect(sh.get("c") == null);
     }
-    // A plain file is not sharded.
+    // A plain file is not sharded, nor is a folder holding one, which opens that file.
     try writeShard(io, tmp.dir, "single.safetensors", "{\"a\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[0,4]}}", &one);
     try std.testing.expect((try resolve(gpa, io, tmp.dir, "single.safetensors")) == null);
+    try std.testing.expect((try singleInFolder(gpa, io, tmp.dir, "single.safetensors")) == null);
+    try tmp.dir.createDir(io, "vae", .default_dir);
+    try writeShard(io, tmp.dir, "vae/model.safetensors", "{\"a\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[0,4]}}", &one);
+    try tmp.dir.writeFile(io, .{ .sub_path = "vae/config.json", .data = "{}" });
+    try std.testing.expect((try resolve(gpa, io, tmp.dir, "vae")) == null);
+    const f = (try singleInFolder(gpa, io, tmp.dir, "vae")).?;
+    defer gpa.free(f);
+    try std.testing.expectEqualStrings("vae/model.safetensors", f);
 }
 
 test "displayName names a split checkpoint by its model folder" {

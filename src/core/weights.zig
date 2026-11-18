@@ -131,6 +131,13 @@ pub const Prefixed = struct {
     prefix: []const u8,
     /// Names under `prefix`, with it removed. Owned by this struct.
     stripped: []const []const u8,
+    /// For a view that also renames (`initRenamed`): exposed name -> full base name.
+    renamed: std.StringHashMapUnmanaged([]const u8) = .empty,
+    /// Owns the renamed names.
+    arena: ?std.heap.ArenaAllocator = null,
+
+    /// Builds a name into the buffer it is given, or null to keep it as it is.
+    pub const Rename = *const fn (name: []const u8, buf: []u8) ?[]const u8;
 
     /// Borrows `base` and `prefix`; both must outlive this view (and the models
     /// loaded through it).
@@ -143,12 +150,37 @@ pub const Prefixed = struct {
         return .{ .base = base, .prefix = prefix, .stripped = try list.toOwnedSlice(gpa) };
     }
 
+    /// `init`, with each stripped name passed through `rename`: how a checkpoint saved
+    /// under another library's names is presented in the ones its loader reads.
+    pub fn initRenamed(gpa: std.mem.Allocator, base: WeightStore, prefix: []const u8, rename: Rename) !Prefixed {
+        var arena: std.heap.ArenaAllocator = .init(gpa);
+        errdefer arena.deinit();
+        const a = arena.allocator();
+        var list: std.ArrayList([]const u8) = .empty;
+        errdefer list.deinit(gpa);
+        var map: std.StringHashMapUnmanaged([]const u8) = .empty;
+        errdefer map.deinit(gpa);
+        for (base.names()) |n| {
+            if (!std.mem.startsWith(u8, n, prefix)) continue;
+            var buf: [512]u8 = undefined;
+            const exposed = try a.dupe(u8, rename(n[prefix.len..], &buf) orelse n[prefix.len..]);
+            const gop = try map.getOrPut(gpa, exposed);
+            if (gop.found_existing) return error.DuplicateTensor;
+            gop.value_ptr.* = n;
+            try list.append(gpa, exposed);
+        }
+        return .{ .base = base, .prefix = prefix, .stripped = try list.toOwnedSlice(gpa), .renamed = map, .arena = arena };
+    }
+
     pub fn deinit(self: *Prefixed, gpa: std.mem.Allocator) void {
         gpa.free(self.stripped);
+        self.renamed.deinit(gpa);
+        if (self.arena) |*a| a.deinit();
         self.* = undefined;
     }
 
     pub fn get(self: *const Prefixed, name: []const u8) ?TensorView {
+        if (self.arena != null) return self.base.get(self.renamed.get(name) orelse return null);
         // Stack-composed rather than allocated: names are short and this is on the
         // load path for every weight.
         var buf: [512]u8 = undefined;

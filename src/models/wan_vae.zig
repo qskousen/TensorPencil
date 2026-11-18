@@ -817,6 +817,91 @@ fn dumpDecodeOutput(io: std.Io, out: []const f32) void {
 
 // Parity against ComfyUI's WanVAE on the real checkpoint. Fixtures come from
 // tools/dump_vae_fixture.py; skipped when the model or fixtures are absent.
+/// A diffusers `AutoencoderKLWan` tensor name for the Wan 2.2 layout, spelled the way
+/// the original checkpoint (and `Decoder.load`) does, or null for a name with no
+/// counterpart. Built into `buf`. The nested indices assume the 2.2 config: three
+/// resnets before each decoder upsampler, two before each encoder downsampler.
+pub fn wan22FromDiffusers(name: []const u8, buf: []u8) ?[]const u8 {
+    var w: std.Io.Writer = .fixed(buf);
+    for ([_][2][]const u8{ .{ "post_quant_conv.", "conv2." }, .{ "quant_conv.", "conv1." } }) |r| {
+        if (std.mem.startsWith(u8, name, r[0])) {
+            w.print("{s}{s}", .{ r[1], name[r[0].len..] }) catch return null;
+            return w.buffered();
+        }
+    }
+    const side = if (std.mem.startsWith(u8, name, "decoder.")) "decoder" else if (std.mem.startsWith(u8, name, "encoder.")) "encoder" else return null;
+    const rest = name[side.len + 1 ..];
+    w.print("{s}.", .{side}) catch return null;
+    for ([_][2][]const u8{
+        .{ "conv_in.", "conv1." },
+        .{ "conv_out.", "head.2." },
+        .{ "norm_out.", "head.0." },
+        .{ "mid_block.attentions.0.", "middle.1." },
+    }) |r| {
+        if (std.mem.startsWith(u8, rest, r[0])) {
+            w.print("{s}{s}", .{ r[1], rest[r[0].len..] }) catch return null;
+            return w.buffered();
+        }
+    }
+    for ([_][2][]const u8{ .{ "mid_block.resnets.0.", "middle.0." }, .{ "mid_block.resnets.1.", "middle.2." } }) |r| {
+        if (std.mem.startsWith(u8, rest, r[0])) {
+            w.writeAll(r[1]) catch return null;
+            return resnetInner(&w, rest[r[0].len..]);
+        }
+    }
+    const blocks = if (side[0] == 'd') "up_blocks." else "down_blocks.";
+    const stages = if (side[0] == 'd') "upsamples" else "downsamples";
+    const sampler = if (side[0] == 'd') "upsampler." else "downsampler.";
+    const n_res: usize = if (side[0] == 'd') 3 else 2;
+    if (!std.mem.startsWith(u8, rest, blocks)) return null;
+    const after = rest[blocks.len..];
+    const dot = std.mem.findScalar(u8, after, '.') orelse return null;
+    const i = std.fmt.parseInt(usize, after[0..dot], 10) catch return null;
+    const tail = after[dot + 1 ..];
+    if (std.mem.startsWith(u8, tail, sampler)) {
+        w.print("{s}.{d}.{s}.{d}.{s}", .{ stages, i, stages, n_res, tail[sampler.len..] }) catch return null;
+        return w.buffered();
+    }
+    if (!std.mem.startsWith(u8, tail, "resnets.")) return null;
+    const r = tail["resnets.".len..];
+    const rdot = std.mem.findScalar(u8, r, '.') orelse return null;
+    const j = std.fmt.parseInt(usize, r[0..rdot], 10) catch return null;
+    w.print("{s}.{d}.{s}.{d}.", .{ stages, i, stages, j }) catch return null;
+    return resnetInner(&w, r[rdot + 1 ..]);
+}
+
+fn resnetInner(w: *std.Io.Writer, inner: []const u8) ?[]const u8 {
+    for ([_][2][]const u8{
+        .{ "norm1.", "residual.0." },
+        .{ "conv1.", "residual.2." },
+        .{ "norm2.", "residual.3." },
+        .{ "conv2.", "residual.6." },
+        .{ "conv_shortcut.", "shortcut." },
+    }) |r| {
+        if (std.mem.startsWith(u8, inner, r[0])) {
+            w.print("{s}{s}", .{ r[1], inner[r[0].len..] }) catch return null;
+            return w.buffered();
+        }
+    }
+    return null;
+}
+
+test "wan22FromDiffusers names every tensor of a diffusers Wan 2.2 VAE as the original does" {
+    const gpa = std.testing.allocator;
+    const parsed = try std.json.parseFromSlice(std.json.Value, gpa, @embedFile("assets/wan22_diffusers_names.json"), .{});
+    defer parsed.deinit();
+    var n: usize = 0;
+    var it = parsed.value.object.get("pairs").?.object.iterator();
+    while (it.next()) |e| {
+        var buf: [256]u8 = undefined;
+        const got = wan22FromDiffusers(e.key_ptr.*, &buf);
+        errdefer std.debug.print("{s}: want {s}, got {?s}\n", .{ e.key_ptr.*, e.value_ptr.string, got });
+        try std.testing.expectEqualStrings(e.value_ptr.string, got orelse return error.Unmapped);
+        n += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 196), n);
+}
+
 test "decode matches comfyui reference" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;

@@ -116,6 +116,14 @@ fn hexToDigest(hex: []const u8) ?Digest {
 }
 
 /// Whole-file and per-chunk digests in one pass through `buf`.
+/// A transfer is one file, so a checkpoint split across several (`sharded.zig`) is
+/// refused here rather than sent as the one shard its path names.
+pub fn refuseSplit(gpa: std.mem.Allocator, io: Io, path: []const u8) error{SplitCheckpoint}!void {
+    const set = (tp.sharded.resolve(gpa, io, Io.Dir.cwd(), path) catch return) orelse return;
+    set.deinit(gpa);
+    return error.SplitCheckpoint;
+}
+
 pub fn hashFile(io: Io, file: Io.File, size: u64, chunk_bytes: u64, chunks: []Digest, buf: []u8, cancel: ?*const Cancel, prog: ?*Progress) !Digest {
     if (prog) |p| {
         p.bytes_total.store(size, .monotonic);
@@ -665,6 +673,7 @@ pub const Sender = struct {
     io_buf: []u8,
 
     pub fn init(gpa: std.mem.Allocator, io: Io, path: []const u8, opts: SendOptions) !Sender {
+        try refuseSplit(gpa, io, path);
         const file = try Io.Dir.cwd().openFile(io, path, .{});
         errdefer file.close(io);
         const size = (try file.stat(io)).size;
@@ -831,6 +840,7 @@ pub const Offer = struct {
     last_active: Io.Timestamp,
 
     pub fn init(gpa: std.mem.Allocator, io: Io, path: []const u8, chunk_bytes: u64) !Offer {
+        try refuseSplit(gpa, io, path);
         const file = try Io.Dir.cwd().openFile(io, path, .{});
         defer file.close(io);
         const st = try file.stat(io);
@@ -1135,6 +1145,27 @@ pub fn writeTestModel(io: Io, dir: Io.Dir, name: []const u8, payload: usize, see
     }
     try w.interface.flush();
     return 8 + hlen + payload;
+}
+
+test "a shard of a split checkpoint is neither pushed nor offered" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    _ = try writeTestModel(io, tmp.dir, "m-00001-of-00002.safetensors", 64, 1);
+    _ = try writeTestModel(io, tmp.dir, "m-00002-of-00002.safetensors", 64, 2);
+    _ = try writeTestModel(io, tmp.dir, "whole.safetensors", 64, 3);
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    const shard = try std.Io.Dir.path.join(gpa, &.{ root, "m-00001-of-00002.safetensors" });
+    defer gpa.free(shard);
+    const whole = try std.Io.Dir.path.join(gpa, &.{ root, "whole.safetensors" });
+    defer gpa.free(whole);
+
+    try std.testing.expectError(error.SplitCheckpoint, Sender.init(gpa, io, shard, .{}));
+    try std.testing.expectError(error.SplitCheckpoint, Offer.init(gpa, io, shard, default_chunk_bytes));
+    var o = try Offer.init(gpa, io, whole, default_chunk_bytes);
+    o.deinit();
 }
 
 test "a manifest is checked before a byte moves" {

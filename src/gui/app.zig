@@ -214,7 +214,10 @@ fn transferOf(host: []const u8, stem: []const u8, pull: bool) ?config_view.CellT
 fn sendPath(name: []const u8, path: []const u8) void {
     const s = g_hosts.slotByName(name) orelse return;
     const entry = s.entry orelse return;
-    g_sync.start(name, entry, path) catch |err| std.log.err("sending to {s}: {t}", .{ name, err });
+    g_sync.start(name, entry, path) catch |err| switch (err) {
+        error.SplitCheckpoint => toast.post(.warn, "{s} is split across several files, which cannot be sent to another host yet", .{tp.sharded.displayName(g_io, path)}),
+        else => std.log.err("sending to {s}: {t}", .{ name, err }),
+    };
 }
 
 /// One file FROM a host into the first model folder, which is a folder the

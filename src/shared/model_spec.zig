@@ -230,11 +230,13 @@ pub fn storeFits(store: tp.weights.WeightStore, fam: Family, comp: Component) bo
         if (wants_tower != tp.models.qwen3.Config.hasVisionTower(store, containerPrefix(v.info.name))) return false;
     }
     const cfg = encoderConfig(fam) orelse return true;
-    // The probe is `<root>embed_tokens.weight`; layers sit beside it.
-    const suffix = "embed_tokens.weight";
+    // The probe is `<root>embed_tokens.weight` or a tensor of `<root>layers.0`;
+    // layers sit at the root either way.
     const name = v.info.name;
-    if (!std.mem.endsWith(u8, name, suffix)) return false;
-    const root = name[0 .. name.len - suffix.len];
+    const root = if (std.mem.endsWith(u8, name, "embed_tokens.weight"))
+        name[0 .. name.len - "embed_tokens.weight".len]
+    else
+        name[0 .. std.mem.find(u8, name, "layers.") orelse return false];
     if (trainedAsGenerator(store, root)) return false;
     return layerNormExists(store, root, cfg.n_layers - 1) and !layerNormExists(store, root, cfg.n_layers);
 }

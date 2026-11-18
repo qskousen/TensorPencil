@@ -25,6 +25,10 @@ pub const Container = union(enum) {
             defer set.deinit(gpa);
             return .{ .sharded = try .open(gpa, io, dir, set) };
         }
+        if (try sharded.singleInFolder(gpa, io, dir, path)) |file| {
+            defer gpa.free(file);
+            return openIn(gpa, io, dir, file);
+        }
         if (try isGgufIn(io, dir, path)) return .{ .gguf = try gguf_mod.Gguf.openIn(gpa, io, dir, path) };
         return .{ .safetensors = try safetensors.SafeTensors.openIn(gpa, io, dir, path) };
     }
@@ -50,6 +54,10 @@ pub const Container = union(enum) {
         if (try sharded.resolve(gpa, io, dir, path)) |set| {
             defer set.deinit(gpa);
             return .{ .sharded = try .openHeader(gpa, io, dir, set) };
+        }
+        if (try sharded.singleInFolder(gpa, io, dir, path)) |file| {
+            defer gpa.free(file);
+            return openHeaderIn(gpa, io, dir, file);
         }
         if (try isGgufIn(io, dir, path)) return .{ .gguf = try gguf_mod.Gguf.openHeaderIn(gpa, io, dir, path) };
         return .{ .safetensors = try safetensors.SafeTensors.openHeaderIn(gpa, io, dir, path) };

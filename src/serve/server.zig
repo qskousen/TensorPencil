@@ -232,7 +232,11 @@ fn servePull(gpa: std.mem.Allocator, io: Io, req: *std.http.Server.Request, be: 
     var path_buf: [4096]u8 = undefined;
     const path = resolve(be.ctx, id, &path_buf) orelse return req.respond("", .{ .status = .not_found });
     const offer = offers.acquire(path) catch |err| return req.respond(@errorName(err), .{
-        .status = if (err == error.TooManyTransfers) .service_unavailable else .not_found,
+        .status = switch (err) {
+            error.TooManyTransfers => .service_unavailable,
+            error.SplitCheckpoint => .unprocessable_entity,
+            else => .not_found,
+        },
     });
     defer offers.release(offer);
 

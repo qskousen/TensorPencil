@@ -446,12 +446,12 @@
      `pad_bf16` + `bias_compact` staging around every GEMM: the engine-wide lever is a
      GEMM that reads the 16-bit stream and writes it back directly. The host final layer
      is 23 ms and the finite check plus download 28 ms per forward.
-- diffusers folders: a split checkpoint loads from its folder, index or a shard
-  (`core/sharded.zig`; Fibo 1.5's transformer and text encoder render byte-identical to
-  the merged files), but the folder's own `vae/` does not: diffusers names the Wan 2.2
-  VAE's tensors differently from the original layout `wan_vae` reads. tp-gui's model
-  catalog scans files, so it neither lists a split checkpoint nor hashes one. No sharded
-  HF chat model is on this box, so `tp-llm` on one is unchecked.
+- diffusers folders, what is left: a transfer between hosts is one file, so a split
+  checkpoint is refused (`blob.refuseSplit`) rather than sent; sending one needs a
+  manifest that names every shard. A diffusers-format Wan 2.1 VAE (krea2, Anima) is not
+  read: `wan_vae.wan22FromDiffusers` covers the 2.2 layout only, derived from a file on
+  this box, and no 2.1 one is here. No sharded HF chat model is here either, so
+  `tp-llm` on one is unchecked.
 - Fibo 1.5, what support left open:
   1. Fibo Edit 1.5 (`briaai/Fibo-Edit-1.5-*`) is not supported.
   2. LoRA on either Fibo untested against a real LoRA file.

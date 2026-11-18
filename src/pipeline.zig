@@ -1282,6 +1282,11 @@ pub const HashCache = struct {
             set.deinit(gpa);
             return "";
         }
+        // A folder holding one checkpoint is that file.
+        if (core_sharded.singleInFolder(gpa, io, std.Io.Dir.cwd(), path) catch null) |file| {
+            defer gpa.free(file);
+            return self.compute_(gpa, io, file);
+        }
         var name_buf: [512]u8 = undefined;
         const side = sidecarPath(&name_buf, path) catch return error.NameTooLong;
         const cwd = std.Io.Dir.cwd();
@@ -3593,7 +3598,19 @@ pub const minimax_h3_condition_probe = "condition_proj.weight";
 pub const sensenova_vision_probe = "fm_modules.vision_model_mot_gen.embeddings.patch_embedding.weight";
 pub const sensenova_gen_probe = "language_model.model.layers.0.self_attn.q_proj_mot_gen.weight";
 
-pub const ComponentSpec = struct { prefixes: []const []const u8, probes: []const []const u8 };
+pub const ComponentSpec = struct {
+    prefixes: []const []const u8,
+    probes: []const []const u8,
+    /// The same component saved under diffusers' names: a tensor that proves it, and
+    /// the rename back to the names the loader reads.
+    diffusers: ?struct { probe: []const u8, rename: weights_mod.Prefixed.Rename } = null,
+};
+
+/// A diffusers `AutoencoderKLWan` in the Wan 2.2 layout.
+const wan22_diffusers: @FieldType(ComponentSpec, "diffusers") = .{
+    .probe = "decoder.up_blocks.0.upsampler.time_conv.weight",
+    .rename = wan_vae.wan22FromDiffusers,
+};
 
 pub fn componentSpec(fam: Family, comp: Component) error{NoSuchComponent}!ComponentSpec {
     return switch (fam) {
@@ -3656,7 +3673,7 @@ pub fn componentSpec(fam: Family, comp: Component) error{NoSuchComponent}!Compon
         .fibo => switch (comp) {
             .denoiser => .{ .prefixes = &.{ "model.diffusion_model.", "transformer.", "" }, .probes = &.{fibo.probes[0]} },
             .conditioner => .{ .prefixes = &.{ "text_encoders.", "" }, .probes = &.{"model.layers.0.self_attn.k_proj.weight"} },
-            .decoder => .{ .prefixes = &.{ "first_stage_model.", "vae.", "" }, .probes = &.{qwen_image21.vae_probe} },
+            .decoder => .{ .prefixes = &.{ "first_stage_model.", "vae.", "" }, .probes = &.{qwen_image21.vae_probe}, .diffusers = wan22_diffusers },
             .conditioner2, .decoder2 => error.NoSuchComponent,
         },
         // Fibo 2.0 reads krea2's Qwen3-VL-4B file and either codec for Mage-Flow's latent.
@@ -3672,7 +3689,7 @@ pub fn componentSpec(fam: Family, comp: Component) error{NoSuchComponent}!Compon
         .qwen_image21 => switch (comp) {
             .denoiser => .{ .prefixes = &.{ "model.diffusion_model.", "" }, .probes = &qwen_image21.probes },
             .conditioner => .{ .prefixes = &.{ "text_encoders.", "" }, .probes = &.{ "model.language_model.embed_tokens.weight", "model.embed_tokens.weight", "embed_tokens.weight" } },
-            .decoder => .{ .prefixes = &.{ "first_stage_model.", "vae.", "" }, .probes = &.{qwen_image21.vae_probe} },
+            .decoder => .{ .prefixes = &.{ "first_stage_model.", "vae.", "" }, .probes = &.{qwen_image21.vae_probe}, .diffusers = wan22_diffusers },
             .conditioner2, .decoder2 => error.NoSuchComponent,
         },
         // Anima normally BUNDLES its VAE (a single-file checkpoint carrying
@@ -3849,6 +3866,18 @@ fn resolveComponent(
             const view = try gpa.create(weights_mod.Prefixed);
             errdefer gpa.destroy(view);
             view.* = try weights_mod.Prefixed.init(gpa, store, pfx);
+            return .{ .store = view.store(), .view = view, .from_primary = from_primary };
+        }
+        const d = spec.diffusers orelse continue;
+        for (spec.prefixes) |pfx| {
+            var buf: [256]u8 = undefined;
+            if (pfx.len + d.probe.len > buf.len) continue;
+            @memcpy(buf[0..pfx.len], pfx);
+            @memcpy(buf[pfx.len..][0..d.probe.len], d.probe);
+            if (store.get(buf[0 .. pfx.len + d.probe.len]) == null) continue;
+            const view = try gpa.create(weights_mod.Prefixed);
+            errdefer gpa.destroy(view);
+            view.* = try weights_mod.Prefixed.initRenamed(gpa, store, pfx, d.rename);
             return .{ .store = view.store(), .view = view, .from_primary = from_primary };
         }
     }

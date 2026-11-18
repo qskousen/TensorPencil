@@ -327,7 +327,9 @@ pub const Syncer = struct {
 
     /// Send `path` to `entry`, now or once that host's earlier transfers are
     /// through. Asking again for one already waiting or moving does nothing.
+    /// A checkpoint split across several files is refused up front (`blob.refuseSplit`).
     pub fn start(self: *Syncer, host: []const u8, entry: config.HostEntry, path: []const u8) !void {
+        try blob.refuseSplit(self.gpa, self.io, path);
         try self.request(host, entry, .push, path, stemOf(path), "");
     }
 
@@ -497,6 +499,24 @@ test "a transfer waiting to retry an unreachable host is cancelled at once" {
     try testing.expect(took < 5 * std.time.ns_per_s);
     var buf: [64]u8 = undefined;
     try testing.expectEqualStrings("Cancelled", j.status(&buf));
+}
+
+test "a split checkpoint is refused, not sent as one shard" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    _ = try blob.writeTestModel(io, tmp.dir, "m-00001-of-00002.safetensors", 4096, 1);
+    _ = try blob.writeTestModel(io, tmp.dir, "m-00002-of-00002.safetensors", 4096, 2);
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    const path = try std.Io.Dir.path.join(gpa, &.{ root, "m-00001-of-00002.safetensors" });
+    defer gpa.free(path);
+
+    var s = Syncer.init(gpa, io);
+    defer s.deinit();
+    try testing.expectError(error.SplitCheckpoint, s.start("far", .{ .spawn = false }, path));
+    try testing.expect(s.forHost("far") == null);
 }
 
 test "a second file for a busy host waits its turn, and is not missing there meanwhile" {

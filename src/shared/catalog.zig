@@ -483,7 +483,7 @@ pub const Catalog = struct {
     /// meaning: `load` ignores unknown fields and `scan` reuses an entry whose
     /// size and mtime still match, so a new role would read as "this file can be
     /// nothing" on every cached entry and no rescan would fix it.
-    const index_version: u32 = 2;
+    const index_version: u32 = 3;
 
     /// What `load` demands of a cached entry beyond the format version: the
     /// fingerprint of the rules that produced it, so a new probe or a widened
@@ -616,7 +616,8 @@ pub fn scan(
         if (st.kind != .file) continue;
         const path = try a.dupe(u8, f);
         if ((try seen.getOrPut(gpa, path)).found_existing) continue;
-        try classifyOrReuse(a, gpa, io, &list, prev, path, st, &rep);
+        const stamp = (try fileStamp(gpa, io, path, st)) orelse continue;
+        try classifyOrReuse(a, gpa, io, &list, prev, path, stamp, &rep);
     }
     for (folders) |folder| {
         // Through cwd so a relative folder works too (tests); an absolute one is
@@ -638,12 +639,33 @@ pub fn scan(
             if (st.kind != .file) continue;
             const path = try std.Io.Dir.path.join(a, &.{ folder, ent.path });
             if ((try seen.getOrPut(gpa, path)).found_existing) continue;
-            try classifyOrReuse(a, gpa, io, &list, prev, path, st, &rep);
+            const stamp = (try fileStamp(gpa, io, path, st)) orelse continue;
+            try classifyOrReuse(a, gpa, io, &list, prev, path, stamp, &rep);
         }
     }
     std.mem.sort(Entry, list.items, {}, pathLessThan);
     cat.entries = list.items;
     return cat;
+}
+
+const Stamp = struct { size: u64, mtime_ns: i64 };
+
+/// Size and mtime as the index keys an entry, null for a file not listed on its own:
+/// a split checkpoint is listed once, at its first shard, with every shard's bytes
+/// and the newest shard's mtime, so a change to any of them is a change to it.
+fn fileStamp(gpa: std.mem.Allocator, io: std.Io, path: []const u8, st: std.Io.File.Stat) !?Stamp {
+    const base = std.Io.Dir.path.basename(path);
+    if (tp.sharded.isLaterShard(base)) return null;
+    var stamp: Stamp = .{ .size = st.size, .mtime_ns = clampNs(st.mtime.nanoseconds) };
+    const set = (tp.sharded.resolve(gpa, io, std.Io.Dir.cwd(), path) catch return stamp) orelse return stamp;
+    defer set.deinit(gpa);
+    stamp.size = 0;
+    for (set.files) |f| {
+        const s = std.Io.Dir.cwd().statFile(io, f, .{}) catch return stamp;
+        stamp.size += s.size;
+        stamp.mtime_ns = @max(stamp.mtime_ns, clampNs(s.mtime.nanoseconds));
+    }
+    return stamp;
 }
 
 fn classifyOrReuse(
@@ -653,12 +675,12 @@ fn classifyOrReuse(
     list: *std.ArrayList(Entry),
     prev: ?*const Catalog,
     path: []const u8,
-    st: std.Io.File.Stat,
+    stamp: Stamp,
     rep: *ScanReport,
 ) !void {
     rep.files += 1;
-    const mtime = clampNs(st.mtime.nanoseconds);
-    if (prev) |p| if (p.find(path)) |old| if (old.size == st.size and old.mtime_ns == mtime) {
+    const mtime = stamp.mtime_ns;
+    if (prev) |p| if (p.find(path)) |old| if (old.size == stamp.size and old.mtime_ns == mtime) {
         var e = try old.dupe(a);
         e.path = path;
         try list.append(a, e);
@@ -666,7 +688,7 @@ fn classifyOrReuse(
         return;
     };
     rep.probed += 1;
-    try list.append(a, try probe(a, gpa, io, path, st.size, mtime));
+    try list.append(a, try probe(a, gpa, io, path, stamp.size, mtime));
 }
 
 /// Classify one file from its header. Never fails: a file that cannot be read
@@ -681,6 +703,8 @@ pub fn probe(a: std.mem.Allocator, gpa: std.mem.Allocator, io: std.Io, path: []c
     defer c.deinit();
     e.header_hash = headerHash(&c);
     const store = c.store();
+    // A shard's file name says nothing; the model folder does.
+    if (c == .sharded) e.name = try a.dupe(u8, tp.sharded.displayName(io, path));
 
     var unsupported_arch: ?[]const u8 = null;
     var kbuf: [96]u8 = undefined;
@@ -723,7 +747,7 @@ pub fn probe(a: std.mem.Allocator, gpa: std.mem.Allocator, io: std.Io, path: []c
     inline for (@typeInfo(Family).@"enum".field_values) |value| {
         const fam: Family = @fromBackingInt(value);
         inline for ([_]Component{ .conditioner, .conditioner2, .decoder, .decoder2 }) |comp| {
-            if (model_spec.storeFits(store, fam, comp)) e.side.set(fam, comp);
+            if (model_spec.storeFits(store, fam, comp) or try fitsUnderDiffusersNames(gpa, store, fam, comp)) e.side.set(fam, comp);
         }
         if (model_spec.previewFits(store, fam)) e.preview.fams[value] = true;
     }
@@ -760,6 +784,24 @@ pub fn probe(a: std.mem.Allocator, gpa: std.mem.Allocator, io: std.Io, path: []c
         e.note = try a.print("architecture '{s}' is not supported", .{l.arch});
     };
     return e;
+}
+
+/// `storeFits` for a component saved under diffusers' names, through the same renamed
+/// view the pipeline loads it with.
+fn fitsUnderDiffusersNames(gpa: std.mem.Allocator, store: tp.weights.WeightStore, fam: Family, comp: Component) !bool {
+    const spec = pipeline.componentSpec(fam, comp) catch return false;
+    const d = spec.diffusers orelse return false;
+    for (spec.prefixes) |pfx| {
+        var buf: [256]u8 = undefined;
+        if (pfx.len + d.probe.len > buf.len) continue;
+        @memcpy(buf[0..pfx.len], pfx);
+        @memcpy(buf[pfx.len..][0..d.probe.len], d.probe);
+        if (store.get(buf[0 .. pfx.len + d.probe.len]) == null) continue;
+        var view = try tp.weights.Prefixed.initRenamed(gpa, store, pfx, d.rename);
+        defer view.deinit(gpa);
+        return model_spec.storeFits(view.store(), fam, comp);
+    }
+    return false;
 }
 
 fn archKey(buf: []u8, arch: []const u8, key: []const u8) []const u8 {
@@ -1097,6 +1139,36 @@ test "queries: classes, towers by width, side donors, previews" {
     const pv = try cat.previewsFor(gpa, .anima);
     defer gpa.free(pv);
     try testing.expectEqual(@as(usize, 1), pv.len);
+}
+
+test "a split checkpoint is one entry named by its model folder, and a diffusers VAE fits" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tree = try Tree.init(gpa);
+    defer tree.deinit(gpa);
+    const s1 = try stFile(gpa, &.{.{ .name = "a", .dims = &.{4} }});
+    defer gpa.free(s1);
+    const s2 = try stFile(gpa, &.{.{ .name = "b", .dims = &.{8} }});
+    defer gpa.free(s2);
+    try tree.put(io, "Foo-1.5/transformer/m-00001-of-00002.safetensors", s1);
+    try tree.put(io, "Foo-1.5/transformer/m-00002-of-00002.safetensors", s2);
+    // Fibo's Wan 2.2 decoder at its 48-channel latent, under diffusers' names.
+    const vae = try stFile(gpa, &.{
+        .{ .name = "decoder.up_blocks.0.upsampler.time_conv.weight", .dims = &.{1} },
+        .{ .name = "decoder.up_blocks.0.resnets.0.norm1.gamma", .dims = &.{ 1024, 1, 1, 1 } },
+        .{ .name = "decoder.conv_in.weight", .dims = &.{ 1024, tp.models.fibo.channels, 3, 3, 3 } },
+    });
+    defer gpa.free(vae);
+    try tree.put(io, "Foo-1.5/vae/diffusion_pytorch_model.safetensors", vae);
+
+    var cat = try scan(gpa, io, &.{tree.root}, &.{}, null, null);
+    defer cat.deinit();
+    try testing.expectEqual(@as(usize, 2), cat.entries.len);
+    const split = cat.entries[0];
+    try testing.expect(std.mem.endsWith(u8, split.path, "m-00001-of-00002.safetensors"));
+    try testing.expectEqualStrings("Foo-1.5", split.stem());
+    try testing.expectEqual(@as(u64, s1.len + s2.len), split.size);
+    try testing.expect(cat.entries[1].side.has(.fibo, .decoder));
 }
 
 test "a folder inside another listed folder, or a named file, is one entry" {
