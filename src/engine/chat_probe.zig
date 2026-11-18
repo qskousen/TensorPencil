@@ -10,6 +10,7 @@
 //! `zig build chat-probe -- --config <path> [--message <text>]... [--seed N] [--repeat N]`
 //! `zig build chat-probe -- --config <path> --scenario [--seed N]`
 //! `zig build chat-probe -- --config <path> --complete [--think] [--seed N]`
+//! `zig build chat-probe -- --config <path> --message <text>... --then-model <gguf>`
 //!
 //! `--repeat N` re-runs the messages N times, resetting between: same ids, same
 //! sampling seeds, same everything, so a result that varies across repeats is a
@@ -23,6 +24,10 @@
 //! model reload carrying the transcript, reset, and an image turn where the model has
 //! vision) and prints a hash of the reply and of the session's ids after each. Two
 //! builds that print the same lines ran the same tokens.
+//!
+//! `--then-model` carries the transcript into a second model, as switching models in
+//! the app does, and runs one more turn there. Under `-Dprivacy=false` with
+//! `TP_DUMP_CTX` set, the dump shows what the second model was handed.
 //!
 //! `--complete` checks `Session.complete` leaves the chat alone: a chat with a
 //! completion run between its turns must continue byte-identically, prefilling no
@@ -51,6 +56,7 @@ pub fn main(init: std.process.Init) !void {
     var scenario = false;
     var complete = false;
     var think = false;
+    var then_model: ?[]const u8 = null;
     var messages: std.ArrayList([]const u8) = .empty;
     var i: usize = 1;
     while (i < args.len) : (i += 1) {
@@ -69,6 +75,9 @@ pub fn main(init: std.process.Init) !void {
             scenario = true;
         } else if (std.mem.eql(u8, a, "--complete")) {
             complete = true;
+        } else if (std.mem.eql(u8, a, "--then-model") and has_next) {
+            i += 1;
+            then_model = args[i];
         } else if (std.mem.eql(u8, a, "--think")) {
             think = true;
         } else if (std.mem.eql(u8, a, "--repeat") and has_next) {
@@ -98,7 +107,7 @@ pub fn main(init: std.process.Init) !void {
         if (ok != .pass) std.process.exit(if (ok == .inconclusive) 2 else 1);
         return;
     }
-    const s = try chat.Session.init(arena, gpa, io, noopWake, opts);
+    var s = try chat.Session.init(arena, gpa, io, noopWake, opts);
     defer s.deinit();
 
     for (0..repeat) |rep| {
@@ -130,6 +139,20 @@ pub fn main(init: std.process.Init) !void {
             , .{ rep, turn, v.text.items.len, chat.Session.thoughtLen(v), v.thought_primed, v.text.items });
             try out.flush();
         }
+    }
+
+    if (then_model) |path| {
+        cfg.llm_model.set(path);
+        const opts2 = try chat.sessionOptions(arena, &cfg, seed);
+        const msgs = s.detachTranscript();
+        s.deinit();
+        s = chat.Session.init(arena, gpa, io, noopWake, opts2) catch |err| {
+            try out.print("[probe] loading {s}: {t}\n", .{ path, err });
+            try out.flush();
+            std.process.exit(1);
+        };
+        try s.adoptTranscript(msgs);
+        try runTurn(s, io, out, "then-model", "Answer the last question again in one sentence.");
     }
 }
 

@@ -315,6 +315,20 @@ pub const Variant = struct {
         return .{ .open = r.open, .close = r.close };
     }
 
+    /// What this reply hands a later render: its text as generated when the loaded
+    /// model writes its markers (`owns`), so a model's own turns render
+    /// byte-identically and keep their cached prefix; else the answer and the
+    /// thought apart, so another model's markup never reaches the prompt as prose.
+    pub fn replayParts(v: *const Variant, owns: *const fn (toolcall.Reasoning) bool) ReplayParts {
+        const gen: toolcall.Reasoning = if (v.reason_open.len > 0 and v.reason_close.len > 0)
+            .{ .open = v.reason_open, .close = v.reason_close }
+        else
+            return .{ .content = v.text.items };
+        if (owns(gen)) return .{ .content = v.text.items };
+        const s = toolcall.splitThought(v.text.items, gen, v.thought_primed);
+        return .{ .content = s.answer, .reasoning = s.think };
+    }
+
     pub fn deinit(self: *Variant, gpa: std.mem.Allocator) void {
         self.text.deinit(gpa);
         if (self.reason_open.len > 0) gpa.free(self.reason_open);
@@ -323,6 +337,12 @@ pub const Variant = struct {
         self.images.deinit(gpa);
     }
 };
+
+fn liveOwns(r: toolcall.Reasoning) bool {
+    return chat.ownsReasoning(.{ .open = r.open, .close = r.close });
+}
+
+pub const ReplayParts = struct { content: []const u8, reasoning: ?[]const u8 = null };
 
 pub const Message = struct {
     role: Role,
@@ -1827,7 +1847,8 @@ pub const Session = struct {
             .user => try chat.appendUser(&self.tok, self.gpa, m.activeConst().text.items, &self.ids),
             .assistant => {
                 try chat.openAssistant(&self.tok, self.gpa, &self.ids);
-                const t = m.activeConst().text.items;
+                // Hand glue has no slot for another model's thought, so it is dropped.
+                const t = m.activeConst().replayParts(liveOwns).content;
                 if (t.len > 0) try self.tok.encode(self.gpa, t, &self.ids);
                 try chat.closeAssistant(self.gpa, &self.ids);
             },
@@ -2903,10 +2924,12 @@ pub const Session = struct {
                 if (m.activeConst().text.items.len > 0)
                     try parts.append(sa, .{ .text = m.activeConst().text.items });
                 try msgs.append(sa, .{ .role = .user, .parts = parts.items });
-            } else try msgs.append(sa, .{
-                .role = if (m.role == .user) .user else .assistant,
-                .content = m.activeConst().text.items,
-            });
+            } else if (m.role == .user) {
+                try msgs.append(sa, .{ .role = .user, .content = m.activeConst().text.items });
+            } else {
+                const p = m.activeConst().replayParts(liveOwns);
+                try msgs.append(sa, .{ .role = .assistant, .content = p.content, .reasoning_content = p.reasoning });
+            }
         }
 
         var desired: std.ArrayList(u32) = .empty;
@@ -3560,6 +3583,46 @@ test "Markers: the chat model's own entry becomes the override, and none clears 
     const none: Markers = .of(&cfg);
     none.adopt();
     try std.testing.expect(chat.reasoning_override == null);
+}
+
+test "replayParts: a reply keeps its text for the model that writes its markers, and splits for another" {
+    const gpa = std.testing.allocator;
+    const Owns = struct {
+        fn think(r: toolcall.Reasoning) bool {
+            return std.mem.eql(u8, r.open, "<think>");
+        }
+    };
+    var v: Variant = .{};
+    defer v.text.deinit(gpa);
+    try v.text.appendSlice(gpa, "<|channel>thought\nweighing it<channel|>The answer.");
+    // No recorded markers: nothing to split by.
+    try std.testing.expectEqualStrings(v.text.items, v.replayParts(Owns.think).content);
+
+    var open_m = "<|channel>thought".*;
+    var close_m = "<channel|>".*;
+    v.reason_open = &open_m;
+    v.reason_close = &close_m;
+    const p = v.replayParts(Owns.think);
+    try std.testing.expectEqualStrings("The answer.", p.content);
+    try std.testing.expect(std.mem.find(u8, p.reasoning.?, "weighing it") != null);
+    try std.testing.expect(std.mem.find(u8, p.reasoning.?, "<channel|>") == null);
+
+    // A primed reply never wrote its open marker.
+    v.text.clearRetainingCapacity();
+    try v.text.appendSlice(gpa, "weighing it<channel|>The answer.");
+    v.thought_primed = true;
+    try std.testing.expectEqualStrings("The answer.", v.replayParts(Owns.think).content);
+
+    // The model that wrote it gets its own text back byte for byte.
+    var t_open = "<think>".*;
+    var t_close = "</think>".*;
+    v.reason_open = &t_open;
+    v.reason_close = &t_close;
+    v.text.clearRetainingCapacity();
+    try v.text.appendSlice(gpa, "x</think>\n\ny");
+    const same = v.replayParts(Owns.think);
+    try std.testing.expectEqualStrings(v.text.items, same.content);
+    try std.testing.expect(same.reasoning == null);
 }
 
 test "resolveMaxNew: 0 means the context ceiling, any other value passes through" {

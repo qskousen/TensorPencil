@@ -284,9 +284,6 @@
 - gui: a transcript does not record the system prompt it was generated under, so
   reloading replays an old conversation under current settings (e.g. with or
   without the image-tool description). Same class as the markers were
-- gui: replaying a conversation into a DIFFERENT model feeds the old model's
-  reasoning markup in as literal content; real chat templates vary in whether
-  they keep prior reasoning at all (Qwen's drops it)
 - studio Expand mode (the LLM writes the middle of the prompt from an idea), what is left.
   Every layer is in, from `chat.Session.complete` to the studio composer; checked by
   `chat-probe --complete`, `serve-probe --complete [--cancel]`, `hosts-probe --expand`

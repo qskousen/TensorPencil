@@ -174,6 +174,21 @@ pub fn reasoningAt(effort: ReasoningEffort) ?Reasoning {
     return reasoningForEffort(family, effort);
 }
 
+/// Whether the loaded model writes `r` itself, at any effort.
+pub fn ownsReasoning(r: Reasoning) bool {
+    const eql = struct {
+        fn f(a: Reasoning, b: Reasoning) bool {
+            return std.mem.eql(u8, a.open, b.open) and std.mem.eql(u8, a.close, b.close);
+        }
+    }.f;
+    if (!familySupportsReasoningEffort(family) or reasoning_override != null)
+        return if (reasoning()) |cur| eql(cur, r) else false;
+    for (std.enums.values(ReasoningEffort)) |e| {
+        if (reasoningForEffort(family, e)) |cur| if (eql(cur, r)) return true;
+    }
+    return false;
+}
+
 pub fn familySupportsReasoningEffort(f: Family) bool {
     return f == .k2_horizon;
 }
@@ -595,6 +610,25 @@ test "setReasoningOverride copies the markers, wins over the family, and clears"
     try std.testing.expectError(error.MarkerTooLong, setReasoningOverride(.{ .open = &long, .close = "y" }));
     try setReasoningOverride(null);
     try std.testing.expect(reasoning_override == null);
+}
+
+test "ownsReasoning accepts every effort's markers for K2 and only the live pair otherwise" {
+    const saved_family = family;
+    const saved_override = reasoning_override;
+    const saved_observed = reasoning_observed;
+    defer {
+        setFamily(saved_family);
+        reasoning_override = saved_override;
+        reasoning_observed = saved_observed;
+    }
+    reasoning_override = null;
+    reasoning_observed = null;
+    setFamily(.k2_horizon);
+    try std.testing.expect(ownsReasoning(.{ .open = "<ifm|think_fast>", .close = "</ifm|think_fast>" }));
+    try std.testing.expect(!ownsReasoning(.{ .open = "<think>", .close = "</think>" }));
+    setFamily(.chatml);
+    try std.testing.expect(ownsReasoning(.{ .open = "<think>", .close = "</think>" }));
+    try std.testing.expect(!ownsReasoning(.{ .open = "<|channel>thought", .close = "<channel|>" }));
 }
 
 test "reasoning descriptor is family-scoped" {

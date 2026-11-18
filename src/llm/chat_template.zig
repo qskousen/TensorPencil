@@ -98,6 +98,10 @@ pub const Message = struct {
     /// On a `.tool` message: which `ToolCall.id` this result answers. Emitted
     /// only when non-empty (see `ToolCall.id`).
     tool_call_id: []const u8 = "",
+    /// An assistant turn's thought, apart from `content`; the template decides
+    /// whether to keep it. Null leaves it undefined, which makes a template that
+    /// splits `content` itself do so.
+    reasoning_content: ?[]const u8 = null,
 };
 
 /// How a family's single image-placeholder token expands into the real image
@@ -427,6 +431,7 @@ fn buildGlobals(a: std.mem.Allocator, opts: RenderOpts) !jinja.Value {
         };
         // Absent (not empty-string) when unset: templates test `is defined`.
         if (m.tool_call_id.len > 0) try d.put(a, "tool_call_id", .{ .str = m.tool_call_id });
+        if (m.reasoning_content) |r| try d.put(a, "reasoning_content", .{ .str = r });
         try msgs.items.append(a, .{ .dict = d });
     }
     const g = try a.create(jinja.Dict);
@@ -1174,4 +1179,20 @@ test "chat_template: gemma3 image placeholder expands to the real block at the r
     // Exactly one open + one close marker survive (the block, not a stray).
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u32, got.items, &.{open}));
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u32, got.items, &.{close}));
+}
+
+test "an assistant turn's reasoning_content reaches the template apart from its content" {
+    const gpa = std.testing.allocator;
+    var ct = try ChatTemplate.qwen35Fixed(gpa);
+    defer ct.deinit();
+    const msgs = [_]Message{
+        .{ .role = .user, .content = "q1" },
+        .{ .role = .assistant, .content = "A1", .reasoning_content = "R1" },
+        .{ .role = .user, .content = "q2" },
+    };
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(gpa);
+    try ct.renderString(gpa, .{ .messages = &msgs, .enable_thinking = true, .add_generation_prompt = true }, &out);
+    errdefer std.debug.print("{s}\n", .{out.items});
+    try std.testing.expect(std.mem.find(u8, out.items, "<think>\nR1\n</think>\n\nA1<|im_end|>") != null);
 }
