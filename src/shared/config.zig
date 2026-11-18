@@ -37,9 +37,9 @@ pub const max_path = 1024;
 /// Capacity for the editable system prompt.
 pub const max_prompt = 8192;
 
-/// The simple built-in system prompt used when the user hasn't set one. The
-/// image-tool instructions (in chat.zig) are appended to this automatically
-/// when a diffusion model is configured, this stays tool-agnostic.
+/// A new settings file's system prompt. Clearing it sends none, so a template's
+/// own default applies. Stays tool-agnostic: chat.zig appends the image-tool
+/// instructions when a diffusion model is configured.
 pub const default_system_prompt = "You are a helpful assistant.";
 
 /// Which workload gets VRAM preference when chat and image generation compete

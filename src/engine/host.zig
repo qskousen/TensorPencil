@@ -492,6 +492,7 @@ pub const Host = struct {
             .chat_pause => |p| drv.setLlmPaused(p.paused),
             .chat_new => drv.newChat(),
             .chat_adopt => |a| self.adopt(a.messages),
+            .chat_set_system => |c| drv.setConversationSystem(c.prompt),
             .chat_select_variant => |sv| if (drv.uiSession()) |s| {
                 // The session's own API navigates the LAST message only.
                 if (@as(usize, sv.msg) + 1 == s.messages.items.len) drv.selectVariant(sv.variant);
@@ -847,6 +848,7 @@ pub const Host = struct {
                     } else |_| {}
                 }
                 if (wv.gen_model.len > 0) v.gen_model = gpa.dupe(u8, wv.gen_model) catch "";
+                if (wv.gen_system) |g| v.gen_system = gpa.dupe(u8, g) catch null;
                 v.images.appendSlice(gpa, wv.images) catch {};
             }
             m.cur = @min(wm.cur, m.variants.items.len - 1);
@@ -1024,6 +1026,7 @@ pub const Host = struct {
         defer if (locked) drv.carry_mu.unlock(self.io);
 
         var h = std.hash.Wyhash.init(0x7061);
+        h.update(drv.convSystem());
         h.update(std.mem.asBytes(&msgs.len));
         for (msgs) |*m| {
             h.update(std.mem.asBytes(&m.variants.items.len));
@@ -1038,6 +1041,7 @@ pub const Host = struct {
                 h.update(v.reason_open);
                 h.update(v.reason_close);
                 h.update(v.gen_model);
+                h.update(v.gen_system orelse "\x00null");
             }
         }
         const shape = h.final();
@@ -1088,6 +1092,7 @@ pub const Host = struct {
                     .reason_open = v.reason_open,
                     .reason_close = v.reason_close,
                     .gen_model = v.gen_model,
+                    .gen_system = v.gen_system,
                     .stats = v.stats,
                     .images = v.images.items,
                 };
@@ -1104,7 +1109,7 @@ pub const Host = struct {
                 .attachments = att,
             };
         }
-        return self.emitOk(.{ .transcript = .{ .messages = out } });
+        return self.emitOk(.{ .transcript = .{ .messages = out, .system = self.drv.convSystem() } });
     }
 
     fn imageInfo(d: ?*diffuser.Diffuser, gi: *const diffuser.GenImage) wire.ImageInfo {

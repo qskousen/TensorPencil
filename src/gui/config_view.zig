@@ -617,7 +617,8 @@ pub fn render(cfg: *config.Config, m: *const mirror.Mirror, u: *const models.Uni
         "next reply.");
 
     section("System prompt");
-    help("Sent to the model at the start of every conversation. When a diffusion " ++
+    help("Sent to the model at the start of every conversation. Leave it empty to send " ++
+        "none, which lets the model's own template use its default. When a diffusion " ++
         "model is configured, the image-tool instructions are appended automatically. " ++
         "Save named prompts and switch between them with the library row below.");
     sysPromptRow(cfg);

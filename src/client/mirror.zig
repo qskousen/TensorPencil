@@ -49,6 +49,7 @@ pub const Variant = struct {
     reason_open: []u8 = "",
     reason_close: []u8 = "",
     gen_model: []u8 = "",
+    gen_system: ?[]u8 = null,
     stats: wire.TurnStats = .{},
     images: std.ArrayList(ImageId) = .empty,
 
@@ -57,6 +58,7 @@ pub const Variant = struct {
         if (self.reason_open.len > 0) gpa.free(self.reason_open);
         if (self.reason_close.len > 0) gpa.free(self.reason_close);
         if (self.gen_model.len > 0) gpa.free(self.gen_model);
+        if (self.gen_system) |g| gpa.free(g);
         self.images.deinit(gpa);
     }
 };
@@ -314,6 +316,9 @@ pub const Mirror = struct {
     /// Longest side a preview is fetched at (0 = full size). A view sets it to
     /// what it draws, so a 200 px tile does not move a 4 MiB frame.
     preview_max_edge: u32 = 0,
+    /// The system prompt the conversation's next message runs under (gpa-owned),
+    /// or null when the host has not said.
+    conv_system: ?[]u8 = null,
     /// Bumped on every structural transcript change (a `transcript` event), so
     /// a view holding indices knows to drop them.
     transcript_rev: u64 = 0,
@@ -395,8 +400,14 @@ pub const Mirror = struct {
         self.asked_for.clearRetainingCapacity();
     }
 
+    fn setConvSystem(self: *Mirror, s: ?[]const u8) void {
+        if (self.conv_system) |c| self.gpa.free(c);
+        self.conv_system = if (s) |v| self.gpa.dupe(u8, v) catch null else null;
+    }
+
     /// Forget the host entirely (it restarted, or the link is gone).
     pub fn clear(self: *Mirror) void {
+        self.setConvSystem(null);
         for (self.messages.items) |*m| m.deinit(self.gpa);
         self.messages.clearRetainingCapacity();
         for (self.images.items) |*im| im.deinit(self.gpa);
@@ -498,6 +509,7 @@ pub const Mirror = struct {
                 .reason_open = v.reason_open,
                 .reason_close = v.reason_close,
                 .gen_model = v.gen_model,
+                .gen_system = v.gen_system,
                 .stats = v.stats,
                 .images = v.images.items,
             };
@@ -595,6 +607,7 @@ pub const Mirror = struct {
             .transcript => |t| {
                 for (self.messages.items) |*m| m.deinit(gpa);
                 self.messages.clearRetainingCapacity();
+                self.setConvSystem(t.system);
                 for (t.messages) |wm| {
                     var m: Message = .{ .role = wm.role, .synthetic = wm.synthetic, .cur = wm.cur };
                     for (wm.variants) |wv| {
@@ -606,6 +619,7 @@ pub const Mirror = struct {
                         v.reason_open = @constCast(dupeStr(gpa, wv.reason_open));
                         v.reason_close = @constCast(dupeStr(gpa, wv.reason_close));
                         v.gen_model = @constCast(dupeStr(gpa, wv.gen_model));
+                        if (wv.gen_system) |g| v.gen_system = gpa.dupe(u8, g) catch null;
                         v.images.appendSlice(gpa, wv.images) catch {};
                         m.variants.append(gpa, v) catch {
                             v.deinit(gpa);

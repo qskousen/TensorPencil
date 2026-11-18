@@ -227,14 +227,39 @@ fn imageTools(images_enabled: bool) ?[]const chat_template.Tool {
 
 /// Compose the effective system prompt: the configured base, with the
 /// image-tool description appended when the image tool is available and the
-/// family has no native tool format. Shared by session init and the live
-/// `updateSettings` restage so both build it the same way. Caller owns the
-/// returned slice.
+/// family has no native tool format. Empty sends no system turn, which leaves a
+/// template its own default (Magistral's turns its thinking on). Shared by session
+/// init and the live `updateSettings` restage so both build it the same way. Caller
+/// owns the returned slice.
 fn composeSystemText(gpa: std.mem.Allocator, images_enabled: bool, base: []const u8) ![]u8 {
-    if (images_enabled and !nativeImageTool())
+    if (images_enabled and !nativeImageTool()) {
+        if (base.len == 0) return gpa.dupe(u8, image_tool_prompt);
         return gpa.print("{s}\n\n{s}", .{ base, image_tool_prompt });
+    }
     return gpa.dupe(u8, base);
 }
+
+/// A system prompt as the user set it (`base`, what a reply records) and as the
+/// model is sent it (`text`). gpa-owned, built and freed together.
+const SystemPrompt = struct {
+    base: []const u8 = "",
+    text: []const u8 = "",
+
+    fn init(gpa: std.mem.Allocator, images_enabled: bool, base: []const u8) !SystemPrompt {
+        const text = try composeSystemText(gpa, images_enabled, base);
+        errdefer gpa.free(text);
+        return .{ .base = try gpa.dupe(u8, base), .text = text };
+    }
+
+    fn deinit(self: SystemPrompt, gpa: std.mem.Allocator) void {
+        gpa.free(self.base);
+        gpa.free(self.text);
+    }
+
+    fn eql(a: SystemPrompt, b: SystemPrompt) bool {
+        return std.mem.eql(u8, a.base, b.base) and std.mem.eql(u8, a.text, b.text);
+    }
+};
 
 pub const Role = enum { user, assistant };
 
@@ -295,6 +320,9 @@ pub const Variant = struct {
     reason_open: []u8 = "",
     reason_close: []u8 = "",
     gen_model: []u8 = "",
+    /// The system prompt this take was generated under, as the user set it
+    /// ("" when none was sent). gpa-owned; null is not recorded.
+    gen_system: ?[]u8 = null,
     /// This take's measurement, shown in the message footer (see `TurnStats`).
     /// Per VARIANT, not per message: each regenerate is its own turn, with its
     /// own rates and its own context length.
@@ -334,9 +362,22 @@ pub const Variant = struct {
         if (self.reason_open.len > 0) gpa.free(self.reason_open);
         if (self.reason_close.len > 0) gpa.free(self.reason_close);
         if (self.gen_model.len > 0) gpa.free(self.gen_model);
+        if (self.gen_system) |g| gpa.free(g);
         self.images.deinit(gpa);
     }
 };
+
+/// The system prompt the conversation last ran under: its latest reply that
+/// recorded one. Null when none did (a transcript saved before replies recorded it).
+pub fn recordedSystem(msgs: []const Message) ?[]const u8 {
+    var i = msgs.len;
+    while (i > 0) {
+        i -= 1;
+        if (msgs[i].role != .assistant) continue;
+        if (msgs[i].activeConst().gen_system) |g| return g;
+    }
+    return null;
+}
 
 fn liveOwns(r: toolcall.Reasoning) bool {
     return chat.ownsReasoning(.{ .open = r.open, .close = r.close });
@@ -472,9 +513,10 @@ const TokenSink = struct {
 
 pub const Options = struct {
     model_path: []const u8,
-    /// Base system prompt sent at the start of every conversation. The image
-    /// tool description is appended to it when `images_enabled` is set.
-    system_prompt: []const u8 = "You are a helpful assistant.",
+    /// Base system prompt sent at the start of every conversation, or none when
+    /// empty. The image tool description is appended to it when `images_enabled`
+    /// is set.
+    system_prompt: []const u8 = "",
     /// KV window ceiling; growth commits rows lazily up to this. `null` (the
     /// default) auto-sizes to the model's trained context length (capped at
     /// `auto_context_cap`), so a session isn't silently clipped to a fixed
@@ -621,7 +663,7 @@ fn toReasoningEffort(e: config.ReasoningEffort) chat.ReasoningEffort {
 pub fn sessionOptions(arena: std.mem.Allocator, cfg: *const config.Config, seed: u64) !Options {
     return .{
         .model_path = try arena.dupe(u8, cfg.llm_model.opt() orelse return error.NoModelConfigured),
-        .system_prompt = try arena.dupe(u8, cfg.system_prompt.opt() orelse config.default_system_prompt),
+        .system_prompt = try arena.dupe(u8, cfg.system_prompt.slice()),
         .seed = seed,
         .sampling = samplingParams(cfg),
         .backend = pipeline_map.toPipelineBackend(cfg.llm_backend),
@@ -730,9 +772,9 @@ pub const Session = struct {
     /// thoughts are stripped (`strip_thinking`) instead of accumulating. Null =>
     /// the model shipped no template, or a vision session, the hand glue runs.
     template: ?chat_template.ChatTemplate = null,
-    /// The full system prompt (base + image-tool description), the BOS string the
-    /// template emits, and whether reasoning is on, the render inputs.
-    system_text: []const u8 = "",
+    /// The system prompt, the BOS string the template emits, and whether reasoning
+    /// is on, the render inputs.
+    system: SystemPrompt = .{},
     bos_str: []const u8 = "",
     eos_str: []const u8 = "",
     opts: engine.Options,
@@ -747,15 +789,14 @@ pub const Session = struct {
     /// throughout a turn, so a live edit must not land mid-generation. Already
     /// resolved (0 -> the context ceiling), so the boundary is a plain copy.
     pending_max_new_tokens: usize = 0,
-    /// A changed system prompt staged by `updateSettings` (UI thread), gpa-owned,
-    /// adopted into `system_text` by `submit`/`regenerate` at the next turn
-    /// boundary, same discipline as `pending_sampling` (the worker reads
-    /// `system_text` mid-turn in `buildRenderedTurn`, so it must not be swapped
-    /// under it). Only staged for render-driven (template) sessions, where the
+    /// A changed system prompt staged by `updateSettings` (UI thread), adopted
+    /// into `system` by `submit`/`regenerate` at the next turn boundary, same
+    /// discipline as `pending_sampling` (the worker reads `system` mid-turn in
+    /// `buildRenderedTurn`, so it must not be swapped under it). Only staged for render-driven (template) sessions, where the
     /// re-rendered system turn + reconcile apply it on the next message; the
     /// hand-glue path can't change it live (`Driver.applySettings` reloads
     /// there). Null when nothing is pending.
-    pending_system_text: ?[]const u8 = null,
+    pending_system: ?SystemPrompt = null,
     /// Thought markers staged by `updateSettings`, adopted at the next turn
     /// boundary: the worker reads `chat.reasoning()` while it splits a reply.
     pending_markers: Markers = .{},
@@ -1165,7 +1206,7 @@ pub const Session = struct {
         self.pending_sampling = cfg.sampling;
         // MUST be set explicitly, like every field here: the session is
         // `gpa.create`d, so the struct default never runs (see the
-        // `pending_system_text` note below).
+        // `pending_system` note below).
         self.pending_max_new_tokens = self.opts.max_new_tokens;
         self.seeds = sample.SeedSeq.init(cfg.seed);
         // Let the decode loop enact arbiter-published VRAM targets on the worker
@@ -1223,13 +1264,13 @@ pub const Session = struct {
         self.pending_restore = null;
         // MUST be nulled explicitly: the session is `gpa.create`d (undefined
         // memory), so the field's `= null` default does NOT apply. Left
-        // undefined, `adoptPendingSystemText` reads it as a live pointer at the
-        // first turn, frees the real `system_text`, and swaps in garbage, the
+        // undefined, `adoptPendingSystem` reads it as a live pointer at the
+        // first turn, frees the real `system`, and swaps in garbage, the
         // rendered prompt then concatenates a wild-length slice (OOM / integer
         // overflow). Only surfaced once a template session actually renders the
         // system prompt (e.g. Mistral `[INST]`); the first buggy turn happens to
         // leave null behind, so a later session on the reused slot "works".
-        self.pending_system_text = null;
+        self.pending_system = null;
         // Same `gpa.create` undefined-memory trap: these have `= default`
         // declarations that do NOT apply, and both are read (control by the VRAM
         // arbiter poll, suspended_midturn by the worker) before their first
@@ -1292,8 +1333,8 @@ pub const Session = struct {
         // System prompt: the configured base prompt, with the image-tool
         // description appended when the image tool is available. Prefilled on
         // the first turn (the uncached prefix of `ids`); never shown in the UI.
-        self.system_text = try composeSystemText(gpa, self.images_enabled, cfg.system_prompt);
-        try chat.appendSystem(&self.tok, self.gpa, self.system_text, &self.ids);
+        self.system = try .init(gpa, self.images_enabled, cfg.system_prompt);
+        try chat.appendSystem(&self.tok, self.gpa, if (self.system.text.len > 0) self.system.text else null, &self.ids);
 
         // Render-driven templating: load the model's own chat_template. Drives
         // text AND vision turns (the render's image placeholders expand to the
@@ -1490,14 +1531,52 @@ pub const Session = struct {
         return self.template != null;
     }
 
-    /// Adopt a system-prompt change staged by `updateSettings`, at a turn
+    /// Stage `base` as the conversation's system prompt from the next message on
+    /// (UI thread). The worker reads `system` mid-turn, so `submit`/`regenerate`
+    /// adopt it at the boundary, and the re-rendered system turn plus `reconcile`
+    /// apply it. Template sessions only: hand glue bakes the prompt into
+    /// `initial_ids` (`setSystemNow`, or a reload).
+    pub fn stageSystem(self: *Session, base: []const u8) void {
+        const next = SystemPrompt.init(self.gpa, self.images_enabled, base) catch return;
+        // Against the pending value when one is staged, so a repeat stages nothing.
+        const current = self.pending_system orelse self.system;
+        if (next.eql(current)) return next.deinit(self.gpa);
+        if (self.pending_system) |old| old.deinit(self.gpa);
+        self.pending_system = next;
+    }
+
+    /// The system prompt's base the next turn runs under.
+    pub fn systemBase(self: *const Session) []const u8 {
+        return (self.pending_system orelse self.system).base;
+    }
+
+    /// Make `base` the system prompt now, prompt prefix included, for any
+    /// session. Only with an empty context: on a fresh session, or right after
+    /// `reset` (a new chat, a reopened one).
+    pub fn setSystemNow(self: *Session, base: []const u8) !void {
+        std.debug.assert(!self.busy());
+        const next = try SystemPrompt.init(self.gpa, self.images_enabled, base);
+        if (self.pending_system) |p| p.deinit(self.gpa);
+        self.pending_system = null;
+        self.system.deinit(self.gpa);
+        self.system = next;
+        self.initial_ids.clearRetainingCapacity();
+        if (self.arch.family() == .gemma3 or self.arch.family() == .gemma4) {
+            if (self.tok.specialId("<bos>")) |bos| try self.initial_ids.append(self.gpa, bos);
+        }
+        try chat.appendSystem(&self.tok, self.gpa, if (next.text.len > 0) next.text else null, &self.initial_ids);
+        self.ids.clearRetainingCapacity();
+        try self.ids.appendSlice(self.gpa, self.initial_ids.items);
+    }
+
+    /// Adopt a system-prompt change staged by `stageSystem`, at a turn
     /// boundary (UI thread, no worker running, callers guard on `busy()`), so
-    /// the worker never reads `system_text` while it is swapped.
-    fn adoptPendingSystemText(self: *Session) void {
-        if (self.pending_system_text) |t| {
-            if (self.system_text.len > 0) self.gpa.free(self.system_text);
-            self.system_text = t;
-            self.pending_system_text = null;
+    /// the worker never reads `system` while it is swapped.
+    fn adoptPendingSystem(self: *Session) void {
+        if (self.pending_system) |p| {
+            self.system.deinit(self.gpa);
+            self.system = p;
+            self.pending_system = null;
         }
     }
 
@@ -1529,26 +1608,9 @@ pub const Session = struct {
         // it (the tools block, the system text, the reply scan) is per turn;
         // a session that bakes its system prompt in is reloaded instead.
         self.images_enabled = cfg.image_tool;
-        // System prompt: for a render-driven (template) session, restage it so
-        // the next turn re-renders the new system turn and `reconcile` rewinds
-        // the KV to apply it, TODO #8, "changing system prompt takes effect on
-        // the next message". Staged (not applied) to avoid racing the worker's
-        // read of `system_text`; `submit`/`regenerate` adopt it at the boundary.
-        // Non-template sessions bake the system into `initial_ids` and can't do
-        // this live; `Driver.applySettings` forces a transcript-preserving reload for them.
-        if (self.template != null) {
-            const base = cfg.system_prompt.opt() orelse config.default_system_prompt;
-            const next = composeSystemText(self.gpa, self.images_enabled, base) catch return;
-            // Compare against the pending value if one is already staged, else
-            // the live one, so repeated settings-applies don't leak.
-            const current = self.pending_system_text orelse self.system_text;
-            if (std.mem.eql(u8, next, current)) {
-                self.gpa.free(next);
-            } else {
-                if (self.pending_system_text) |old| self.gpa.free(old);
-                self.pending_system_text = next;
-            }
-        }
+        // The prompt's base is the conversation's (`stageSystem`), not the
+        // setting's; only the image-tool text it carries follows the setting.
+        if (self.template != null) self.stageSystem((self.pending_system orelse self.system).base);
         // (vision_budget is reload-triggering, not live, it sizes the LLM's
         // image-prefill buffers at load; see `reloadEql` / the gemma4 load path.)
     }
@@ -1878,8 +1940,8 @@ pub const Session = struct {
             },
         }
         if (self.template) |*t| t.deinit();
-        if (self.system_text.len > 0) self.gpa.free(self.system_text);
-        if (self.pending_system_text) |t| self.gpa.free(t);
+        self.system.deinit(self.gpa);
+        if (self.pending_system) |p| p.deinit(self.gpa);
         if (self.bos_str.len > 0) self.gpa.free(self.bos_str);
         if (self.eos_str.len > 0) self.gpa.free(self.eos_str);
         if (self.mmproj_gguf) |*g| g.deinit();
@@ -2055,7 +2117,7 @@ pub const Session = struct {
         self.opts.sampling = self.pending_sampling;
         self.opts.max_new_tokens = self.pending_max_new_tokens;
         self.checkpoint_budget = self.pending_budget;
-        self.adoptPendingSystemText();
+        self.adoptPendingSystem();
         self.pending_markers.adopt();
         self.opts.seed = self.seeds.next();
 
@@ -2260,7 +2322,7 @@ pub const Session = struct {
         self.opts.sampling = self.pending_sampling;
         self.opts.max_new_tokens = self.pending_max_new_tokens;
         self.checkpoint_budget = self.pending_budget;
-        self.adoptPendingSystemText();
+        self.adoptPendingSystem();
         self.pending_markers.adopt();
         self.opts.seed = self.seeds.next();
 
@@ -2910,7 +2972,7 @@ pub const Session = struct {
         defer scratch.deinit();
         const sa = scratch.allocator();
         var msgs: std.ArrayList(chat_template.Message) = .empty;
-        try msgs.append(sa, .{ .role = .system, .content = self.system_text });
+        if (self.system.text.len > 0) try msgs.append(sa, .{ .role = .system, .content = self.system.text });
         var grids: std.ArrayList(chat_template.Grid) = .empty;
         for (self.messages.items[0..completed]) |*m| {
             if (m.role == .user and m.image_grids.items.len > 0) {
@@ -3463,9 +3525,9 @@ pub const Session = struct {
     }
 
     /// Stamp what produced the in-flight assistant variant: whether its text
-    /// starts inside the thought, the markers and the model. All are properties
-    /// of the generating model, and a stored turn has to be splittable without
-    /// it. UI thread.
+    /// starts inside the thought, the markers, the model and the system prompt.
+    /// A stored turn has to be splittable without the model, and a reopened one
+    /// says what it was asked under. UI thread.
     fn stampVariant(self: *Session, primed: bool) void {
         const n = self.messages.items.len;
         if (n == 0 or self.messages.items[n - 1].role != .assistant) return;
@@ -3481,6 +3543,7 @@ pub const Session = struct {
         if (v.gen_model.len == 0 and self.model_name.len > 0) {
             v.gen_model = self.gpa.dupe(u8, self.model_name) catch "";
         }
+        if (v.gen_system == null) v.gen_system = self.gpa.dupe(u8, self.system.base) catch null;
         v.thought_primed = primed;
     }
 
@@ -3623,6 +3686,40 @@ test "replayParts: a reply keeps its text for the model that writes its markers,
     const same = v.replayParts(Owns.think);
     try std.testing.expectEqualStrings(v.text.items, same.content);
     try std.testing.expect(same.reasoning == null);
+}
+
+test "recordedSystem: the latest reply that recorded one, else null" {
+    const gpa = std.testing.allocator;
+    var msgs: [4]Message = undefined;
+    for (&msgs, [_]Role{ .user, .assistant, .user, .assistant }) |*m, r| m.* = try .init(gpa, r);
+    defer for (&msgs) |*m| m.deinit(gpa);
+    try std.testing.expectEqual(@as(?[]const u8, null), recordedSystem(&msgs));
+    msgs[1].active().gen_system = try gpa.dupe(u8, "old");
+    try std.testing.expectEqualStrings("old", recordedSystem(&msgs).?);
+    // A later reply that recorded "none sent" wins over an earlier prompt.
+    msgs[3].active().gen_system = try gpa.dupe(u8, "");
+    try std.testing.expectEqualStrings("", recordedSystem(&msgs).?);
+}
+
+test "composeSystemText: an empty base stays empty, or is the image-tool text alone" {
+    const gpa = std.testing.allocator;
+    const saved = chat.family;
+    defer chat.setFamily(saved);
+    chat.setFamily(.chatml);
+    const none = try composeSystemText(gpa, false, "");
+    defer gpa.free(none);
+    try std.testing.expectEqualStrings("", none);
+    const tool_only = try composeSystemText(gpa, true, "");
+    defer gpa.free(tool_only);
+    try std.testing.expectEqualStrings(image_tool_prompt, tool_only);
+    const both = try composeSystemText(gpa, true, "be brief");
+    defer gpa.free(both);
+    try std.testing.expect(std.mem.startsWith(u8, both, "be brief\n\n"));
+    // K2 declares the tool natively, so nothing is appended.
+    chat.setFamily(.k2_horizon);
+    const native = try composeSystemText(gpa, true, "");
+    defer gpa.free(native);
+    try std.testing.expectEqualStrings("", native);
 }
 
 test "resolveMaxNew: 0 means the context ceiling, any other value passes through" {

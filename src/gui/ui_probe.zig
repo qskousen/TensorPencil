@@ -8,7 +8,8 @@
 //! misses its distilled sigmas), `--hosts` (one status bar
 //! per host, through the real `status_bar.render`, so two bars sharing a history
 //! ring, widget id or handle shows), `--library` or `--reopened` (a run whose
-//! files have gone: ghost slots, no toast, no retry). `--click` is in the PNG's
+//! files have gone: ghost slots, no toast, no retry), `--system-offer` (the chat
+//! with the "use the new system prompt here?" question over it). `--click` is in the PNG's
 //! physical pixels. `--check-chips[=empty]` clicks every chip input on the screen
 //! and exits 1 if one does not take focus (or, with `=empty`, if none of them is
 //! empty); `zig build ui-check` runs it per screen.
@@ -44,6 +45,7 @@ const mirror = @import("client").mirror;
 const wire = @import("serve").wire;
 const image_view = @import("image_view.zig");
 const toast = @import("toast.zig");
+const system_offer = @import("system_offer.zig");
 
 pub const panic = dvui.App.panic;
 pub const std_options: std.Options = .{ .logFn = dvui.App.logFn };
@@ -221,6 +223,7 @@ fn cannedTiles(gpa: std.mem.Allocator) !void {
 /// two that are left can be handed to a model that sees images. Nothing on this
 /// screen may read as a failure or offer to render anything.
 var g_reopened = false;
+var g_system_offer = false;
 
 fn cannedReopened(gpa: std.mem.Allocator) !void {
     tiles[0] = .{ .rgba = .{ .px = try cannedPixels(gpa, 304, 208), .w = 304, .h = 208 } };
@@ -1189,7 +1192,18 @@ const Screen = enum { chat, states, settings, studio, hosts };
 
 fn drawScreen(screen: Screen) void {
     switch (screen) {
-        .chat => frame(),
+        .chat => {
+            frame();
+            if (g_system_offer) _ = system_offer.render(
+                "You are a careful assistant. Answer in the language of the question. " ++
+                    "日本語の質問には日本語で答えてください。Keep replies under three paragraphs, cite " ++
+                    "sources where you can, and say so plainly when you do not know. Never invent a " ++
+                    "citation. When a question is ambiguous, ask one clarifying question before " ++
+                    "answering. Prefer plain words to jargon, and examples to abstractions. This " ++
+                    "sentence runs past the excerpt length so the cut shows.",
+                "",
+            );
+        },
         .states => statesFrame(),
         .settings => settingsFrame(),
         .studio => studioFrame(),
@@ -1323,6 +1337,8 @@ pub fn main(init: std.process.Init) !void {
             try cannedLibrary(std.heap.smp_allocator);
         } else if (std.mem.eql(u8, arg, "--no-chat-models")) {
             no_chat = true;
+        } else if (std.mem.eql(u8, arg, "--system-offer")) {
+            g_system_offer = true;
         } else if (std.mem.eql(u8, arg, "--reopened")) {
             g_reopened = true;
         } else if (std.mem.eql(u8, arg, "--hosts")) {

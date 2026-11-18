@@ -23,6 +23,13 @@
 //!     turn assistant <n>\n<n bytes>\n
 //!     image <w> <h> <steps> <seed> <n>\n<n path bytes>\n
 //!     meta <open n> <close n> <model n>\n<open><close><model>\n
+//!     system <n>\n<n bytes>\n
+//!
+//! A `system` line follows an assistant turn whose system prompt differs from the
+//! previous assistant turn's (the first differs from none), and every assistant
+//! turn after it shares that prompt until the next one: a prompt can be kilobytes
+//! and rarely changes within a conversation. `system 0` records that none was
+//! sent; turns before any `system` line did not record one.
 //!
 //! `image` lines belong to the turn above them: the renders that turn produced,
 //! by the path they were WRITTEN to. That is what lets a reopened conversation
@@ -84,6 +91,9 @@ pub const Turn = struct {
     reason_open: []const u8 = "",
     reason_close: []const u8 = "",
     model: []const u8 = "",
+    /// The system prompt an assistant turn was generated under, in full ("" when
+    /// none was sent). Null is not recorded.
+    system: ?[]const u8 = null,
 };
 
 /// One entry in the sidebar index: enough to draw a row, not the transcript.
@@ -118,6 +128,7 @@ pub fn write(w: *std.Io.Writer, title: []const u8, updated_ms: i64, turns: []con
     try w.print("title {d}\n", .{title.len});
     try w.writeAll(title);
     try w.writeAll("\n");
+    var system: ?[]const u8 = null;
     for (turns) |t| {
         const tag = if (t.role == .assistant and t.primed)
             "assistant_primed"
@@ -135,6 +146,13 @@ pub fn write(w: *std.Io.Writer, title: []const u8, updated_ms: i64, turns: []con
             try w.writeAll(t.model);
             try w.writeAll("\n");
         }
+        // A not-recorded turn after a recorded one inherits it on read.
+        if (t.role == .assistant) if (t.system) |sys| if (system == null or !std.mem.eql(u8, sys, system.?)) {
+            try w.print("system {d}\n", .{sys.len});
+            try w.writeAll(sys);
+            try w.writeAll("\n");
+            system = sys;
+        };
         for (t.images) |im| {
             try w.print("image {d} {d} {d} {d} {d}\n", .{ im.width, im.height, im.steps, im.seed, im.path.len });
             try w.writeAll(im.path);
@@ -173,7 +191,7 @@ const Reader = struct {
 /// ours. Shared by both parsers so the header scan and the full parse can never
 /// disagree about where the next line starts.
 fn blobLen(line: []const u8) ?usize {
-    if (std.mem.startsWith(u8, line, "turn ")) {
+    if (std.mem.startsWith(u8, line, "turn ") or std.mem.startsWith(u8, line, "system ")) {
         const sp = std.mem.findScalarLast(u8, line, ' ') orelse return null;
         return std.fmt.parseInt(usize, line[sp + 1 ..], 10) catch null;
     }
@@ -243,6 +261,7 @@ pub fn parse(gpa: std.mem.Allocator, bytes: []const u8) ParseError!Loaded {
 
     var out: std.ArrayList(Turn) = .empty;
     var imgs: std.ArrayList(ImageRec) = .empty;
+    var system: ?[]const u8 = null;
     while (r.i < bytes.len) {
         const hl = r.line() catch break;
         if (std.mem.startsWith(u8, hl, "turn ")) {
@@ -256,7 +275,19 @@ pub fn parse(gpa: std.mem.Allocator, bytes: []const u8) ParseError!Loaded {
             const primed = std.mem.eql(u8, tag, "assistant_primed");
             const len = std.fmt.parseInt(usize, rest[sp + 1 ..], 10) catch return error.BadHeader;
             const text = try r.blob(len);
-            try out.append(a, .{ .role = role, .text = try a.dupe(u8, text), .primed = primed, .synthetic = is_note });
+            try out.append(a, .{
+                .role = role,
+                .text = try a.dupe(u8, text),
+                .primed = primed,
+                .synthetic = is_note,
+                .system = if (role == .assistant) system else null,
+            });
+        } else if (std.mem.startsWith(u8, hl, "system ")) {
+            const len = std.fmt.parseInt(usize, hl["system ".len..], 10) catch return error.BadHeader;
+            const blob = try r.blob(len);
+            if (out.items.len == 0 or out.items[out.items.len - 1].role != .assistant) return error.BadHeader;
+            system = try a.dupe(u8, blob);
+            out.items[out.items.len - 1].system = system;
         } else if (std.mem.startsWith(u8, hl, "meta ")) {
             var mt = std.mem.tokenizeScalar(u8, hl["meta ".len..], ' ');
             const ol = std.fmt.parseInt(usize, mt.next() orelse return error.BadHeader, 10) catch return error.BadHeader;
@@ -585,6 +616,47 @@ test "image records round-trip and attach to their own turn" {
     const h = try parseHeader(gpa, aw.writer.buffered());
     defer gpa.free(h.title);
     try std.testing.expectEqual(@as(usize, 4), h.turns);
+}
+
+test "each assistant turn keeps its system prompt, written only where it changes" {
+    const gpa = std.testing.allocator;
+    const long = "You are terse.\nturn 1 user 5\nsystem 9\n";
+    const turns = [_]Turn{
+        .{ .role = .user, .text = "a" },
+        .{ .role = .assistant, .text = "1", .system = long },
+        .{ .role = .user, .text = "b" },
+        .{ .role = .assistant, .text = "2", .system = long },
+        .{ .role = .user, .text = "c" },
+        .{ .role = .assistant, .text = "3", .system = "Be kind." },
+        .{ .role = .user, .text = "d" },
+        // Cleared: none sent. Must not inherit "Be kind.".
+        .{ .role = .assistant, .text = "4", .system = "" },
+    };
+    var aw: std.Io.Writer.Allocating = .init(gpa);
+    defer aw.deinit();
+    try write(&aw.writer, "t", 1, &turns);
+    const bytes = aw.writer.buffered();
+    errdefer std.debug.print("file:\n{s}\n", .{bytes});
+    // Three changes, plus the "system 9" inside `long`, which is written once
+    // and parses as blob bytes.
+    try std.testing.expectEqual(@as(usize, 4), std.mem.count(u8, bytes, "\nsystem "));
+
+    var got = try parse(gpa, bytes);
+    defer got.deinit();
+    try std.testing.expectEqual(turns.len, got.turns.len);
+    for (turns, got.turns) |want, have| try std.testing.expectEqualDeep(want.system, have.system);
+    const h = try parseHeader(gpa, bytes);
+    defer gpa.free(h.title);
+    try std.testing.expectEqual(turns.len, h.turns);
+
+    // A file from before replies recorded it: not recorded, which is not "none".
+    const old = [_]Turn{ .{ .role = .user, .text = "a" }, .{ .role = .assistant, .text = "1" } };
+    var ow: std.Io.Writer.Allocating = .init(gpa);
+    defer ow.deinit();
+    try write(&ow.writer, "t", 1, &old);
+    var og = try parse(gpa, ow.writer.buffered());
+    defer og.deinit();
+    try std.testing.expectEqual(@as(?[]const u8, null), og.turns[1].system);
 }
 
 test "reasoning markers and the generating model round-trip per turn" {

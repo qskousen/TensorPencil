@@ -1127,6 +1127,9 @@ pub const Hosts = struct {
         // An empty conversation still replaces whatever the new host was holding.
         if (from.mirror.toWire(arena.allocator())) |msgs| {
             to.post(if (msgs.len > 0) .{ .chat_adopt = .{ .messages = msgs } } else .chat_new);
+            // An adopt reopens under the last recorded prompt; a change applied
+            // since, and not yet used by a reply, travels on its own.
+            if (msgs.len > 0) if (from.mirror.conv_system) |sys| to.post(.{ .chat_set_system = .{ .prompt = sys } });
         } else |_| {}
         from.post(.chat_cancel);
         from.post(.chat_new);

@@ -7,6 +7,12 @@
 //! would see, with no socket and no window; the way to look at the protocol's
 //! behaviour and at the engine's, headlessly.
 //!
+//! `--system-scenario` walks the system prompt's rules through the real requests
+//! and exits non-zero if one breaks: the first message pins the setting, a settings
+//! edit leaves the conversation alone, `chat_set_system` changes it, a new chat
+//! follows the setting, and a reopened transcript runs under its last recorded
+//! prompt.
+//!
 //! A message runs until its `turn_end`; an image until its `img` reports a
 //! terminal status, after which its pixels are fetched once and the binary
 //! frame's header is printed. Exits non-zero on an error event, a failed image,
@@ -52,6 +58,7 @@ pub fn main(init: std.process.Init) !void {
     var image: ?[]const u8 = null;
     var timeout_s: u64 = 900;
     var concurrent = false;
+    var system_scenario = false;
     var i: usize = 1;
     while (i < args.len) : (i += 1) {
         if (std.mem.eql(u8, args[i], "--config") and i + 1 < args.len) {
@@ -68,6 +75,8 @@ pub fn main(init: std.process.Init) !void {
             timeout_s = try std.fmt.parseInt(u64, args[i], 10);
         } else if (std.mem.eql(u8, args[i], "--concurrent")) {
             concurrent = true;
+        } else if (std.mem.eql(u8, args[i], "--system-scenario")) {
+            system_scenario = true;
         } else {
             std.debug.print("usage: driver-probe --config <file> [--message <text>] [--image <prompt>] [--timeout <s>] [--concurrent]\n", .{});
             return error.BadArgs;
@@ -92,6 +101,7 @@ pub fn main(init: std.process.Init) !void {
 
     host.postRequest(.{ .hello = .{} });
     host.postRequest(.snapshot);
+    if (system_scenario) return systemScenario(gpa, io, host, &cfg, out, timeout_s);
     if (message) |m| host.postRequest(.{ .chat_submit = .{ .text = m } });
     if (image) |p| host.postRequest(.{ .img_enqueue = .{
         .client_ref = 1,
@@ -184,4 +194,153 @@ pub fn main(init: std.process.Init) !void {
     }
     try out.flush();
     if (failed) return error.ProbeFailed;
+}
+
+/// What the last `transcript` event said, owned.
+const Seen = struct {
+    arena: std.heap.ArenaAllocator,
+    system: ?[]const u8 = null,
+    msgs: []const wire.Message = &.{},
+    turn_ended: bool = false,
+    failed: bool = false,
+};
+
+/// Run the host until a `turn_end` (or, with `turn` false, one quiet pass after
+/// the requests already posted), recording the last transcript.
+fn pump(gpa: std.mem.Allocator, io: Io, host: *host_mod.Host, seen: *Seen, turn: bool, timeout_s: u64) !void {
+    seen.turn_ended = false;
+    var frames: std.ArrayList(host_mod.Frame) = .empty;
+    defer frames.deinit(gpa);
+    const deadline = Io.Clock.real.now(io).nanoseconds + @as(i96, @intCast(timeout_s)) * std.time.ns_per_s;
+    var quiet: usize = 0;
+    while (true) {
+        if (Io.Clock.real.now(io).nanoseconds > deadline) return error.Timeout;
+        host.runOnce();
+        host.take(&frames);
+        if (frames.items.len == 0) quiet += 1 else quiet = 0;
+        for (frames.items) |f| {
+            defer f.deinit(gpa);
+            if (f != .text) continue;
+            var ar = std.heap.ArenaAllocator.init(gpa);
+            defer ar.deinit();
+            const ev = wire.decode(wire.Event, ar.allocator(), f.text) catch continue;
+            switch (ev) {
+                .transcript => |t| {
+                    _ = seen.arena.reset(.free_all);
+                    const a = seen.arena.allocator();
+                    seen.system = if (t.system) |sys| try a.dupe(u8, sys) else null;
+                    // Re-decode into the kept arena so the messages outlive this frame.
+                    const keep = try wire.decode(wire.Event, a, f.text);
+                    seen.msgs = keep.transcript.messages;
+                },
+                .turn_end => seen.turn_ended = true,
+                .err => |e| {
+                    std.debug.print("driver-probe: host error {any}\n", .{e});
+                    seen.failed = true;
+                },
+                else => {},
+            }
+        }
+        if (seen.failed) return error.ProbeFailed;
+        if (turn and seen.turn_ended) {
+            // Let the stamp's transcript resend land.
+            for (0..20) |_| {
+                host.runOnce();
+                host.take(&frames);
+                for (frames.items) |f| {
+                    defer f.deinit(gpa);
+                    if (f != .text) continue;
+                    const a = seen.arena.allocator();
+                    const ev = wire.decode(wire.Event, a, f.text) catch continue;
+                    if (ev == .transcript) {
+                        seen.system = ev.transcript.system;
+                        seen.msgs = ev.transcript.messages;
+                    }
+                }
+                Io.sleep(io, .{ .nanoseconds = 5 * std.time.ns_per_ms }, .real) catch {};
+            }
+            return;
+        }
+        if (!turn and quiet > 40) return;
+        Io.sleep(io, .{ .nanoseconds = 5 * std.time.ns_per_ms }, .real) catch {};
+    }
+}
+
+/// The recorded prompt of the last reply in `msgs`.
+fn lastRecorded(msgs: []const wire.Message) ?[]const u8 {
+    var i = msgs.len;
+    while (i > 0) {
+        i -= 1;
+        if (msgs[i].role != .assistant) continue;
+        return msgs[i].variants[msgs[i].cur].gen_system;
+    }
+    return null;
+}
+
+fn expectSystem(out: *Io.Writer, step: []const u8, what: []const u8, got: ?[]const u8, want: []const u8) !bool {
+    const ok = got != null and std.mem.eql(u8, got.?, want);
+    try out.print("[system] {s:<22} {s:<10} {s} (want \"{s}\", got {s}{s}{s})\n", .{
+        step,                          what,                       if (ok) "ok  " else "FAIL",    want,
+        if (got != null) "\"" else "", if (got) |g| g else "null", if (got != null) "\"" else "",
+    });
+    try out.flush();
+    return ok;
+}
+
+fn postPrompt(gpa: std.mem.Allocator, host: *host_mod.Host, cfg: *config.Config, prompt: []const u8) !void {
+    cfg.system_prompt.set(prompt);
+    const json = try std.json.Stringify.valueAlloc(gpa, config.hostSettings(cfg), .{});
+    defer gpa.free(json);
+    host.postRequest(.{ .settings = .{ .json = json } });
+}
+
+fn systemScenario(gpa: std.mem.Allocator, io: Io, host: *host_mod.Host, cfg: *config.Config, out: *Io.Writer, timeout_s: u64) !void {
+    var seen: Seen = .{ .arena = .init(gpa) };
+    defer seen.arena.deinit();
+    var ok = true;
+
+    try postPrompt(gpa, host, cfg, "Prompt A.");
+    try pump(gpa, io, host, &seen, false, timeout_s);
+    ok = try expectSystem(out, "empty chat", "published", seen.system, "Prompt A.") and ok;
+
+    host.postRequest(.{ .chat_submit = .{ .text = "Say hi." } });
+    try pump(gpa, io, host, &seen, true, timeout_s);
+    ok = try expectSystem(out, "first message", "reply", lastRecorded(seen.msgs), "Prompt A.") and ok;
+
+    try postPrompt(gpa, host, cfg, "Prompt B.");
+    try pump(gpa, io, host, &seen, false, timeout_s);
+    ok = try expectSystem(out, "settings edit", "published", seen.system, "Prompt A.") and ok;
+    host.postRequest(.{ .chat_submit = .{ .text = "Again." } });
+    try pump(gpa, io, host, &seen, true, timeout_s);
+    ok = try expectSystem(out, "settings edit", "reply", lastRecorded(seen.msgs), "Prompt A.") and ok;
+
+    host.postRequest(.{ .chat_set_system = .{ .prompt = "Prompt C." } });
+    try pump(gpa, io, host, &seen, false, timeout_s);
+    ok = try expectSystem(out, "chat_set_system", "published", seen.system, "Prompt C.") and ok;
+    host.postRequest(.{ .chat_submit = .{ .text = "Once more." } });
+    try pump(gpa, io, host, &seen, true, timeout_s);
+    ok = try expectSystem(out, "chat_set_system", "reply", lastRecorded(seen.msgs), "Prompt C.") and ok;
+
+    // Keep the conversation to reopen it after a new chat.
+    var keep = std.heap.ArenaAllocator.init(gpa);
+    defer keep.deinit();
+    const saved = try wire.decode([]const wire.Message, keep.allocator(), try wire.encodeAlloc(keep.allocator(), seen.msgs));
+
+    host.postRequest(.chat_new);
+    try pump(gpa, io, host, &seen, false, timeout_s);
+    ok = try expectSystem(out, "new chat", "published", seen.system, "Prompt B.") and ok;
+    host.postRequest(.{ .chat_submit = .{ .text = "Hello." } });
+    try pump(gpa, io, host, &seen, true, timeout_s);
+    ok = try expectSystem(out, "new chat", "reply", lastRecorded(seen.msgs), "Prompt B.") and ok;
+
+    host.postRequest(.{ .chat_adopt = .{ .messages = saved } });
+    try pump(gpa, io, host, &seen, false, timeout_s);
+    ok = try expectSystem(out, "reopen", "published", seen.system, "Prompt C.") and ok;
+    host.postRequest(.{ .chat_submit = .{ .text = "Back again." } });
+    try pump(gpa, io, host, &seen, true, timeout_s);
+    ok = try expectSystem(out, "reopen", "reply", lastRecorded(seen.msgs), "Prompt C.") and ok;
+
+    try out.print("[system] {s}\n", .{if (ok) "PASS" else "FAIL"});
+    try out.flush();
+    if (!ok) return error.ProbeFailed;
 }

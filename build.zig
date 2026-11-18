@@ -646,6 +646,7 @@ pub fn build(b: *std.Build) !void {
         "src/gui/image_view.zig",
         "src/gui/lora_schedule.zig",
         "src/gui/model_lib.zig",
+        "src/gui/system_offer.zig",
     }) |path| {
         const t = b.addTest(.{
             .root_module = b.createModule(.{

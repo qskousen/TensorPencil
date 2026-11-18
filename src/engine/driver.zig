@@ -284,6 +284,10 @@ pub const Driver = struct {
     /// session before teardown, adopted by the new one) so a settings save never
     /// wipes the chat. Owned by `gpa`; freed if there is no new session to adopt.
     carry: ?std.ArrayList(chat.Message) = null,
+    /// The open conversation's system prompt (gpa-owned), or null while it has no
+    /// message and follows the setting. Pinned by the first message or a reopen;
+    /// after that only `setConversationSystem` changes it, never a settings edit.
+    conv_system: ?[]u8 = null,
     /// Outcome notes for the model that arrived with no session to hold them:
     /// an eject or a reload window. Handed over as soon as one is live, so a
     /// render that finished meanwhile is still reported. Engine thread only.
@@ -350,6 +354,7 @@ pub const Driver = struct {
             self.gpa.destroy(a);
         }
         self.freeCarry();
+        self.setConv(null);
         self.dropNotes();
         self.pending_notes.deinit(self.gpa);
         self.freeLlmSuspend();
@@ -1306,7 +1311,9 @@ pub const Driver = struct {
         // updateSettings restages it and the next message re-renders. A hand-glue
         // session bakes the system into the prompt prefix, so it needs a
         // transcript-preserving reload instead.
-        const sys_changed = !std.mem.eql(u8, new.system_prompt.slice(), old.system_prompt.slice());
+        // Only a conversation with no message yet follows the setting.
+        const sys_changed = self.conv_system == null and
+            !std.mem.eql(u8, new.system_prompt.slice(), old.system_prompt.slice());
         const sys_needs_reload = sys_changed and self.session != null and
             !self.loading.load(.acquire) and !self.session.?.templateActive();
         // The same shape for the image tool: a template session picks the flag
@@ -1332,6 +1339,7 @@ pub const Driver = struct {
             } else if (!self.loading.load(.acquire)) {
                 const s = self.session.?;
                 s.updateSettings(&self.settings); // reasoning / VRAM priority, live
+                if (sys_changed) s.stageSystem(self.settings.system_prompt.slice());
                 // Weight noise lands in a table the decode kernels re-read every
                 // launch, so a change takes effect on the next token, mid-reply.
                 s.dev.weightNoise().amount = self.settings.weight_noise_amount;
@@ -1349,6 +1357,33 @@ pub const Driver = struct {
     pub fn updateSettingsLive(self: *Driver, new: *const config.Config) void {
         self.settings = new.*;
         if (self.uiSession()) |s| s.updateSettings(&self.settings);
+    }
+
+    /// The open conversation's system prompt: its own, or the setting while it
+    /// has no message.
+    pub fn convSystem(self: *const Driver) []const u8 {
+        return self.conv_system orelse self.settings.system_prompt.slice();
+    }
+
+    fn setConv(self: *Driver, prompt: ?[]const u8) void {
+        const next = if (prompt) |p| self.gpa.dupe(u8, p) catch return else null;
+        if (self.conv_system) |c| self.gpa.free(c);
+        self.conv_system = next;
+    }
+
+    /// Run the open conversation under `prompt` from its next message on, the
+    /// user's answer to "use the new prompt here?". A template session restages it;
+    /// a hand-glue one bakes it into the prompt prefix, so it reloads, keeping the
+    /// transcript. The setting is untouched.
+    pub fn setConversationSystem(self: *Driver, prompt: []const u8) void {
+        self.assertEngineThread();
+        if (std.mem.eql(u8, prompt, self.convSystem())) return;
+        self.setConv(prompt);
+        const s = self.session orelse return;
+        // A load in flight snapshotted the old prompt; `maybeStartReload` stages
+        // this one when it lands.
+        if (self.loading.load(.acquire)) return;
+        if (s.templateActive()) s.stageSystem(prompt) else self.reload_requested = true;
     }
 
     /// Push the checkpoint-read setting to the core global every loader consults.
@@ -1372,6 +1407,7 @@ pub const Driver = struct {
         self.assertEngineThread();
         const trimmed = std.mem.trim(u8, text, " \t\r\n");
         if (trimmed.len == 0) return false;
+        if (self.conv_system == null) self.setConv(self.settings.system_prompt.slice());
         // Never touch the session while a (re)load is in flight, the loader thread is
         // freeing/rebuilding it. Submit only when it's live; otherwise stash the text
         // and the load-completion path (maybeStartReload) auto-submits it.
@@ -1447,7 +1483,11 @@ pub const Driver = struct {
     }
 
     fn newChatNow(self: *Driver) void {
-        if (self.session) |s| _ = s.reset();
+        self.setConv(null);
+        if (self.session) |s| {
+            _ = s.reset();
+            s.setSystemNow(self.convSystem()) catch |err| log.err("new chat: system prompt: {t}", .{err});
+        }
         // With the LLM ejected the transcript lives in `carry`.
         self.freeCarry();
         self.freeLlmSuspend(); // a new chat never resumes a suspended turn
@@ -1477,8 +1517,12 @@ pub const Driver = struct {
         self.freeLlmSuspend();
         self.clearStaged();
         self.pending_regenerate = false;
+        // A conversation reopens under the prompt it last ran under; one saved
+        // before replies recorded it takes the current setting.
+        self.setConv(chat.recordedSystem(msgs.items) orelse self.settings.system_prompt.slice());
         if (self.session) |s| {
             _ = s.reset(); // takes: `transcriptIdle` already ruled out busy
+            s.setSystemNow(self.convSystem()) catch |err| log.err("history: system prompt: {t}", .{err});
             s.adoptTranscript(msgs) catch |err| log.err("history: adopting conversation failed: {t}", .{err});
         } else {
             self.carry_mu.lockUncancelable(self.io);
@@ -1648,6 +1692,10 @@ pub const Driver = struct {
                 // Load finished. Apply the current meter policy to the fresh session
                 // (settles the LLM to its share if diffusion is already resident).
                 if (self.session != null) self.applyMeterPolicy();
+                // The conversation's prompt moved while it loaded.
+                if (self.session) |s| if (!std.mem.eql(u8, s.systemBase(), self.convSystem())) {
+                    if (s.templateActive()) s.stageSystem(self.convSystem()) else self.reload_requested = true;
+                };
                 // Move any images staged before the lazy load into the fresh session
                 // (BEFORE the deferred submit, so the first message carries them). If
                 // the load failed (no session) or the model has no vision tower, drop
@@ -1695,6 +1743,7 @@ pub const Driver = struct {
         self.load_err = null;
         before_load();
         self.load_settings = self.settings;
+        self.load_settings.system_prompt.set(self.convSystem());
         self.loading.store(true, .release);
         self.loader = std.Thread.spawn(.{}, loaderMain, .{self}) catch |err| {
             log.err("spawn loader failed: {t}", .{err});

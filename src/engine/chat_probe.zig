@@ -131,12 +131,12 @@ pub fn main(init: std.process.Init) !void {
             }
             const v = s.messages.items[n - 1].activeConst();
             try out.print(
-                \\[probe] run {d} turn {d}: {d} bytes, thought_len={d}, thought_primed={}
+                \\[probe] run {d} turn {d}: {d} bytes, thought_len={d}, thought_primed={}, system={d} B
                 \\[probe] ---- RAW REPLY ----
                 \\{s}
                 \\[probe] ---- END ----
                 \\
-            , .{ rep, turn, v.text.items.len, chat.Session.thoughtLen(v), v.thought_primed, v.text.items });
+            , .{ rep, turn, v.text.items.len, chat.Session.thoughtLen(v), v.thought_primed, if (v.gen_system) |g| g.len else 0, v.text.items });
             try out.flush();
         }
     }

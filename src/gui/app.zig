@@ -31,6 +31,7 @@ const toast = @import("toast.zig");
 const style = @import("style.zig");
 const shell = @import("shell.zig");
 const bubbles = @import("bubbles.zig");
+const system_offer = @import("system_offer.zig");
 const queue_rail = @import("queue_rail.zig");
 const history = @import("client").history;
 const framing = @import("shared").framing;
@@ -1165,6 +1166,7 @@ fn frame() void {
 
         if (g_view == .image) studioBody() else chatBody();
     }
+    if (g_sys_offer != null) renderSystemOffer();
 
     // One bar per host, in list order (the local child first). Each carries
     // its own card's meter and its own handles.
@@ -1833,6 +1835,7 @@ fn applyPendingConversationLoad() void {
             .reason_open = t.reason_open,
             .reason_close = t.reason_close,
             .gen_model = t.model,
+            .gen_system = t.system,
             .images = restoreImages(a, t.images),
         };
         n_saved += v[0].images.len;
@@ -1951,8 +1954,6 @@ fn saveHistory(force: bool) void {
         image_recs.deinit(g_gpa);
     }
     for (msgs) |*m| {
-        // `chat.Role` is user|assistant only; the system prompt is rebuilt
-        // from settings on load rather than pinned into every transcript.
         const role: history.Role = switch (m.role) {
             .user => .user,
             .assistant => .assistant,
@@ -1987,6 +1988,7 @@ fn saveHistory(force: bool) void {
             .reason_open = v.reason_open,
             .reason_close = v.reason_close,
             .model = v.gen_model,
+            .system = v.gen_system,
             .synthetic = m.synthetic,
         }) catch return;
     }
@@ -2385,8 +2387,38 @@ fn enterChatMode() void {
 /// resident; if it hasn't lazy-loaded yet, the new config is simply picked up on
 /// the first message.
 fn applyConfig() void {
+    const prompt_edited = !std.mem.eql(u8, g_config.system_prompt.slice(), g_config_baseline.system_prompt.slice());
     commitConfig();
     g_view = g_return_view;
+    if (prompt_edited) offerSystemPrompt();
+}
+
+/// The new system prompt, offered to the open conversation, which keeps its own
+/// unless the user takes it. gpa-owned; null when nothing is offered.
+var g_sys_offer: ?[]u8 = null;
+
+/// After a settings edit to the system prompt: ask whether the open conversation
+/// should use it too. Not when it has no message (it follows the setting) or
+/// already runs under that prompt.
+fn offerSystemPrompt() void {
+    if (g_m.messages.items.len == 0) return;
+    const conv = g_m.conv_system orelse return;
+    const next = g_config.system_prompt.slice();
+    if (std.mem.eql(u8, conv, next)) return;
+    if (g_sys_offer) |o| g_gpa.free(o);
+    g_sys_offer = g_gpa.dupe(u8, next) catch null;
+}
+
+fn closeSystemOffer() void {
+    if (g_sys_offer) |o| g_gpa.free(o);
+    g_sys_offer = null;
+}
+
+fn renderSystemOffer() void {
+    const offer = g_sys_offer orelse return;
+    const answer = system_offer.render(g_m.conv_system orelse "", offer) orelse return;
+    if (answer == .use) post(.{ .chat_set_system = .{ .prompt = offer } });
+    closeSystemOffer();
 }
 
 /// Persist `g_config` and bring the engines in line with it: rebuild or retune

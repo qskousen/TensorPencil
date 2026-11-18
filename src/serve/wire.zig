@@ -232,6 +232,9 @@ pub const Variant = struct {
     reason_open: []const u8 = "",
     reason_close: []const u8 = "",
     gen_model: []const u8 = "",
+    /// The system prompt it was generated under, as the user set it ("" when none
+    /// was sent); null is not recorded.
+    gen_system: ?[]const u8 = null,
     stats: TurnStats = .{},
     /// Images this take asked for, in emission order.
     images: []const ImageId = &.{},
@@ -310,6 +313,9 @@ pub const Request = union(enum) {
     chat_new,
     /// Replace the transcript (a stored conversation reopened by the client).
     chat_adopt: struct { messages: []const Message = &.{} },
+    /// Run the open conversation under this system prompt from its next message
+    /// on. The setting, the default for new conversations, is untouched.
+    chat_set_system: struct { prompt: []const u8 = "" },
     chat_select_variant: struct { msg: u32 = 0, variant: u32 = 0 },
     /// Attach an image the host already holds (a render) to the next message.
     chat_remove_attachment: struct { index: u32 = 0 },
@@ -516,7 +522,9 @@ pub const Event = union(enum) {
     state: State,
     /// The whole transcript. Sent after a structural change (adopt, new chat, a
     /// regenerate adding a variant) and in a snapshot; text then streams by `delta`.
-    transcript: struct { messages: []const Message = &.{} },
+    /// `system` is the system prompt the conversation's next message runs under;
+    /// null from a host that predates it.
+    transcript: struct { messages: []const Message = &.{}, system: ?[]const u8 = null },
     delta: struct { msg: u32 = 0, variant: u32 = 0, text: []const u8 = "" },
     stats: struct { msg: u32 = 0, variant: u32 = 0, stats: TurnStats = .{} },
     turn_end: struct { msg: u32 = 0, variant: u32 = 0 },

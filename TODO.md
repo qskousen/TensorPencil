@@ -250,10 +250,6 @@
 - llm prefill: q6_k's MMQ pipe is correct but measures ~1.0x against dequant+f16, so
   `mmqPipeFaster` leaves it off. It is the only k-quant still on the f16 route. Worth
   retrying with PLAIN s8 staging, the lever that took q5_k/iq4_xs from ~32 to ~68 TOPS
-- gui: an empty system prompt setting sends `config.default_system_prompt` ("You are a
-  helpful assistant."), so tp-gui never sends NO system message. A template with its own
-  default instructions loses them: Magistral's turns its [THINK] block on, and under ours
-  it answers 17x23 as 491 with no thought (tp-llm, which sends none, thinks and gets 391)
 - safetensors chat models (`llm/model_file.zig`), what is left:
   - vision: an HF Qwen3.5 file carries its own `model.visual.*` tower, which nothing reads;
     only a separate mmproj GGUF gives it eyes.
@@ -282,9 +278,6 @@
 - remote hosts: the token sits in the settings file in plaintext (a `token_file` per host,
   or a keychain shim, would move it); no `--idle-exit`; one client at a time; nothing
   removes a model file from a host
-- gui: a transcript does not record the system prompt it was generated under, so
-  reloading replays an old conversation under current settings (e.g. with or
-  without the image-tool description). Same class as the markers were
 - studio Expand mode (the LLM writes the middle of the prompt from an idea), what is left.
   Every layer is in, from `chat.Session.complete` to the studio composer; checked by
   `chat-probe --complete`, `serve-probe --complete [--cancel]`, `hosts-probe --expand`
