@@ -536,6 +536,32 @@ pub const Options = struct {
     /// other arch, including plain qwen3, which is a different template.
     /// Load-time; a toggle triggers a transcript-preserving reload.
     qwen35_fixed_template: bool = true,
+    /// Thought markers the user named for this model (`config.reasoningMarkers`).
+    reasoning_markers: Markers = .{},
+};
+
+/// Thought markers the user named for one model; an empty half means none.
+pub const Markers = struct {
+    open: config.TextBuf(config.max_marker) = .{},
+    close: config.TextBuf(config.max_marker) = .{},
+
+    comptime {
+        std.debug.assert(config.max_marker <= chat.max_marker);
+    }
+
+    pub fn of(cfg: *const config.Config) Markers {
+        const e = cfg.reasoningMarkers(cfg.llm_model.slice()) orelse return .{};
+        return .{ .open = e.open, .close = e.close };
+    }
+
+    fn reasoning(self: *const Markers) ?chat.Reasoning {
+        return .{ .open = self.open.opt() orelse return null, .close = self.close.opt() orelse return null };
+    }
+
+    /// Make these the process's override. Call only between turns.
+    fn adopt(self: *const Markers) void {
+        chat.setReasoningOverride(self.reasoning()) catch unreachable;
+    }
 };
 
 /// Resolve the configured per-reply token cap against the session's context
@@ -594,6 +620,7 @@ pub fn sessionOptions(arena: std.mem.Allocator, cfg: *const config.Config, seed:
         .vision_budget_tokens = cfg.vision_budget.tokens(),
         .gemma4_canonical_template = cfg.gemma4_canonical_template,
         .qwen35_fixed_template = cfg.qwen35_fixed_template,
+        .reasoning_markers = .of(cfg),
     };
 }
 
@@ -709,6 +736,9 @@ pub const Session = struct {
     /// hand-glue path can't change it live (`Driver.applySettings` reloads
     /// there). Null when nothing is pending.
     pending_system_text: ?[]const u8 = null,
+    /// Thought markers staged by `updateSettings`, adopted at the next turn
+    /// boundary: the worker reads `chat.reasoning()` while it splits a reply.
+    pending_markers: Markers = .{},
     /// Per-turn sampling seeds, drawn at each turn boundary (`submit`, UI
     /// thread, same discipline as `pending_sampling`). Deliberately NOT
     /// reset by `reset`: a new chat must not replay the previous chat's
@@ -1267,6 +1297,8 @@ pub const Session = struct {
         // What the model's own template says its thought markers are, which outranks
         // the per-family guess (see `chat.reasoning`). Whichever template won above.
         chat.observeReasoning(if (self.template) |t| t.src else null);
+        self.pending_markers = cfg.reasoning_markers;
+        self.pending_markers.adopt();
         self.bos_str = if (self.tok.bos) |b| (self.tok.decodeAlloc(gpa, &.{b}) catch "") else "";
         self.eos_str = if (self.tok.eos) |e| (self.tok.decodeAlloc(gpa, &.{e}) catch "") else "";
 
@@ -1463,6 +1495,7 @@ pub const Session = struct {
         // next turn boundary (a turn possibly generating right now keeps the
         // params it started with, no racing the worker's read of `opts`).
         self.pending_sampling = samplingParams(cfg);
+        self.pending_markers = .of(cfg);
         // The per-reply token cap is staged the same way (the worker's decode
         // loop reads `opts.max_new_tokens` for the whole turn). Resolved against
         // the LIVE context ceiling, so "unlimited" tracks a context rebuild.
@@ -2002,6 +2035,7 @@ pub const Session = struct {
         self.opts.max_new_tokens = self.pending_max_new_tokens;
         self.checkpoint_budget = self.pending_budget;
         self.adoptPendingSystemText();
+        self.pending_markers.adopt();
         self.opts.seed = self.seeds.next();
 
         // A new user message: this turn measures its prompt (a regenerate
@@ -2206,6 +2240,7 @@ pub const Session = struct {
         self.opts.max_new_tokens = self.pending_max_new_tokens;
         self.checkpoint_budget = self.pending_budget;
         self.adoptPendingSystemText();
+        self.pending_markers.adopt();
         self.opts.seed = self.seeds.next();
 
         // The prompt is unchanged (and already measured on the user message);
@@ -3510,6 +3545,22 @@ pub fn parseImageCalls(
 }
 
 // ── Tests (pure, CPU-only; run via `zig build gui-test`) ─────────────────────
+
+test "Markers: the chat model's own entry becomes the override, and none clears it" {
+    const saved = chat.reasoning_override;
+    defer chat.reasoning_override = saved;
+    var cfg: config.Config = .{};
+    cfg.llm_model.set("/lm/b.gguf");
+    cfg.setReasoningMarkers("/lm/a.gguf", "<a>", "</a>");
+    cfg.setReasoningMarkers("/lm/b.gguf", "<b>", "</b>");
+    const m: Markers = .of(&cfg);
+    m.adopt();
+    try std.testing.expectEqualStrings("<b>", chat.reasoning_override.?.open);
+    cfg.llm_model.set("/lm/c.gguf");
+    const none: Markers = .of(&cfg);
+    none.adopt();
+    try std.testing.expect(chat.reasoning_override == null);
+}
 
 test "resolveMaxNew: 0 means the context ceiling, any other value passes through" {
     // 0 = "no explicit cap" resolves to the context ceiling, the exact upper

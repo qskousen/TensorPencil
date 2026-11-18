@@ -2183,10 +2183,7 @@ fn runGemma3(
     if (img) |*e| {
         n_img = e.grid_w * e.grid_h;
         try tok.encode(gpa, "<start_of_turn>user\n", &ids);
-        try tok.encode(gpa, "<start_of_image>", &ids);
-        n_pre = ids.items.len;
-        try ids.appendNTimes(gpa, tok.specialId("<image_soft_token>") orelse return error.MissingImageToken, n_img);
-        try tok.encode(gpa, "<end_of_image>", &ids);
+        n_pre = try llm.chat.appendGemmaImage(&tok, gpa, n_img, &ids);
         try tok.encode(gpa, prompt.?, &ids);
         try tok.encode(gpa, "<end_of_turn>\n", &ids);
         try llm.chat.openAssistant(&tok, gpa, &ids);

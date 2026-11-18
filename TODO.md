@@ -109,9 +109,7 @@
   fusion, anima, the embedders, the H3 VAE and audio encoder, CLIP), most of them
   non-causal, which `opAttnDecode` has no mode for
 - activation precision: fp8 as a GEMM-input route (like W8A8) on cards with fp8 tensor
-  cores is unbuilt. Receipt still owed for whether bf16 is an acceptable SD fallback:
-  SDXL at f32 / f16 / bf16, one seed; if bf16 is clearly worse than f16, SD falls back
-  to f32
+  cores is unbuilt
 - mageflow: the Vulkan bf16 GEMM runs at 38 TFLOP/s against cuBLASLt's 52, and it
   is at its OWN ceiling, not being called badly (`anima-vk-bench` reports 36.8-40.2
   at every shape). Kernel work: tiling, double-buffering, swizzle. The same bench
@@ -252,12 +250,9 @@
 - llm prefill: q6_k's MMQ pipe is correct but measures ~1.0x against dequant+f16, so
   `mmqPipeFaster` leaves it off. It is the only k-quant still on the f16 route. Worth
   retrying with PLAIN s8 staging, the lever that took q5_k/iq4_xs from ~32 to ~68 TOPS
-- gemma3 vision: `lmstudio-community/gemma-3-12b-it-GGUF/mmproj-model-f16.gguf` fails to load
-  with `ShapeMismatch` on every backend, where the Starshine file's `mmproj-F16.gguf` works.
-- llm: two gaps left in reasoning-marker detection (`chat.observeReasoning` plus
-  `tp-llm --reasoning-markers`): a fine-tune whose markers are in NEITHER
-  `known_reasoning` nor the flag still falls back to the family guess, and tp-gui has
-  no override field, so a GUI user cannot answer for such a model
+- llm: a fine-tune whose thought markers are in neither `chat.known_reasoning` nor the
+  user's override (`tp-llm --reasoning-markers`, tp-gui's per-model "Thought markers")
+  falls back to the family guess; nothing detects an unknown pair from the template
 - safetensors chat models (`llm/model_file.zig`), what is left:
   - vision: an HF Qwen3.5 file carries its own `model.visual.*` tower, which nothing reads;
     only a separate mmproj GGUF gives it eyes.

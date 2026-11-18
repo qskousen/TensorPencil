@@ -223,6 +223,10 @@ var sys_prompt_name_buf: [config.max_sys_prompt_name]u8 = @splat(0);
 var expander_name_buf: [config.max_preset_name]u8 = @splat(0);
 var expander_text_buf: [config.max_expander_text]u8 = @splat(0);
 var expander_style: config.PromptStyle = .prose;
+// Thought markers for `markers_model`, the chat model they were seeded for.
+var markers_model: config.PathBuf = .{};
+var markers_open_buf: [config.max_marker]u8 = @splat(0);
+var markers_close_buf: [config.max_marker]u8 = @splat(0);
 
 
 /// Call when the view is (re)entered so numeric buffers reseed from the config.
@@ -244,8 +248,24 @@ fn seed(cfg: *const config.Config) void {
     _ = std.mem.printSentinel(&regen_buf, "{d}", .{cfg.regen_cache_mb}, 0) catch {};
     _ = std.mem.printSentinel(&noise_amt_buf, "{d}", .{cfg.weight_noise_amount}, 0) catch {};
     _ = std.mem.printSentinel(&maxnew_buf, "{d}", .{cfg.max_new_tokens}, 0) catch {};
+    seedMarkers(cfg);
     seedSampling(cfg);
     seeded = true;
+}
+
+fn seedMarkers(cfg: *const config.Config) void {
+    markers_model = cfg.llm_model;
+    const e = cfg.reasoningMarkers(cfg.llm_model.slice());
+    _ = std.mem.printSentinel(&markers_open_buf, "{s}", .{if (e) |m| m.open.slice() else ""}, 0) catch {};
+    _ = std.mem.printSentinel(&markers_close_buf, "{s}", .{if (e) |m| m.close.slice() else ""}, 0) catch {};
+}
+
+/// Write the marker fields back under the model they were seeded for.
+fn commitMarkers(cfg: *config.Config) void {
+    const model = markers_model.opt() orelse return;
+    const open_m = std.mem.trim(u8, std.mem.sliceTo(&markers_open_buf, 0), " \t\r\n");
+    const close_m = std.mem.trim(u8, std.mem.sliceTo(&markers_close_buf, 0), " \t\r\n");
+    cfg.setReasoningMarkers(model, open_m, close_m);
 }
 
 /// Reseed just the sampling buffers from the config, also used when a preset
@@ -290,6 +310,7 @@ fn commitNumbers(cfg: *config.Config) void {
     // Max response: 0 keeps its "no explicit cap" meaning, so this only bounds
     // typos at the top end, the real limit is the context window either way.
     cfg.max_new_tokens = @min(parseNum(&maxnew_buf, cfg.max_new_tokens), 1 << 20);
+    commitMarkers(cfg);
     commitSampling(cfg);
 }
 
@@ -538,6 +559,7 @@ pub fn render(cfg: *config.Config, m: *const mirror.Mirror, u: *const models.Uni
         "refuses. Some quantized files ship no template at all, and this is what " ++
         "they get. Reloads the model (chat preserved). Ignored by other models, " ++
         "including plain Qwen3.");
+    markersRow(cfg);
     {
         var row = dvui.box(@src(), .{ .dir = .horizontal }, .{ .expand = .horizontal, .padding = .{ .x = 4, .y = 4 } });
         defer row.deinit();
@@ -612,6 +634,28 @@ pub fn render(cfg: *config.Config, m: *const mirror.Mirror, u: *const models.Uni
     }
 
     expanderSection(cfg);
+}
+
+/// Thought markers for the chosen chat model. Picking another model in this view
+/// files the fields under the old one and loads the new one's.
+fn markersRow(cfg: *config.Config) void {
+    if (!std.mem.eql(u8, markers_model.slice(), cfg.llm_model.slice())) {
+        commitMarkers(cfg);
+        seedMarkers(cfg);
+    }
+    {
+        var row = dvui.box(@src(), .{ .dir = .horizontal }, .{ .expand = .horizontal, .padding = .{ .x = 4, .y = 4 } });
+        defer row.deinit();
+        dvui.label(@src(), "Thought markers", .{}, .{ .gravity_y = 0.5, .min_size_content = .{ .w = 150 } });
+        var open_te = dvui.textEntry(@src(), .{ .text = .{ .buffer = &markers_open_buf }, .placeholder = "open, e.g. <reason>" }, .{ .gravity_y = 0.5, .min_size_content = .{ .w = 140, .h = 20 } });
+        open_te.deinit();
+        var close_te = dvui.textEntry(@src(), .{ .text = .{ .buffer = &markers_close_buf }, .placeholder = "close, e.g. </reason>" }, .{ .gravity_y = 0.5, .margin = .{ .x = 4 }, .min_size_content = .{ .w = 140, .h = 20 } });
+        close_te.deinit();
+    }
+    help("For a chat model that marks its thinking with tags of its own: the text " ++
+        "that opens and closes a thought, so it folds away instead of showing in the " ++
+        "answer. Leave both empty to use what the model's template or family says. " ++
+        "Kept per model; takes effect from the next message.");
 }
 
 /// The studio's expander library: load one into the editor, change it, save it

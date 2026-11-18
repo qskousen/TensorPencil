@@ -861,6 +861,18 @@ pub const ClassTower = struct {
 pub const max_class_towers = 16;
 pub const ClassTowerList = FixedList(ClassTower, max_class_towers);
 
+/// The thought markers the user named for one chat model, for a fine-tune whose
+/// template writes a pair this build does not know. Wins over the template and
+/// the family guess (`chat.reasoning`).
+pub const max_marker = 64;
+pub const ModelMarkers = struct {
+    model: PathBuf = .{},
+    open: TextBuf(max_marker) = .{},
+    close: TextBuf(max_marker) = .{},
+};
+pub const max_model_markers = 16;
+pub const ModelMarkersList = FixedList(ModelMarkers, max_model_markers);
+
 /// One engine host beyond the local one. On this machine it is a socket path:
 /// with `spawn` the client starts a tp-serve of its own there, without it
 /// connects to one somebody else runs. A remote host is `host:port` under TLS
@@ -982,6 +994,8 @@ pub const Config = struct {
     /// init), unlike the strengths inside them.
     loras: FamilyLoraList = .{},
     class_towers: ClassTowerList = .{},
+    /// Per chat model; live, adopted at the next turn.
+    reasoning_markers: ModelMarkersList = .{},
     /// Directory generated images are written to (chat + image studio). Empty
     /// means "not resolved"; `load` fills it with `<Pictures>/TensorPencil`
     /// (`~/Pictures/TensorPencil` on Linux) when unset, so the settings view
@@ -1702,6 +1716,43 @@ pub const Config = struct {
         }
     }
 
+    /// The markers named for `model`, or null unless both halves are set.
+    pub fn reasoningMarkers(self: *const Config, model: []const u8) ?*const ModelMarkers {
+        for (self.reasoning_markers.slice()) |*e| {
+            if (!std.mem.eql(u8, e.model.slice(), model)) continue;
+            return if (e.open.opt() != null and e.close.opt() != null) e else null;
+        }
+        return null;
+    }
+
+    /// Name `model`'s markers; two empty halves forget them. The oldest entry goes
+    /// when the table is full.
+    pub fn setReasoningMarkers(self: *Config, model: []const u8, open: []const u8, close: []const u8) void {
+        const l = &self.reasoning_markers;
+        const old = l.count;
+        var n: usize = 0;
+        for (l.items[0..l.count]) |e| {
+            if (std.mem.eql(u8, e.model.slice(), model)) continue;
+            l.items[n] = e;
+            n += 1;
+        }
+        if (open.len > 0 or close.len > 0) {
+            if (n == max_model_markers) {
+                @memmove(l.items[0 .. n - 1], l.items[1..n]);
+                n -= 1;
+            }
+            l.items[n] = .{};
+            l.items[n].model.set(model);
+            l.items[n].open.set(open);
+            l.items[n].close.set(close);
+            n += 1;
+        }
+        if (n < old) for (l.items[n..old]) |*e| {
+            e.* = .{};
+        };
+        l.count = n;
+    }
+
     pub fn classTower(self: *const Config, class: []const u8) ?[]const u8 {
         for (self.class_towers.slice()) |*c| if (std.mem.eql(u8, c.class.slice(), class)) return c.vision_tower.slice();
         return null;
@@ -2070,7 +2121,7 @@ pub const host_fields = [_][]const u8{
     "weight_noise_amount",       "kv_dtype",                  "weight_read",
     "vision_budget",             "regen_cache_mb",            "max_new_tokens",
     "sampling",                  "te_act",                    "dit_act",
-    "vae_act",
+    "vae_act",                   "reasoning_markers",
 };
 
 /// `Config` cut down to `host_fields`, each with the type and default it has
@@ -3018,6 +3069,43 @@ test "model settings: remembered per file, most recent last, the least recent dr
     try std.testing.expectEqual(@as(usize, max_model_settings), back.model_settings.count);
 }
 
+test "reasoning markers: per model, both halves or none, oldest dropped, round-trip" {
+    var c: Config = .{};
+    c.setReasoningMarkers("/lm/a.gguf", "<reason>", "</reason>");
+    c.setReasoningMarkers("/lm/half.gguf", "<x>", "");
+    try std.testing.expectEqualStrings("</reason>", c.reasoningMarkers("/lm/a.gguf").?.close.slice());
+    // A half-named pair is kept for editing but never used.
+    try std.testing.expect(c.reasoningMarkers("/lm/half.gguf") == null);
+    try std.testing.expect(c.reasoningMarkers("/lm/other.gguf") == null);
+    c.setReasoningMarkers("/lm/half.gguf", "", "");
+    try std.testing.expectEqual(@as(usize, 1), c.reasoning_markers.count);
+
+    var i: usize = 0;
+    while (i < max_model_markers) : (i += 1) {
+        var buf: [32]u8 = undefined;
+        c.setReasoningMarkers(try std.mem.print(&buf, "/lm/{d}.gguf", .{i}), "<t>", "</t>");
+    }
+    try std.testing.expectEqual(@as(usize, max_model_markers), c.reasoning_markers.count);
+    try std.testing.expect(c.reasoningMarkers("/lm/a.gguf") == null);
+    c.setReasoningMarkers("/lm/a.gguf", "<reason>", "</reason>");
+
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pbuf: [256]u8 = undefined;
+    const path = try std.mem.print(&pbuf, ".zig-cache/tmp/{s}/config", .{tmp.sub_path});
+    var env: Environ = .init(gpa);
+    defer env.deinit();
+    try c.save(io, gpa, &env, path);
+    const back = Config.load(io, gpa, &env, path);
+    try std.testing.expectEqualStrings("<reason>", back.reasoningMarkers("/lm/a.gguf").?.open.slice());
+    try std.testing.expectEqual(@as(usize, max_model_markers), back.reasoning_markers.count);
+    // The host reads them, so they ride the settings push.
+    const h = hostSettings(&back);
+    try std.testing.expectEqual(back.reasoning_markers.count, h.reasoning_markers.count);
+}
+
 test "family loras: add dedupes, remove keeps order, table caps" {
     var c: Config = .{};
     // Two families in ONE flat table, which is the point of the family key: a
@@ -3234,6 +3322,7 @@ test "HostSettings carries every host field and none of the client's" {
     cfg.weight_read = .mmap;
     cfg.vision_budget = .low;
     cfg.regen_cache_mb = 99;
+    cfg.setReasoningMarkers("/h/llm.gguf", "<r>", "</r>");
     cfg.max_new_tokens = 11;
     cfg.sampling.temperature = 1.5;
     // And the client's, which must stay behind.

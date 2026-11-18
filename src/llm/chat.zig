@@ -102,6 +102,23 @@ pub var reasoning_observed: ?Reasoning = null;
 /// its markers by concatenation names neither.
 pub var reasoning_override: ?Reasoning = null;
 
+pub const max_marker = 64;
+var override_store: [2][max_marker]u8 = undefined;
+
+/// Set `reasoning_override` from markers the caller does not keep alive, or clear
+/// it with null. Not safe while a reply is being split: callers adopt it between
+/// turns.
+pub fn setReasoningOverride(r: ?Reasoning) error{MarkerTooLong}!void {
+    const m = r orelse {
+        reasoning_override = null;
+        return;
+    };
+    if (m.open.len > max_marker or m.close.len > max_marker) return error.MarkerTooLong;
+    @memcpy(override_store[0][0..m.open.len], m.open);
+    @memcpy(override_store[1][0..m.close.len], m.close);
+    reasoning_override = .{ .open = override_store[0][0..m.open.len], .close = override_store[1][0..m.close.len] };
+}
+
 /// Every marker pair this build can split, longest open marker first so a template
 /// naming two of them resolves to the more specific.
 const known_reasoning = [_]Reasoning{
@@ -402,8 +419,10 @@ pub fn appendUserSegments(tok: *const Tokenizer, gpa: std.mem.Allocator, segment
 /// placeholders + `<end_of_image>`. Returns the index of the first
 /// placeholder row so the caller can splice the ViT embeddings in with
 /// prefillImage (the placeholders keep `ids` aligned with cache rows).
+/// Some conversions stop the vocab before `<image_soft_token>`; the rows are
+/// overwritten either way, so `pad` stands in.
 pub fn appendGemmaImage(tok: *const Tokenizer, gpa: std.mem.Allocator, n_tokens: usize, out: *std.ArrayList(u32)) !usize {
-    const soft = tok.specialId("<image_soft_token>") orelse return error.MissingImageToken;
+    const soft = tok.specialId("<image_soft_token>") orelse tok.pad;
     try tok.encode(gpa, "<start_of_image>", out);
     const first = out.items.len;
     try out.appendNTimes(gpa, soft, n_tokens);
@@ -561,6 +580,21 @@ test "turn building matches whole-template tokenization" {
         &ref,
     );
     try std.testing.expectEqualSlices(u32, ref.items, ids.items);
+}
+
+test "setReasoningOverride copies the markers, wins over the family, and clears" {
+    const saved = reasoning_override;
+    defer reasoning_override = saved;
+    var open_m = "<reason>".*;
+    var close_m = "</reason>".*;
+    try setReasoningOverride(.{ .open = &open_m, .close = &close_m });
+    open_m[1] = 'X';
+    try std.testing.expectEqualStrings("<reason>", reasoning().?.open);
+    try std.testing.expectEqualStrings("</reason>", reasoning().?.close);
+    const long: [max_marker + 1]u8 = @splat('x');
+    try std.testing.expectError(error.MarkerTooLong, setReasoningOverride(.{ .open = &long, .close = "y" }));
+    try setReasoningOverride(null);
+    try std.testing.expect(reasoning_override == null);
 }
 
 test "reasoning descriptor is family-scoped" {
@@ -862,6 +896,24 @@ test "segment turn interleaves image pads at the mention points" {
     try ref.append(gpa, turn_end);
     try ref.append(gpa, newline);
     try std.testing.expectEqualSlices(u32, ref.items, ids.items);
+}
+
+test "a gemma image block without <image_soft_token> in the vocab fills its rows with pad" {
+    const gpa = std.testing.allocator;
+    var tok = try Tokenizer.init(gpa);
+    defer tok.deinit();
+    try std.testing.expect(tok.specialId("<image_soft_token>") == null);
+
+    var ids: std.ArrayList(u32) = .empty;
+    defer ids.deinit(gpa);
+    const first = try appendGemmaImage(&tok, gpa, 5, &ids);
+
+    var open: std.ArrayList(u32) = .empty;
+    defer open.deinit(gpa);
+    try tok.encode(gpa, "<start_of_image>", &open);
+    errdefer std.debug.print("ids={any} first={d}\n", .{ ids.items, first });
+    try std.testing.expectEqual(open.items.len, first);
+    for (ids.items[first .. first + 5]) |t| try std.testing.expectEqual(tok.pad, t);
 }
 
 test "closeAssistant appends im_end + newline" {

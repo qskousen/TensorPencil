@@ -789,7 +789,7 @@ test "jinja: scanner finds tag close outside quoted strings (literal }} in a str
 test "chat_template: real Mistral-Small GGUF renders [INST] (no fallback)" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
-    const path = "/home/qt/genai/lmstudio/models/Pantheon-RP-Pure-1.6.2-22b-Small.i1-Q5_K_M.gguf";
+    const path = "/home/qt/genai/lmstudio/models/stuff/Pantheon-RP-Pure-22b/Pantheon-RP-Pure-1.6.2-22b-Small.i1-Q5_K_M.gguf";
     std.Io.Dir.cwd().access(io, path, .{}) catch return error.SkipZigTest;
 
     var g = try Gguf.open(gpa, io, path);
