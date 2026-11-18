@@ -289,7 +289,8 @@ Weight formats (`models/quant_weight.zig` reads them all; BACKEND.md §7 has the
 
 ## Checkpoints
 
-- **`pipeline.Container.open` picks the reader by magic, not extension.** Any family ships
+- **`pipeline.Container.open` picks the reader by magic, not extension**, and a folder,
+  `*.safetensors.index.json` or one shard opens a split checkpoint. Any family ships
   bundled or split; `resolveComponent` decides per component, and an explicit
   `--text-encoder` / `--vae` flag wins.
 - `weights.WeightStore` arms `Overlay` and `Mix` substitute tensors or whole layers from a

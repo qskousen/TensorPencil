@@ -2876,6 +2876,9 @@ test "the same daemon coming back is told to stop what this client already put e
     try testing.expectEqualStrings("local", f.moved_to.?);
     try testing.expect(h.takeFailure(&cfg).?.requeued);
     try testing.expectEqual(@as(usize, 1), ra.outbox.items.items.len);
+    const replayed = try sentRequest(&ra, arena.allocator(), 0);
+    try testing.expectEqual(first.img_enqueue.client_ref, replayed.img_enqueue.client_ref);
+    try testing.expectEqualStrings("moved", replayed.img_enqueue.prompt);
     // Same generation answers: the renders now elsewhere are cancelled there,
     // and nothing else is.
     const before = rb.outbox.items.items.len;

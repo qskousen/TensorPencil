@@ -31,7 +31,7 @@ pub const source_fingerprint: u64 = blk: {
 pub fn arch(c: *const Container) ?[]const u8 {
     return switch (c.*) {
         .gguf => |*g| g.getStr("general.architecture"),
-        .safetensors => hfArch(c.store()),
+        .safetensors, .sharded => hfArch(c.store()),
     };
 }
 
@@ -83,7 +83,7 @@ pub fn sizeLabel(a: []const u8, d: Dims) ?[]const u8 {
 pub fn trainedContext(c: *const Container) ?usize {
     return switch (c.*) {
         .gguf => |*g| if (g.contextLength()) |n| @intCast(n) else null,
-        .safetensors => {
+        .safetensors, .sharded => {
             const a = hfArch(c.store()) orelse return null;
             return if (std.mem.eql(u8, a, "qwen35")) 262144 else 32768;
         },
@@ -95,7 +95,7 @@ pub fn trainedContext(c: *const Container) ?usize {
 pub fn tokenizer(gpa: std.mem.Allocator, c: *const Container) !Tokenizer {
     return switch (c.*) {
         .gguf => |*g| Tokenizer.initFromGguf(gpa, g),
-        .safetensors => hfTokenizer(gpa, hfArch(c.store()) orelse return error.NotAChatModel),
+        .safetensors, .sharded => hfTokenizer(gpa, hfArch(c.store()) orelse return error.NotAChatModel),
     };
 }
 
@@ -110,7 +110,7 @@ fn hfTokenizer(gpa: std.mem.Allocator, arch_name: []const u8) !Tokenizer {
 pub fn template(gpa: std.mem.Allocator, c: *const Container) !?chat_template.ChatTemplate {
     return switch (c.*) {
         .gguf => |*g| chat_template.ChatTemplate.fromGguf(gpa, g),
-        .safetensors => {
+        .safetensors, .sharded => {
             const a = hfArch(c.store()) orelse return error.NotAChatModel;
             return if (std.mem.eql(u8, a, "qwen35"))
                 try chat_template.ChatTemplate.qwen35Fixed(gpa)

@@ -24,6 +24,7 @@ pub const safetensors = @import("safetensors.zig");
 pub const gguf = @import("gguf.zig");
 pub const weights = @import("weights.zig");
 pub const container = @import("container.zig");
+pub const sharded = @import("sharded.zig");
 pub const torch_rng = @import("torch_rng.zig");
 /// NVIDIA's Philox, the generator A1111 draws its noise from, unlike ComfyUI's CPU one.
 pub const philox_rng = @import("philox_rng.zig");
@@ -81,6 +82,7 @@ test {
     _ = gguf;
     _ = weights;
     _ = container;
+    _ = sharded;
     _ = torch_rng;
     _ = philox_rng;
     _ = noise;

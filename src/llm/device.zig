@@ -22,7 +22,7 @@ pub const Kind = enum { zig_cuda, cuda, vulkan };
 pub fn weightNoiseSupported(kind: ?Kind, c: *const Container) bool {
     const gg = switch (c.*) {
         .gguf => |*g| g,
-        .safetensors => return false,
+        .safetensors, .sharded => return false,
     };
     return switch (kind orelse return false) {
         .zig_cuda, .cuda => session.weightNoiseSupportedFor(gg, cuda.Backend.weightNoiseSupported),

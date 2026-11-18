@@ -11,6 +11,7 @@
 const std = @import("std");
 const safetensors = @import("safetensors.zig");
 const gguf = @import("gguf.zig");
+const sharded = @import("sharded.zig");
 const dtypes = @import("dtype.zig");
 
 pub const TensorView = safetensors.TensorView;
@@ -18,6 +19,7 @@ pub const TensorView = safetensors.TensorView;
 pub const WeightStore = union(enum) {
     safetensors: *const safetensors.SafeTensors,
     gguf: *const gguf.Gguf,
+    sharded: *const sharded.Sharded,
     overlay: *const Overlay,
     prefixed: *const Prefixed,
     mix: *const Mix,
@@ -26,6 +28,7 @@ pub const WeightStore = union(enum) {
         return switch (self) {
             .safetensors => |st| st.get(name),
             .gguf => |g| g.get(name),
+            .sharded => |sh| sh.get(name),
             .overlay => |o| o.get(name),
             .prefixed => |pfx| pfx.get(name),
             .mix => |m| m.get(name),
@@ -41,6 +44,7 @@ pub const WeightStore = union(enum) {
         return switch (self) {
             .safetensors => |st| st.count(),
             .gguf => |g| g.count(),
+            .sharded => |sh| sh.count(),
             .overlay => |o| o.base.count(),
             .prefixed => |pfx| pfx.stripped.len,
             .mix => |m| m.name_list.items.len,
@@ -51,6 +55,7 @@ pub const WeightStore = union(enum) {
         return switch (self) {
             .safetensors => |st| st.names(),
             .gguf => |g| g.names(),
+            .sharded => |sh| sh.names(),
             // Exactly the base's names: a patch may only *substitute* a tensor the
             // base already has (`Overlay.put` enforces it), so the namespace is
             // unchanged and this stays honest without allocating.
@@ -75,6 +80,11 @@ pub const WeightStore = union(enum) {
                 break :blk if (v == .string) v.string else null;
             },
             .gguf => |g| g.getStr(key),
+            .sharded => |sh| blk: {
+                const m = sh.metadata() orelse break :blk null;
+                const v = m.get(key) orelse break :blk null;
+                break :blk if (v == .string) v.string else null;
+            },
             .overlay => |o| o.base.metaString(key),
             .prefixed => |pfx| pfx.base.metaString(key),
             .mix => |m| m.a.metaString(key),
@@ -99,7 +109,7 @@ pub const WeightStore = union(enum) {
             // wrong answer.
             .overlay => null,
             // Two mappings, so no single one is right for every tensor.
-            .mix => null,
+            .mix, .sharded => null,
         };
     }
 };

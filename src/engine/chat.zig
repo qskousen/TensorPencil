@@ -152,11 +152,11 @@ const Gguf = tp.Gguf;
 const Container = tp.Container;
 const model_file = tp.llm.model_file;
 
-/// Qwen3.5 from either container: llama.cpp's names in a GGUF, HF's in safetensors.
+/// Qwen3.5 from any container: llama.cpp's names in a GGUF, HF's in safetensors.
 fn loadQwen35(arena: std.mem.Allocator, file: *const Container) !qwen35.Model {
     return switch (file.*) {
         .gguf => |*g| qwen35.Model.load(arena, g),
-        .safetensors => qwen35.Model.loadHf(arena, file.store()),
+        .safetensors, .sharded => qwen35.Model.loadHf(arena, file.store()),
     };
 }
 
@@ -166,7 +166,7 @@ fn loadQwen35(arena: std.mem.Allocator, file: *const Container) !qwen35.Model {
 fn ggufOf(file: *const Container) !*const Gguf {
     return switch (file.*) {
         .gguf => |*g| g,
-        .safetensors => error.NotAChatModel,
+        .safetensors, .sharded => error.NotAChatModel,
     };
 }
 

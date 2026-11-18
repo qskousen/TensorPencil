@@ -57,6 +57,7 @@ const gguf_mod = @import("tp_core").gguf;
 const weights_mod = @import("tp_core").weights;
 const sampler = @import("tp_core").sampler;
 const encode_cache = @import("encode_cache.zig");
+const core_sharded = @import("tp_core").sharded;
 const image = @import("tp_core").image;
 const qwen3 = @import("tp_models").models.qwen3;
 const qwen3_gpu = @import("tp_models").models.qwen3_gpu;
@@ -1276,6 +1277,11 @@ pub const HashCache = struct {
     }
 
     fn compute_(self: *HashCache, gpa: std.mem.Allocator, io: std.Io, path: []const u8) ![]const u8 {
+        // AutoV2 is defined per file; a split checkpoint has none to record.
+        if (core_sharded.resolve(gpa, io, std.Io.Dir.cwd(), path) catch null) |set| {
+            set.deinit(gpa);
+            return "";
+        }
         var name_buf: [512]u8 = undefined;
         const side = sidecarPath(&name_buf, path) catch return error.NameTooLong;
         const cwd = std.Io.Dir.cwd();
@@ -1319,7 +1325,9 @@ pub const HashCache = struct {
         var r = f.reader(io, &rbuf);
         while (true) {
             if (self.cancel) |c| if (c.load(.acquire)) return error.Canceled;
-            const n = r.interface.readSliceShort(&chunk) catch break;
+            // A read error must not end the digest early: it would be written to a
+            // sidecar and trusted from then on.
+            const n = r.interface.readSliceShort(&chunk) catch return error.ReadFailed;
             if (n == 0) break;
             sha.update(chunk[0..n]);
         }

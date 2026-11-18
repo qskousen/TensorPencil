@@ -4533,7 +4533,7 @@ fn renderParams(
         opts.seed,
         w,
         h,
-        std.Io.Dir.path.stem(opts.dit_path),
+        TensorPencil.sharded.displayName(io, opts.dit_path),
         img.family,
         opts.sampler,
         opts.scheduler,
@@ -4556,9 +4556,9 @@ fn renderParams(
     // A VAE baked into the checkpoint gets no field, as in A1111.
     const vae_path = if (img.sources.get(.decoder) == .side) opts.vae_path else "";
     return TensorPencil.pipeline.appendExtraParams(arena, base, .{
-        .clip1 = std.Io.Dir.path.stem(used(img.sources, .conditioner, opts.dit_path, opts.text_encoder_path)),
-        .clip2 = std.Io.Dir.path.stem(used(img.sources, .conditioner2, opts.dit_path, opts.text_encoder_2_path)),
-        .vae = std.Io.Dir.path.stem(vae_path),
+        .clip1 = TensorPencil.sharded.displayName(io, used(img.sources, .conditioner, opts.dit_path, opts.text_encoder_path)),
+        .clip2 = TensorPencil.sharded.displayName(io, used(img.sources, .conditioner2, opts.dit_path, opts.text_encoder_2_path)),
+        .vae = TensorPencil.sharded.displayName(io, vae_path),
         .model_hash = hashes.autoV2(arena, io, opts.dit_path),
         .vae_hash = hashes.autoV2(arena, io, vae_path),
         .shift = img.shift,
@@ -10504,7 +10504,7 @@ fn generateClip(gpa: std.mem.Allocator, io: std.Io, stdout: *std.Io.Writer, args
     // The AUTOMATIC1111 `parameters` block, in the container's own metadata. The
     // same builder the GUI writes into a PNG text chunk, because a reader
     // re-renders from it and two copies of the format would drift.
-    const model_name = std.Io.Dir.path.stem(opts.dit_path);
+    const model_name = TensorPencil.sharded.displayName(io, opts.dit_path);
     const params_base = try pipeline.buildA1111Params(
         gpa,
         clip_opts.prompt,

@@ -203,22 +203,19 @@ pub fn modelId(stem: []const u8, size: u64, header_hash: u64) ModelId {
     return h.final();
 }
 
-/// The header bytes a header-only open read: the safetensors JSON, or the GGUF
-/// metadata and tensor table. Empty for a container opened another way.
-fn headerBytes(c: *const pipeline.Container) []const u8 {
-    switch (c.*) {
-        .safetensors => |*st| return st.owned orelse &.{},
-        .gguf => |*g| {
-            const b = g.owned orelse return &.{};
-            return b[0..@min(b.len, g.header_len)];
-        },
-    }
-}
-
-/// A hash of the header a header-only open holds, the same for the same file
-/// on any machine.
+/// A hash of the header a header-only open holds (every shard's, in order), the
+/// same for the same checkpoint on any machine.
 pub fn headerHash(c: *const pipeline.Container) u64 {
-    return std.hash.Wyhash.hash(0x686472, headerBytes(c));
+    var h = std.hash.Wyhash.init(0x686472);
+    switch (c.*) {
+        .safetensors => |*st| h.update(st.owned orelse &.{}),
+        .gguf => |*g| {
+            const b = g.owned orelse &.{};
+            h.update(b[0..@min(b.len, g.header_len)]);
+        },
+        .sharded => |*sh| for (sh.shards) |*st| h.update(st.owned orelse &.{}),
+    }
+    return h.final();
 }
 
 /// The id of a file on disk, as a scan would compute it.

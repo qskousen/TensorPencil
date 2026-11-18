@@ -221,9 +221,6 @@
 - cond steer: terms whose directions overlap partly cancel where their signs oppose. The
   engine logs the overlap; orthogonalizing terms against each other would fix the
   magnitudes at the cost of order-dependence
-- act-derive builds a full `Session`, so it loads the VAE and never decodes: the capture
-  stops at the denoiser. A lazy decoder in `Session.init`, or a capture path that skips
-  it, saves that load
 - act steer moves global attributes and cannot place an object: the capture averages the
   residual over image tokens and the apply adds one vector to every token, so neither end
   carries position. A `moon` direction shifts time of day instead of drawing a moon.
@@ -403,13 +400,6 @@
   should name a kernel; `CUDA_LAUNCH_BLOCKING=1` pins it to one launch. Suspect the
   paths the handover exercises, LLM promote-at-boundary and the growable KV, not the
   copy that reports it
-- hosts: moving a failed render to a host that has not had it (`Hosts.takeFailure` /
-  `replay`) is UNCOVERED by a unit test: the
-  fake `Remote` these tests build is `undefined` apart from `failed`, so posting to one
-  faults, and a slot has to be up to be chosen. The decision is tested directly
-  (`placeExcluding` with a skip list, the `Asked` bookkeeping); what is not is that the
-  replayed enqueue reaches the wire. A `Remote` that can be stood up with a link that
-  answers nothing would close it, and `hosts-probe` is where it would run
 - sampler: ComfyUI's samplers not yet in `core/sampler.zig`: the `_cfg_pp` family, which
   needs the UNCONDITIONAL prediction as well as the guided one (a second output from the
   denoiser, not a second call), and the ones ComfyUI has added since (`seeds_2`,
@@ -456,13 +446,16 @@
      `pad_bf16` + `bias_compact` staging around every GEMM: the engine-wide lever is a
      GEMM that reads the 16-bit stream and writes it back directly. The host final layer
      is 23 ms and the finite check plus download 28 ms per forward.
-  4. Sharded diffusers folders (`transformer/*-0000N-of-0000M.safetensors`) do not load;
-     a single file (Comfy-Org's repack, a ggufy GGUF) does.
+- diffusers folders: a split checkpoint loads from its folder, index or a shard
+  (`core/sharded.zig`; Fibo 1.5's transformer and text encoder render byte-identical to
+  the merged files), but the folder's own `vae/` does not: diffusers names the Wan 2.2
+  VAE's tensors differently from the original layout `wan_vae` reads. tp-gui's model
+  catalog scans files, so it neither lists a split checkpoint nor hashes one. No sharded
+  HF chat model is on this box, so `tp-llm` on one is unchecked.
 - Fibo 1.5, what support left open:
   1. Fibo Edit 1.5 (`briaai/Fibo-Edit-1.5-*`) is not supported.
-  2. Sharded diffusers folders, as for 2.0; the CLI wants the merged single files.
-  3. LoRA on either Fibo untested against a real LoRA file.
-  4. Stream width: f32 by default; bf16 renders but was not judged against the
+  2. LoRA on either Fibo untested against a real LoRA file.
+  3. Stream width: f32 by default; bf16 renders but was not judged against the
      perturbation floor (`diffusion-profile --ab`), and f16 was not tried.
 - Qwen-Image 2.1, what support left open:
   1. Reference editing. The CPU DiT takes `Ref`s spliced at a slot (the toy fixture pins

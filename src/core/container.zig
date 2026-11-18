@@ -1,22 +1,30 @@
-//! A checkpoint file in either format, opened by content: a leading `GGUF` magic
-//! picks the GGUF reader, anything else the safetensors one. Trusting the extension
-//! instead turns a misnamed file into a baffling error from the other parser (a
-//! GGUF handed to the safetensors reader reports `InvalidHeader`).
+//! A checkpoint in either format, opened by content: a leading `GGUF` magic picks the
+//! GGUF reader, anything else the safetensors one. Trusting the extension instead
+//! turns a misnamed file into a baffling error from the other parser (a GGUF handed
+//! to the safetensors reader reports `InvalidHeader`). A folder, a
+//! `*.safetensors.index.json` or one `-0000k-of-0000n` shard opens the whole split
+//! checkpoint (`sharded.zig`).
 
 const std = @import("std");
 const safetensors = @import("safetensors.zig");
 const gguf_mod = @import("gguf.zig");
 const weights_mod = @import("weights.zig");
+const sharded = @import("sharded.zig");
 
 pub const Container = union(enum) {
     safetensors: safetensors.SafeTensors,
     gguf: gguf_mod.Gguf,
+    sharded: sharded.Sharded,
 
     pub fn open(gpa: std.mem.Allocator, io: std.Io, path: []const u8) !Container {
         return openIn(gpa, io, std.Io.Dir.cwd(), path);
     }
 
     pub fn openIn(gpa: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, path: []const u8) !Container {
+        if (try sharded.resolve(gpa, io, dir, path)) |set| {
+            defer set.deinit(gpa);
+            return .{ .sharded = try .open(gpa, io, dir, set) };
+        }
         if (try isGgufIn(io, dir, path)) return .{ .gguf = try gguf_mod.Gguf.openIn(gpa, io, dir, path) };
         return .{ .safetensors = try safetensors.SafeTensors.openIn(gpa, io, dir, path) };
     }
@@ -39,6 +47,10 @@ pub const Container = union(enum) {
     }
 
     pub fn openHeaderIn(gpa: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, path: []const u8) !Container {
+        if (try sharded.resolve(gpa, io, dir, path)) |set| {
+            defer set.deinit(gpa);
+            return .{ .sharded = try .openHeader(gpa, io, dir, set) };
+        }
         if (try isGgufIn(io, dir, path)) return .{ .gguf = try gguf_mod.Gguf.openHeaderIn(gpa, io, dir, path) };
         return .{ .safetensors = try safetensors.SafeTensors.openHeaderIn(gpa, io, dir, path) };
     }
@@ -56,6 +68,7 @@ pub const Container = union(enum) {
         switch (self.*) {
             .safetensors => |*st| st.deinit(),
             .gguf => |*g| g.deinit(),
+            .sharded => |*sh| sh.deinit(),
         }
     }
 
@@ -66,6 +79,7 @@ pub const Container = union(enum) {
         return switch (self.*) {
             .safetensors => |*st| .{ .safetensors = st },
             .gguf => |*g| .{ .gguf = g },
+            .sharded => |*sh| .{ .sharded = sh },
         };
     }
 
@@ -75,6 +89,7 @@ pub const Container = union(enum) {
         return switch (self.*) {
             .safetensors => |*st| st.payload_len,
             .gguf => |*g| g.payload_len,
+            .sharded => |*sh| sh.payload_len,
         };
     }
 
@@ -86,6 +101,7 @@ pub const Container = union(enum) {
         return switch (self.*) {
             .safetensors => |*st| st.readTo(dst, src),
             .gguf => |*g| g.readTo(dst, src),
+            .sharded => |*sh| sh.readTo(dst, src),
         };
     }
 };
