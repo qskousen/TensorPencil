@@ -22,6 +22,15 @@ const Weight = @import("tp_ops").matmul.Weight;
 /// would need a device reduction per attention for a quantity that only has to be bounded.
 pub const v_div: f32 = 1.0 / 64.0;
 
+/// The exact power of two the SwiGLU product is stored divided by at f16: in the joint
+/// layers two factors in the hundreds multiply past 65504. The down projection writes
+/// the f32 delta, whose sandwich RMSNorm takes `eps / div^2` and so computes the same
+/// thing. The delta itself stays f32: one channel of each sublayer's output projection
+/// reaches ~3e5 before that norm.
+pub fn ffnDiv(dt: Act) f32 {
+    return if (dt == .f16) 64 else 1;
+}
+
 /// The dtype the stream is stored at when `want` is asked for, on either backend: every
 /// op it touches takes 16 bits and the attention block stays f32.
 pub fn streamDtFor(want: Act) Act {
@@ -79,7 +88,7 @@ fn block(d: anytype, cfg: zimage.Config, blk: anytype, x: anytype, rows: usize, 
     d.trace("  attn.o", 0, ws.attn_d, rows * cfg.qDim());
     try d.linear(ws.dlt_d, ws.attn_d, rows, blk.attn.out);
     // The sandwich norm: a SECOND RMSNorm on the sublayer's output, inside the residual.
-    try d.rowNorm(ws.dlt_d, blk.attn_norm2, rows);
+    try d.rowNorm(ws.dlt_d, blk.attn_norm2, rows, cfg.norm_eps);
     d.trace("  attn.dlt", 0, ws.dlt_d, rows * dim);
     try d.gatedAdd(x, ws.dlt_d, rows, base + 1 * dim);
     d.trace("  attn.res", 0, x, rows * dim);
@@ -90,9 +99,10 @@ fn block(d: anytype, cfg: zimage.Config, blk: anytype, x: anytype, rows: usize, 
     try d.gemms(try d.prep(ws.nrm_d, rows, dim, &ffn_ws), &.{ ws.mg_d, ws.mu_d }, &ffn_ws);
     d.trace("  ffn.nrm", 0, ws.nrm_d, rows * dim);
     d.trace("  ffn.w1", 0, ws.mg_d, rows * cfg.mlp_dim);
-    try d.siluMul(ws.mg_d, ws.mu_d, rows * cfg.mlp_dim);
+    const div = ffnDiv(ws.mg_d.dt);
+    try d.siluMul(ws.mg_d, ws.mu_d, rows * cfg.mlp_dim, 1 / div);
     try d.linear(ws.dlt_d, ws.mg_d, rows, blk.ffn.w2);
     d.trace("  ffn.w2", 0, ws.dlt_d, rows * dim);
-    try d.rowNorm(ws.dlt_d, blk.ffn_norm2, rows);
+    try d.rowNorm(ws.dlt_d, blk.ffn_norm2, rows, cfg.norm_eps / (div * div));
     try d.gatedAdd(x, ws.dlt_d, rows, base + 3 * dim);
 }

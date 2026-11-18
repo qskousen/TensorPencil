@@ -112,6 +112,19 @@ pub fn growPlan(cur: usize, max: usize, min_rows: usize) error{ContextFull}!?usi
     return growTarget(cur, min_rows, max);
 }
 
+/// What every stepper entry point that writes K/V checks first, before any state
+/// changes: past the committed rows a release build would write off the cache's end
+/// and return garbage logits with no error. `ensureCapacity` is what makes room.
+pub fn checkRoom(remaining: usize, n: usize) error{ContextFull}!void {
+    if (n > remaining) return error.ContextFull;
+}
+
+test "checkRoom refuses rows past the committed capacity" {
+    try checkRoom(4, 4);
+    try std.testing.expectError(error.ContextFull, checkRoom(4, 5));
+    try std.testing.expectError(error.ContextFull, checkRoom(0, 1));
+}
+
 /// One contiguous run of a sliding-window ring: `n` rows starting at absolute
 /// position `abs`, living at ring row `dev`.
 pub const RingSeg = struct { abs: usize, dev: usize, n: usize };

@@ -28,6 +28,7 @@
 const std = @import("std");
 const anima = @import("anima.zig");
 const anima_dev = @import("anima_dev.zig");
+const dev_trace = @import("dev_trace.zig");
 const lin_cuda = @import("lin_cuda.zig");
 const cuda = @import("tp_gpu").cuda;
 const ops = @import("tp_ops");
@@ -201,7 +202,7 @@ pub const Workspace = struct {
     mlp_d: Buf, // [seq][mlp_dim]
     mod_d: Buf, // this step's whole folded modulation table
     patch_d: Buf, // [seq][patchDim] raw patches
-    /// The storage of `x_d`, `nrm_d`, `dlt_d` and `mlp_d` (`anima_dev.streamDtFor`).
+    /// The storage of `x_d`, `nrm_d` and `mlp_d` (`anima_dev.streamDtFor`); `dlt_d` stays f32.
     act: cuda.backend.Dt,
 
     const fields = [_][]const u8{ "x_d", "nrm_d", "dlt_d", "q_d", "k_d", "v_d", "attn_d", "mlp_d", "mod_d", "patch_d" };
@@ -240,7 +241,7 @@ pub const Workspace = struct {
             made += 1;
         }
         self.act = act;
-        inline for (.{ "x_d", "nrm_d", "dlt_d", "mlp_d" }) |name| @field(self, name).dt = act;
+        inline for (.{ "x_d", "nrm_d", "mlp_d" }) |name| @field(self, name).dt = act;
         return self;
     }
 
@@ -298,6 +299,10 @@ pub fn forward(
     const rows = try gpa.alloc(f32, sess.seq * cfg.dim);
     defer gpa.free(rows);
     try be.downloadF32(ws.x_d, rows);
+    const div = anima_dev.streamDiv(ws.x_d.dt);
+    if (div != 1) for (rows) |*v| {
+        v.* *= div;
+    };
     try model.finalize(io, gpa, out, rows, mod[cfg.n_layers * 9 * cfg.dim ..][0 .. 2 * cfg.dim], sess.lat_h, sess.lat_w);
 }
 
@@ -314,8 +319,26 @@ const Dev = struct {
 
     /// `x_embedder` is one of the two weights the loader materializes to f32 (it feeds
     /// the fused `opMatmul`, which has no bf16 pipeline), so it takes the f32 arm.
-    pub fn embed(d: Dev) !void {
-        try lin_cuda.linear(d.be, d.sess.plan, d.ws.x_d, d.ws.patch_d, d.sess.seq, d.model.x_embedder, null);
+    /// `x_d = embed(patches) * scale`, through the f32 delta when the stream is stored
+    /// narrower or scaled.
+    pub fn embed(d: Dev, k: f32) !void {
+        const ws = d.ws;
+        if (ws.x_d.dt == .f32 and k == 1) return lin_cuda.linear(d.be, d.sess.plan, ws.x_d, ws.patch_d, d.sess.seq, d.model.x_embedder, null);
+        try lin_cuda.linear(d.be, d.sess.plan, ws.dlt_d, ws.patch_d, d.sess.seq, d.model.x_embedder, null);
+        try d.be.opScaleTo(ws.dlt_d, ws.x_d, d.sess.seq * d.model.cfg.dim, k);
+    }
+
+    /// DIAGNOSTIC (`TP_ANIMA_TRACE`): a sync and a download per call.
+    pub fn trace(d: Dev, what: []const u8, i: usize, buf: Buf, elems: usize) void {
+        if (!dev_trace.on("TP_ANIMA_TRACE")) return;
+        const be = d.be;
+        const host = be.gpa.alloc(f32, elems) catch return;
+        defer be.gpa.free(host);
+        const batching = be.batching();
+        if (batching) be.endBatch() catch return;
+        be.downloadF32(buf, host) catch return;
+        dev_trace.report("anima-cuda", what, i, host);
+        if (batching) be.beginBatch() catch return;
     }
 
     /// Prefetch one block ahead, so each upload overlaps the previous block's compute;
@@ -326,9 +349,8 @@ const Dev = struct {
         if (bi + 1 < d.model.blocks.len) prefetchBlock(d.be, d.model.blocks[bi + 1]);
     }
 
-    pub fn lnMod(d: Dev, rows: usize, premul: usize, shift: usize) !void {
-        const cfg = d.model.cfg;
-        try d.be.lnMod(d.ws.x_d, d.ws.nrm_d, d.ws.mod_d, rows, cfg.dim, premul, shift, cfg.norm_eps);
+    pub fn lnMod(d: Dev, rows: usize, premul: usize, shift: usize, eps: f32) !void {
+        try d.be.lnMod(d.ws.x_d, d.ws.nrm_d, d.ws.mod_d, rows, d.model.cfg.dim, premul, shift, eps);
     }
 
     pub fn prep(d: Dev, x: Buf, m: usize, cols: usize, group: []const Weight) !lin_cuda.Group {
@@ -382,9 +404,11 @@ const Dev = struct {
         try d.be.geluErf(d.ws.mlp_d, n);
     }
 
-    pub fn gatedAdd(d: Dev, seq: usize, off: usize) !void {
+    pub fn gatedAdd(d: Dev, seq: usize, off: usize, k: f32) !void {
         const dim = d.model.cfg.dim;
-        try d.be.gatedAdd(d.ws.x_d, d.ws.dlt_d, d.ws.mod_d, seq * dim, dim, off);
+        const ws = d.ws;
+        if (ws.x_d.dt == ws.dlt_d.dt and k == 1) return d.be.gatedAdd(ws.x_d, ws.dlt_d, ws.mod_d, seq * dim, dim, off);
+        try d.be.gatedAddScaledRowsAt(ws.x_d, 0, ws.dlt_d, 0, ws.mod_d, seq * dim, dim, off, null, 0, 0, k);
     }
 };
 

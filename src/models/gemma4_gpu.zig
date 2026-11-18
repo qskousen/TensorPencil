@@ -494,6 +494,7 @@ pub const VulkanLM = struct {
 
     /// Forward `ids` in chunks, then write the last position's finalized logits.
     pub fn step(self: *VulkanLM, io: std.Io, ids: []const u32, logits: []f32) !void {
+        try kvmod.checkRoom(self.remaining(), ids.len);
         self.io = io;
         std.debug.assert(ids.len >= 1 and logits.len == self.cfg.vocab);
         try self.prefillIds(ids, .{ .host = logits });
@@ -520,6 +521,7 @@ pub const VulkanLM = struct {
     /// `stepArgmax` with the sampling penalties. Those are not monotonic over the capped
     /// logits, so with any the winner comes from the finalized candidates instead.
     pub fn stepArgmaxPen(self: *VulkanLM, io: std.Io, ids: []const u32, pen: []const sample.PenaltyEntry, sp: sample.Params) !u32 {
+        try kvmod.checkRoom(self.remaining(), ids.len);
         if (pen.len != 0) {
             var out_id: [gpu.topk_lanes * gpu.topk_m]u32 = undefined;
             var out_logit: [gpu.topk_lanes * gpu.topk_m]f32 = undefined;
@@ -553,6 +555,7 @@ pub const VulkanLM = struct {
     }
 
     pub fn stepSelectPen(self: *VulkanLM, io: std.Io, ids: []const u32, pen: []const sample.PenaltyEntry, sp: sample.Params, out_id: []u32, out_logit: []f32) !usize {
+        try kvmod.checkRoom(self.remaining(), ids.len);
         self.io = io;
         try self.prefillIds(ids, .device);
         const b = &self.bufs;
@@ -569,6 +572,7 @@ pub const VulkanLM = struct {
 
     /// Prefill text tokens (no logits), for interleaving with prefillImage.
     pub fn prefill(self: *VulkanLM, ids: []const u32) !void {
+        try kvmod.checkRoom(self.remaining(), ids.len);
         try self.prefillIds(ids, .none);
     }
 
@@ -577,6 +581,7 @@ pub const VulkanLM = struct {
     /// non-causal): one batch, so the block's K/V is stored before any of it is read.
     /// The first image grows the rings and the buffers to the vision budget's block.
     pub fn prefillImage(self: *VulkanLM, embeds: []const f32, grid_w: usize, grid_h: usize) !void {
+        try kvmod.checkRoom(self.remaining(), embeds.len / self.cfg.hidden);
         _ = grid_w;
         _ = grid_h;
         const n = embeds.len / self.cfg.hidden;

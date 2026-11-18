@@ -559,6 +559,12 @@ pub const entries = [_]Entry{
     .{ .name = "adaln_table", .wg = elem_wg },
     .{ .name = "adaln_table_f16", .wg = elem_wg },
     .{ .name = "adaln_table_bf16", .wg = elem_wg },
+    .{ .name = "silu_mul_scaled", .wg = elem_wg },
+    .{ .name = "silu_mul_scaled_f16", .wg = elem_wg },
+    .{ .name = "silu_mul_scaled_bf16", .wg = elem_wg },
+    .{ .name = "scale_to", .wg = elem_wg },
+    .{ .name = "scale_to_f16", .wg = elem_wg },
+    .{ .name = "scale_to_bf16", .wg = elem_wg },
 };
 
 pub fn get(comptime name: []const u8) Entry {

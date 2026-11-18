@@ -108,14 +108,10 @@
 - the one-thread-per-query `Backend.attn` kernel in its remaining callers (the DiT text
   fusion, anima, the embedders, the H3 VAE and audio encoder, CLIP), most of them
   non-causal, which `opAttnDecode` has no mode for
-- CUDA's f16 KV path changes the greedy tokens on Qwen3.5-9B where f32, q8_0 and Vulkan
-  f16 do not
-- activation precision: Z-Image and Anima default to f32 because an explicit f16
-  overflows at step 1. Trace WHERE (residual, a delta or the MLP) and try SenseNova's
-  split (`sensenova_dev.streamDiv`) before settling for f32. fp8 as a GEMM-input route
-  (like W8A8) on cards with fp8 tensor cores is unbuilt. Receipt still owed for whether
-  bf16 is an acceptable SD fallback: SDXL at f32 / f16 / bf16, one seed; if bf16 is
-  clearly worse than f16, SD falls back to f32
+- activation precision: fp8 as a GEMM-input route (like W8A8) on cards with fp8 tensor
+  cores is unbuilt. Receipt still owed for whether bf16 is an acceptable SD fallback:
+  SDXL at f32 / f16 / bf16, one seed; if bf16 is clearly worse than f16, SD falls back
+  to f32
 - mageflow: the Vulkan bf16 GEMM runs at 38 TFLOP/s against cuBLASLt's 52, and it
   is at its OWN ceiling, not being called badly (`anima-vk-bench` reports 36.8-40.2
   at every shape). Kernel work: tiling, double-buffering, swizzle. The same bench

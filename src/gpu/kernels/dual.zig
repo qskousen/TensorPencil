@@ -1044,6 +1044,12 @@ const bodies = .{
     .{ "adaln_table", At(elt.adalnTable, .f32).run },
     .{ "adaln_table_f16", At(elt.adalnTable, .f16).run },
     .{ "adaln_table_bf16", At(elt.adalnTable, .bf16).run },
+    .{ "silu_mul_scaled", At(elt.siluMulScaled, .f32).run },
+    .{ "silu_mul_scaled_f16", At(elt.siluMulScaled, .f16).run },
+    .{ "silu_mul_scaled_bf16", At(elt.siluMulScaled, .bf16).run },
+    .{ "scale_to", At(elt.scaleTo, .f32).run },
+    .{ "scale_to_f16", At(elt.scaleTo, .f16).run },
+    .{ "scale_to_bf16", At(elt.scaleTo, .bf16).run },
 };
 
 comptime {

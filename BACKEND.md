@@ -186,12 +186,13 @@ NextDiT over a Qwen3-4B penultimate-layer conditioning, Flux AutoencoderKL.
 | **latent2rgb preview** | ✅ | ✅ | ✅ | ✅ | `zimage.latentPreviewInto` (Flux factors + bias) |
 | **LoRA sidecar** | ✅ | ✅ (`lora_gpu`) | ✅ | ✅ | §2J; split `to_q/to_k/to_v` keys land on the fused `qkv` (`zimage.lora_keys`). |
 
-- **DiT activation default is f32** (`zimage_dev.streamDtFor`): explicit f16 goes non-finite at
-  step 1 and fails with `NonFiniteActivation`; bf16 works. The attention block stays f32.
+- **DiT activation default is f32** (`zimage_dev.streamDtFor`); explicit f16 and bf16 work. At f16
+  the SwiGLU product is stored divided by 64 (`zimage_dev.ffnDiv`, two factors in the hundreds) and
+  the sublayer delta stays f32 (one output-projection channel reaches ~3e5 before the sandwich
+  norm). The attention block stays f32.
 - ⚠️ **fp8 needs `lin_cuda.Plan.act16 = .bf16` on both CUDA arms**: the MLP down projection reads
   ~1e5, and f16 staging renders white. NVFP4 decodes to bf16.
-- ⚠️ **V is prescaled by 2^-6 across attention's f16 cast** (`zimage_cuda.v_div`, `zimage_gpu.v_div`;
-  the two must stay equal). V is unnormed and overflows f16 at depth; unscaled, the render is solid
+- ⚠️ **V is prescaled by 2^-6 across attention's f16 cast** (`zimage_dev.v_div`). V is unnormed and overflows f16 at depth; unscaled, the render is solid
   white with no error.
 - ⚠️ **CUDA takes the folded modulation table** (`zimage.modulationTableFolded`, for `rmsMod`);
   Vulkan takes the unfused one.
@@ -217,8 +218,9 @@ Cosmos-Predict2 trunk conditioned through a T5-indexed LLM adapter over Qwen3-0.
 | **TAEHV / latent2rgb preview** | ✅ | ✅ | ✅ | ✅ | krea2's Wan matrix, **not** Z-Image's Flux one |
 | **LoRA sidecar** | ✅ | ✅ (`lora_gpu`) | ✅ | ✅ | §2J; trunk, AdaLN and `llm_adapter`. |
 
-- **DiT activation default is f32** (`anima_dev.streamDtFor`): explicit f16 goes non-finite at
-  step 1. bf16 works. The attention block stays f32.
+- **DiT activation default is f32** (`anima_dev.streamDtFor`); explicit f16 and bf16 work. The
+  residual reaches ~2.6e5, so at f16 it is stored divided by 32 (`anima_dev.streamDiv`) and the
+  sublayer delta stays f32. The attention block stays f32.
 - The `llm_adapter` is timestep-independent and runs once per image inside `encode`.
 - Cross-attention K/V are precomputed per block at `Session.init` (Vulkan f16 in the attention
   layout, CUDA f32; doubled under CFG). ⚠️ On Vulkan that is **one buffer per block**: offsetting a

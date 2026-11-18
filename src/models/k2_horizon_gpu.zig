@@ -324,6 +324,7 @@ pub const VulkanLM = struct {
     }
 
     pub fn step(self: *VulkanLM, io: std.Io, ids: []const u32, logits: []f32) !void {
+        try kvmod.checkRoom(self.remaining(), ids.len);
         self.io = io;
         try self.forwardLast(ids);
         try self.be.tensorDownload(self.bufs.logits, std.mem.sliceAsBytes(logits[0..self.cfg.vocab]));
@@ -331,6 +332,7 @@ pub const VulkanLM = struct {
 
     /// Forward `ids` into the cache without the head.
     pub fn prefill(self: *VulkanLM, ids: []const u32) !void {
+        try kvmod.checkRoom(self.remaining(), ids.len);
         std.debug.assert(ids.len <= self.remaining());
         var off: usize = 0;
         while (off < ids.len) {
@@ -589,6 +591,7 @@ pub const VulkanLM = struct {
     }
 
     pub fn stepArgmaxPen(self: *VulkanLM, io: std.Io, ids: []const u32, pen: []const sample.PenaltyEntry, sp: sample.Params) !u32 {
+        try kvmod.checkRoom(self.remaining(), ids.len);
         self.io = io;
         try self.forwardLast(ids);
         const ctx = self.be;
@@ -610,6 +613,7 @@ pub const VulkanLM = struct {
     }
 
     pub fn stepSelectPen(self: *VulkanLM, io: std.Io, ids: []const u32, pen: []const sample.PenaltyEntry, sp: sample.Params, out_id: []u32, out_logit: []f32) !usize {
+        try kvmod.checkRoom(self.remaining(), ids.len);
         self.io = io;
         try self.forwardLast(ids);
         const ctx = self.be;

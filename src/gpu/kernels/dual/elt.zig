@@ -103,6 +103,13 @@ pub inline fn siluMul(e: Env, comptime dt: Dt) void {
     e.stT(.a, dt, i, k.silu(e.ldT(.a, dt, i)) * e.ldT(.b, dt, i));
 }
 
+/// a = silu(a) * b * f0, both `dt`, rounded once: a power-of-two f0 keeps a product
+/// past f16's range finite at no cost in precision. u0 = n.
+pub inline fn siluMulScaled(e: Env, comptime dt: Dt) void {
+    const i = k.elem(e) orelse return;
+    e.stT(.a, dt, i, k.silu(e.ldT(.a, dt, i)) * e.ldT(.b, dt, i) * e.f(0));
+}
+
 /// MOSS-Image's soft-capped gated pair: a = 4 tanh(b / 4) sigmoid(b) * 25 tanh(a / 25),
 /// a the hidden half and b the gate, both `dt`. u0 = n.
 pub inline fn situ(e: Env, comptime dt: Dt) void {
@@ -178,6 +185,12 @@ pub inline fn copy(e: Env, comptime in: Dt, comptime out: Dt) void {
 pub inline fn scaleF32(e: Env) void {
     const i = k.elem(e) orelse return;
     e.st(.b, e.u(2) + i, e.ld(.a, e.u(3) + i) * e.f(0));
+}
+
+/// b[i] = a[i] * f0, a f32 and b `dt`: a scaled narrowing copy. u0 = n.
+pub inline fn scaleTo(e: Env, comptime dt: Dt) void {
+    const i = k.elem(e) orelse return;
+    e.stT(.b, dt, i, e.ld(.a, i) * e.f(0));
 }
 
 /// Channel concatenation, one thread per SOURCE element: b[p][u3 + j] = a[p][j].

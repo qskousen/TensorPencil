@@ -527,6 +527,7 @@ pub const VulkanLM = struct {
     /// Forward `ids` (batched prefill for all but the last, one decode step for it) and
     /// write the last position's logits.
     pub fn step(self: *VulkanLM, io: std.Io, ids: []const u32, logits: []f32) !void {
+        try kvmod.checkRoom(self.remaining(), ids.len);
         try self.forwardDecode(io, ids);
         try self.be.tensorDownload(self.bufs.logits, std.mem.sliceAsBytes(logits[0..self.cfg.vocab]));
     }
@@ -546,6 +547,7 @@ pub const VulkanLM = struct {
 
     /// `stepArgmax` with the sampling penalties scattered onto the device logits first.
     pub fn stepArgmaxPen(self: *VulkanLM, io: std.Io, ids: []const u32, pen: []const sample.PenaltyEntry, sp: sample.Params) !u32 {
+        try kvmod.checkRoom(self.remaining(), ids.len);
         try self.forwardDecode(io, ids);
         const b = &self.bufs;
         try self.be.opPenalize(b.logits, pen, sp);
@@ -569,6 +571,7 @@ pub const VulkanLM = struct {
 
     /// `stepSelect` with the penalties applied before the top-k.
     pub fn stepSelectPen(self: *VulkanLM, io: std.Io, ids: []const u32, pen: []const sample.PenaltyEntry, sp: sample.Params, out_id: []u32, out_logit: []f32) !usize {
+        try kvmod.checkRoom(self.remaining(), ids.len);
         try self.forwardDecode(io, ids);
         const b = &self.bufs;
         try self.be.opPenalize(b.logits, pen, sp);
@@ -583,6 +586,7 @@ pub const VulkanLM = struct {
 
     /// Prefill tokens without reading logits, in batched chunks.
     pub fn prefill(self: *VulkanLM, ids: []const u32) !void {
+        try kvmod.checkRoom(self.remaining(), ids.len);
         const cfg = self.cfg;
         const x = try self.gpa.alloc(f32, @min(ids.len, prefill_chunk) * cfg.hidden);
         defer self.gpa.free(x);
@@ -603,6 +607,7 @@ pub const VulkanLM = struct {
     /// current length: what a text encoder reads of this model. `out` is
     /// `[ids.len][hidden]`.
     pub fn encode(self: *VulkanLM, ids: []const u32, out: []f32) !void {
+        try kvmod.checkRoom(self.remaining(), ids.len);
         const hidden = self.cfg.hidden;
         std.debug.assert(out.len == ids.len * hidden);
         const x = try self.gpa.alloc(f32, @min(ids.len, prefill_chunk) * hidden);
@@ -624,6 +629,7 @@ pub const VulkanLM = struct {
     /// M-RoPE grid positions (t at the image start, h and w its merged row and column);
     /// the next text continues at the start plus the larger grid side.
     pub fn prefillImage(self: *VulkanLM, embeds: []const f32, grid_w: usize, grid_h: usize) !void {
+        try kvmod.checkRoom(self.remaining(), embeds.len / self.cfg.hidden);
         const cfg = self.cfg;
         const total = grid_w * grid_h;
         std.debug.assert(embeds.len == total * cfg.hidden and total <= self.remaining());

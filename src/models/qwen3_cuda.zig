@@ -680,6 +680,7 @@ pub const CudaLM = struct {
     /// of ~700-950) once the first decode step has warmed weight residency;
     /// --profile and capture failures fall back to per-op launches.
     pub fn step(self: *CudaLM, io: std.Io, ids: []const u32, logits: []f32) !void {
+        try kvmod.checkRoom(self.remaining(), ids.len);
         self.io = io; // the CPU half of a hybrid split runs host matmuls through it
         // Any weight eviction (the GUI's reclaim paths under VRAM pressure)
         // means device weight pointers are not stable, and a captured graph
@@ -702,6 +703,7 @@ pub const CudaLM = struct {
     /// as max_rows-sized chunks like `step`; each chunk's LM head is wasted,
     /// which is negligible next to the layer GEMMs.
     pub fn prefill(self: *CudaLM, ids: []const u32) !void {
+        try kvmod.checkRoom(self.remaining(), ids.len);
         var off: usize = 0;
         while (off < ids.len) {
             try bnd.check(self);
@@ -835,6 +837,7 @@ pub const CudaLM = struct {
     /// row-major), the speculative-decode verify forward. The batch is
     /// engine-capped at spec_limits.max_draft + 1, which max_rows always covers.
     pub fn stepAll(self: *CudaLM, io: std.Io, ids: []const u32, logits: []f32) !void {
+        try kvmod.checkRoom(self.remaining(), ids.len);
         self.io = io; // the CPU half of a hybrid split runs host matmuls through it
         std.debug.assert(logits.len == ids.len * self.cfg.vocab);
         try self.forwardAll(ids);
@@ -866,6 +869,7 @@ pub const CudaLM = struct {
     /// (~608 KB/row). For greedy speculative decoding, where acceptance only
     /// compares each draft to the target's argmax.
     pub fn stepAllArgmax(self: *CudaLM, io: std.Io, ids: []const u32, out_ids: []u32) !void {
+        try kvmod.checkRoom(self.remaining(), ids.len);
         self.io = io; // the CPU half of a hybrid split runs host matmuls through it
         std.debug.assert(out_ids.len >= ids.len);
         try self.forwardAll(ids);
@@ -1305,6 +1309,7 @@ pub const CudaLM = struct {
     /// positions [len, len + path.len), then advance len. ~2 * n_layers *
     /// depth copy_off launches, small next to a verify forward.
     pub fn commitTreePath(self: *CudaLM, path: []const usize) !void {
+        try kvmod.checkRoom(self.remaining(), path.len);
         const be = self.be;
         const c = self.cfg;
         std.debug.assert(self.tree != null and path.len >= 1 and path[0] == 0);
@@ -1359,6 +1364,7 @@ pub const CudaLM = struct {
     /// first (opPenalize; see sample.zig), keeps penalized greedy decode
     /// on the GPU path instead of the full-vocab download.
     pub fn stepArgmaxPen(self: *CudaLM, io: std.Io, ids: []const u32, pen: []const sample.PenaltyEntry, sp: sample.Params) !u32 {
+        try kvmod.checkRoom(self.remaining(), ids.len);
         self.io = io; // the CPU half of a hybrid split runs host matmuls through it
         if (self.be.evictions != 0) self.graph_ok = false;
         if (ids.len == 1 and self.graphEligible()) {
@@ -1404,6 +1410,7 @@ pub const CudaLM = struct {
     /// before the top-k (opPenalize), the selected candidates are the true
     /// post-penalty top set, so penalized stochastic decode stays on the GPU.
     pub fn stepSelectPen(self: *CudaLM, io: std.Io, ids: []const u32, pen: []const sample.PenaltyEntry, sp: sample.Params, out_id: []u32, out_logit: []f32) !usize {
+        try kvmod.checkRoom(self.remaining(), ids.len);
         self.io = io; // the CPU half of a hybrid split runs host matmuls through it
         if (self.be.evictions != 0) self.graph_ok = false;
         if (ids.len == 1 and self.graphEligible() and self.decode_warm) {

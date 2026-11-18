@@ -422,6 +422,7 @@ pub const VulkanLM = struct {
 
     /// Forward `ids` in chunks, then write the last position's logits.
     pub fn step(self: *VulkanLM, io: std.Io, ids: []const u32, logits: []f32) !void {
+        try kvmod.checkRoom(self.remaining(), ids.len);
         self.io = io;
         std.debug.assert(ids.len >= 1);
         try self.prefillIds(ids, true);
@@ -435,6 +436,7 @@ pub const VulkanLM = struct {
 
     /// `stepArgmax` with the sampling penalties scattered onto the device logits first.
     pub fn stepArgmaxPen(self: *VulkanLM, io: std.Io, ids: []const u32, pen: []const sample.PenaltyEntry, sp: sample.Params) !u32 {
+        try kvmod.checkRoom(self.remaining(), ids.len);
         self.io = io;
         try self.prefillIds(ids, true);
         const b = &self.bufs;
@@ -459,6 +461,7 @@ pub const VulkanLM = struct {
 
     /// `stepSelect` with the penalties applied before the top-k.
     pub fn stepSelectPen(self: *VulkanLM, io: std.Io, ids: []const u32, pen: []const sample.PenaltyEntry, sp: sample.Params, out_id: []u32, out_logit: []f32) !usize {
+        try kvmod.checkRoom(self.remaining(), ids.len);
         self.io = io;
         try self.prefillIds(ids, true);
         const b = &self.bufs;
@@ -474,6 +477,7 @@ pub const VulkanLM = struct {
 
     /// Prefill text tokens (no logits), for interleaving with prefillImage.
     pub fn prefill(self: *VulkanLM, ids: []const u32) !void {
+        try kvmod.checkRoom(self.remaining(), ids.len);
         try self.prefillIds(ids, false);
     }
 
@@ -482,6 +486,7 @@ pub const VulkanLM = struct {
     /// spans non-causal): one batch, so the block's K/V is stored before any of it is
     /// read.
     pub fn prefillImage(self: *VulkanLM, embeds: []const f32, grid_w: usize, grid_h: usize) !void {
+        try kvmod.checkRoom(self.remaining(), embeds.len / self.cfg.hidden);
         _ = grid_w;
         _ = grid_h;
         const n = embeds.len / self.cfg.hidden;

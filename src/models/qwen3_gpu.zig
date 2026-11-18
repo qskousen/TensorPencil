@@ -604,6 +604,7 @@ pub const VulkanLM = struct {
     /// Forward `ids` into the cache without the head: a prompt the caller samples
     /// from later.
     pub fn prefill(self: *VulkanLM, ids: []const u32) !void {
+        try kvmod.checkRoom(self.remaining(), ids.len);
         std.debug.assert(ids.len <= self.remaining());
         var off: usize = 0;
         while (off < ids.len) {
@@ -640,6 +641,7 @@ pub const VulkanLM = struct {
     /// Forward `ids` at positions [len, len+ids.len) in chunks of `prefill_chunk`,
     /// then write the last position's vocab logits.
     pub fn step(self: *VulkanLM, io: std.Io, ids: []const u32, logits: []f32) !void {
+        try kvmod.checkRoom(self.remaining(), ids.len);
         self.io = io;
         try self.forwardLast(ids);
         try self.be.tensorDownload(self.bufs.logits, std.mem.sliceAsBytes(logits[0..self.cfg.vocab]));
@@ -648,6 +650,7 @@ pub const VulkanLM = struct {
     /// `step`, with vocab logits for every new token ([ids.len, vocab] row-major): the
     /// speculative-decode verify forward, engine-capped at `gemv_batch_max` rows.
     pub fn stepAll(self: *VulkanLM, io: std.Io, ids: []const u32, logits: []f32) !void {
+        try kvmod.checkRoom(self.remaining(), ids.len);
         _ = io;
         const ctx = self.be;
         const b = &self.bufs;
@@ -862,6 +865,7 @@ pub const VulkanLM = struct {
     /// `stepArgmax` with sampling penalties scattered onto the device logits first
     /// (opPenalize), so penalized greedy decode stays on the GPU.
     pub fn stepArgmaxPen(self: *VulkanLM, io: std.Io, ids: []const u32, pen: []const sample.PenaltyEntry, sp: sample.Params) !u32 {
+        try kvmod.checkRoom(self.remaining(), ids.len);
         self.io = io;
         try self.forwardLast(ids);
         const ctx = self.be;
@@ -889,6 +893,7 @@ pub const VulkanLM = struct {
     /// `stepSelect` with sampling penalties applied before the top-k, so the selected
     /// candidates are the true post-penalty top set.
     pub fn stepSelectPen(self: *VulkanLM, io: std.Io, ids: []const u32, pen: []const sample.PenaltyEntry, sp: sample.Params, out_id: []u32, out_logit: []f32) !usize {
+        try kvmod.checkRoom(self.remaining(), ids.len);
         self.io = io;
         try self.forwardLast(ids);
         const ctx = self.be;

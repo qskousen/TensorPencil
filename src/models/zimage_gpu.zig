@@ -33,6 +33,7 @@ const std = @import("std");
 const build_options = @import("build_options");
 const zimage = @import("zimage.zig");
 const zimage_dev = @import("zimage_dev.zig");
+const dev_trace = @import("dev_trace.zig");
 const lin = @import("lin.zig");
 const lin_gpu = @import("lin_gpu.zig");
 const attn_gpu = @import("attn_gpu.zig");
@@ -246,36 +247,37 @@ pub const Workspace = struct {
         const img_padded = cfg.padded(n_img);
         const seq = cap_padded_cap + img_padded;
         const seq_pad = std.mem.alignForward(usize, seq, 128);
-        const ew = act.bytes();
-        const sizes = [fields.len]usize{
-            seq * cfg.dim * ew,
-            img_padded * cfg.dim * ew,
-            seq * cfg.dim * ew,
+        // The attention block and the sublayer delta stay f32 (`zimage_cuda.Workspace.act`
+        // says why); each buffer is sized at the dtype it is tagged with.
+        const dts = [fields.len]gpu.Dt{ act, act, act, .f32, .f32, .f32, .f32, .f32, act, act, .f32, .f32 };
+        const elems = [fields.len]usize{
+            seq * cfg.dim,
+            img_padded * cfg.dim,
+            seq * cfg.dim,
             // A GEMM output, and the int8 and fp8 GEMMs store whole 128-row tiles.
-            seq_pad * cfg.dim * ew,
+            seq_pad * cfg.dim,
             // q/k/v are 128-row PADDED: the f16 conversion writes whole padded
             // rows, and `opAttnOut` writes `rows_pad` of them back into `attn_d`.
-            seq_pad * cfg.qDim() * 4,
-            seq_pad * cfg.kvDim() * 4,
-            seq_pad * cfg.kvDim() * 4,
-            seq_pad * cfg.qDim() * 4,
-            seq_pad * cfg.mlp_dim * ew,
-            seq_pad * cfg.mlp_dim * ew,
-            (model.modulatedBlocks() * 4 * cfg.dim + cfg.dim) * 4,
-            n_img * cfg.patchDim() * 4,
+            seq_pad * cfg.qDim(),
+            seq_pad * cfg.kvDim(),
+            seq_pad * cfg.kvDim(),
+            seq_pad * cfg.qDim(),
+            seq_pad * cfg.mlp_dim,
+            seq_pad * cfg.mlp_dim,
+            model.modulatedBlocks() * 4 * cfg.dim + cfg.dim,
+            n_img * cfg.patchDim(),
         };
         var self: Workspace = undefined;
         var made: usize = 0;
         errdefer inline for (fields, 0..) |name, i| {
             if (i < made) ctx.tensorDestroy(&@field(self, name));
         };
-        inline for (fields, sizes) |name, size| {
-            @field(self, name) = try ctx.tensorCreate(size);
+        inline for (fields, elems, dts) |name, n, dt| {
+            @field(self, name) = try ctx.tensorCreate(n * dt.bytes());
+            @field(self, name).dt = dt;
             made += 1;
         }
         self.attn = try attn_gpu.Scratch.init(ctx, seq, cfg.n_heads, cfg.n_kv_heads, cfg.head_dim, attn_gpu.s_bytes_cap);
-        // The attention block stays f32 (`zimage_cuda.Workspace.act` says why).
-        inline for (.{ "x_d", "img_d", "nrm_d", "dlt_d", "mg_d", "mu_d" }) |name| @field(self, name).dt = act;
         return self;
     }
 
@@ -388,7 +390,14 @@ const Dev = struct {
         try d.ctx.opElt(gpu.eltCopy(d.ws.img_d.dt, d.ws.x_d.dt), d.ws.img_d, d.ws.x_d, null, null, .{ .u0 = @intCast(img), .u2 = @intCast(cap), .u3 = 0 }, img, 1, 1);
     }
 
-    pub fn trace(_: Dev, _: []const u8, _: usize, _: Buf, _: usize) void {}
+    /// DIAGNOSTIC (`TP_ZIMAGE_TRACE`), as `zimage_cuda`'s: a download per call.
+    pub fn trace(d: Dev, what: []const u8, i: usize, buf: Buf, elems: usize) void {
+        if (!dev_trace.on("TP_ZIMAGE_TRACE")) return;
+        const host = d.ctx.gpa.alloc(f32, elems) catch return;
+        defer d.ctx.gpa.free(host);
+        d.ctx.downloadF32At(buf, 0, host) catch return;
+        dev_trace.report("zimage-vk", what, i, host);
+    }
 
     /// The norm, then the modulation's scale (`1 + scale`, with no shift).
     pub fn modNorm(d: Dev, x: Buf, nrm: Buf, rows: usize, off: usize, norm_w: []const f32) !void {
@@ -428,6 +437,7 @@ const Dev = struct {
     }
 
     pub fn scale(d: Dev, buf: Buf, n: usize, f: f32) !void {
+        if (buf.dt != .f32) return error.UnsupportedDtype;
         try d.ctx.opElt(.scale_f32, buf, buf, null, null, .{ .u0 = @intCast(n), .f0 = f }, n, 1, 1);
     }
 
@@ -436,21 +446,23 @@ const Dev = struct {
         try File.attention(d.ctx, cfg, d.ws, rows, 1.0 / @sqrt(@as(f32, @floatFromInt(cfg.head_dim))));
     }
 
-    pub fn rowNorm(d: Dev, buf: Buf, w: []const f32, rows: usize) !void {
-        const cfg = d.model.cfg;
-        try rmsNorm(d.ctx, buf, buf, w, rows, cfg.dim, cfg.norm_eps);
+    pub fn rowNorm(d: Dev, buf: Buf, w: []const f32, rows: usize, eps: f32) !void {
+        try rmsNorm(d.ctx, buf, buf, w, rows, d.model.cfg.dim, eps);
     }
 
     /// The gate was `tanh`'d on the host, inside the table.
     pub fn gatedAdd(d: Dev, x: Buf, t: Buf, rows: usize, off: usize) !void {
         const dim = d.model.cfg.dim;
-        std.debug.assert(x.dt == t.dt);
-        try d.ctx.opElt(gpu.eltAt("gated_add", x.dt), x, t, d.ws.mv_d, null, .{ .u0 = @intCast(rows * dim), .u1 = @intCast(dim), .u2 = @intCast(off) }, rows * dim, 1, 1);
+        const plain = x.dt == t.dt;
+        if (!plain and t.dt != .f32) return error.UnsupportedDtype;
+        const op = if (plain) gpu.eltAt("gated_add", x.dt) else gpu.eltAt("gated_add_scaled", x.dt);
+        try d.ctx.opElt(op, x, t, d.ws.mv_d, null, .{ .u0 = @intCast(rows * dim), .u1 = @intCast(dim), .u2 = @intCast(off), .f0 = 1 }, rows * dim, 1, 1);
     }
 
-    pub fn siluMul(d: Dev, mg: Buf, mu: Buf, n: usize) !void {
-        std.debug.assert(mg.dt == mu.dt);
-        try d.ctx.opElt(gpu.eltAt("silu_mul", mg.dt), mg, mu, null, null, .{ .u0 = @intCast(n) }, n, 1, 1);
+    pub fn siluMul(d: Dev, mg: Buf, mu: Buf, n: usize, f: f32) !void {
+        if (mg.dt != mu.dt) return error.UnsupportedDtype;
+        const op = if (f == 1) gpu.eltAt("silu_mul", mg.dt) else gpu.eltAt("silu_mul_scaled", mg.dt);
+        try d.ctx.opElt(op, mg, mu, null, null, .{ .u0 = @intCast(n), .f0 = f }, n, 1, 1);
     }
 };
 
@@ -680,15 +692,19 @@ test "Z-Image gpu forward matches the CPU forward on a real checkpoint" {
     // production resolutions; the tensor-core scores/PV path is what actually runs.
     // Testing only the fast one would leave the fallback free to rot, and testing only
     // the slow one is what let the watchdog problem reach a render.
+    // The f16 arm stores the stream at 16 bits beside buffers that stay f32, which is
+    // where a buffer sized at the wrong width shows up.
     const saved = force_attn_full;
     defer force_attn_full = saved;
-    for ([_]bool{ true, false }) |full| {
+    const Arm = struct { full: bool, act: gpu.Dt };
+    for ([_]Arm{ .{ .full = true, .act = .f32 }, .{ .full = false, .act = .f32 }, .{ .full = false, .act = .f16 } }) |arm| {
+        const full = arm.full;
         force_attn_full = full;
         if (!full and !attn_gpu.tensorCores(ctx)) continue; // no scores pipeline here
 
         var sess = try Session.init(gpa, io, ctx, &model, lat, lat, cap, cap_padded, &.{ sigma, 0 });
         defer sess.deinit(gpa, ctx);
-        var ws = try Workspace.init(ctx, &model, lat, lat, cap_padded, .f32);
+        var ws = try Workspace.init(ctx, &model, lat, lat, cap_padded, arm.act);
         defer ws.deinit(ctx);
 
         const got = try gpa.alloc(f32, x_lat.len);
@@ -696,7 +712,7 @@ test "Z-Image gpu forward matches the CPU forward on a real checkpoint" {
         try forward(&model, ctx, &sess, &ws, io, gpa, got, x_lat, sigma, null);
 
         const rel = relL2(want, got);
-        errdefer std.debug.print("zimage gpu forward ({s}) rel L2 {e:.4}\n", .{ if (full) "attn_full" else "tensor-core", rel });
+        errdefer std.debug.print("zimage gpu forward ({s}, {t}) rel L2 {e:.4}\n", .{ if (full) "attn_full" else "tensor-core", arm.act, rel });
         // The GEMMs run f16 tensor cores against the CPU's f32 accumulation, which is
         // the regime `sd_unet_cuda` already sits in: measured 2.15e-4 with `attn_full`
         // and 2.19e-4 with the tensor-core path, i.e. the attention choice is not

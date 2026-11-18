@@ -7696,6 +7696,22 @@ pub const Backend = struct {
         try self.dualElemsAt("silu_mul", a.dt, a, b, null, null, .{ @intCast(total), 0, 0, 0, 0, 0, 0 }, .{ 0, 0 }, total);
     }
 
+    /// `siluMul` times `scale` before the store (`elt.siluMulScaled`).
+    pub fn siluMulScaled(self: *Backend, a: DeviceBuffer, b: DeviceBuffer, total: usize, scale: f32) Error!void {
+        self.ptic();
+        defer self.ptoc(.elt);
+        if (a.dt != b.dt) return error.UnsupportedDtype;
+        try self.dualElemsAt("silu_mul_scaled", a.dt, a, b, null, null, .{ @intCast(total), 0, 0, 0, 0, 0, 0 }, .{ scale, 0 }, total);
+    }
+
+    /// `dst` (any dtype) = `src` (f32) * `scale` (`elt.scaleTo`).
+    pub fn opScaleTo(self: *Backend, src: DeviceBuffer, dst: DeviceBuffer, total: usize, scale: f32) Error!void {
+        self.ptic();
+        defer self.ptoc(.elt);
+        if (src.dt != .f32) return error.UnsupportedDtype;
+        try self.dualElemsAt("scale_to", dst.dt, src, dst, null, null, .{ @intCast(total), 0, 0, 0, 0, 0, 0 }, .{ scale, 0 }, total);
+    }
+
     /// x ([2h][2w][co]) += `DupUp3D(s)`, `s` the [h][w][ci] stage input, both at `x`'s
     /// dtype (`wan_vae.dupUpAdd`).
     pub fn dupUpAdd(self: *Backend, x: DeviceBuffer, s: DeviceBuffer, h: usize, w: usize, ci: usize, co: usize, ft: usize) Error!void {

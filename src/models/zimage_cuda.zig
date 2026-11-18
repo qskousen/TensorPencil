@@ -21,6 +21,7 @@
 const std = @import("std");
 const zimage = @import("zimage.zig");
 const zimage_dev = @import("zimage_dev.zig");
+const dev_trace = @import("dev_trace.zig");
 const lin_cuda = @import("lin_cuda.zig");
 const cuda = @import("tp_gpu").cuda;
 const ops = @import("tp_ops");
@@ -199,9 +200,9 @@ pub const Workspace = struct {
     mu_d: Buf,
     mv_d: Buf,
     imgin_d: Buf,
-    /// The storage of the residual (`x_d`, `img_d`), the norm output, the sublayer
-    /// delta and the MLP intermediates. The attention block stays f32: V reaches ~1e5 here
-    /// and is prescaled on the way into the attention's own f16 cast (`zimage_dev.v_div`).
+    /// The storage of the residual (`x_d`, `img_d`), the norm output and the MLP
+    /// intermediates. The attention block and the sublayer delta stay f32
+    /// (`zimage_dev.v_div`, `zimage_dev.ffnDiv`).
     act: Dt,
 
     const fields = [_][]const u8{ "x_d", "img_d", "nrm_d", "dlt_d", "q_d", "k_d", "v_d", "attn_d", "mg_d", "mu_d", "mv_d", "imgin_d" };
@@ -242,7 +243,7 @@ pub const Workspace = struct {
             made += 1;
         }
         self.act = act;
-        inline for (.{ "x_d", "img_d", "nrm_d", "dlt_d", "mg_d", "mu_d" }) |name| @field(self, name).dt = act;
+        inline for (.{ "x_d", "img_d", "nrm_d", "mg_d", "mu_d" }) |name| @field(self, name).dt = act;
         return self;
     }
 
@@ -266,22 +267,14 @@ pub fn supported(model: *const DiT) bool {
 /// A forward that comes back all-NaN says nothing about where it turned, and the stage
 /// boundaries are the only places a host-side check can look without a kernel per op.
 /// Costs a sync and a download per call, so it is env-gated and never on in a render.
-var trace_on: ?bool = null;
-
 fn trace(be: *Backend, what: []const u8, i: usize, buf: Buf, elems: usize) void {
-    if (trace_on == null) trace_on = std.c.getenv("TP_ZIMAGE_TRACE") != null;
-    if (!trace_on.?) return;
+    if (!dev_trace.on("TP_ZIMAGE_TRACE")) return;
     const host = be.gpa.alloc(f32, elems) catch return;
     defer be.gpa.free(host);
     const batching = be.batching();
     if (batching) be.endBatch() catch return;
     be.downloadF32(buf, host) catch return;
-    var mx: f32 = 0;
-    var bad: usize = 0;
-    for (host) |v| {
-        if (!std.math.isFinite(v)) bad += 1 else mx = @max(mx, @abs(v));
-    }
-    std.debug.print("[zimage-cuda] {s} {d:>2}  max|x| {d:12.1}  non-finite {d}/{d}\n", .{ what, i, mx, bad, elems });
+    dev_trace.report("zimage-cuda", what, i, host);
     if (batching) be.beginBatch() catch return;
 }
 
@@ -427,6 +420,7 @@ const Dev = struct {
     }
 
     pub fn scale(d: Dev, buf: Buf, n: usize, f: f32) !void {
+        if (buf.dt != .f32) return error.UnsupportedDtype;
         try d.be.opScale(buf, f, n);
     }
 
@@ -439,18 +433,19 @@ const Dev = struct {
     }
 
     /// A plain weighted RMSNorm over rows of `dim` (`qkNorm` takes any row width).
-    pub fn rowNorm(d: Dev, buf: Buf, w: []const f32, rows: usize) !void {
-        const cfg = d.model.cfg;
-        try d.be.qkNorm(buf, buf, try normBuf(d.be, w), rows, cfg.dim, cfg.norm_eps);
+    pub fn rowNorm(d: Dev, buf: Buf, w: []const f32, rows: usize, eps: f32) !void {
+        try d.be.qkNorm(buf, buf, try normBuf(d.be, w), rows, d.model.cfg.dim, eps);
     }
 
     pub fn gatedAdd(d: Dev, x: Buf, t: Buf, rows: usize, off: usize) !void {
         const dim = d.model.cfg.dim;
-        try d.be.gatedAdd(x, t, d.ws.mv_d, rows * dim, dim, off);
+        if (x.dt == t.dt) return d.be.gatedAdd(x, t, d.ws.mv_d, rows * dim, dim, off);
+        try d.be.gatedAddScaledRowsAt(x, 0, t, 0, d.ws.mv_d, rows * dim, dim, off, null, 0, 0, 1);
     }
 
-    pub fn siluMul(d: Dev, mg: Buf, mu: Buf, n: usize) !void {
-        try d.be.siluMul(mg, mu, n);
+    pub fn siluMul(d: Dev, mg: Buf, mu: Buf, n: usize, f: f32) !void {
+        if (f == 1) return d.be.siluMul(mg, mu, n);
+        try d.be.siluMulScaled(mg, mu, n, f);
     }
 };
 

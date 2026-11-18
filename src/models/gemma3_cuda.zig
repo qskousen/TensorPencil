@@ -917,6 +917,7 @@ pub const CudaLM = struct {
     /// vocab logits. Prefill runs in prefill_chunk-sized batches (only the
     /// final chunk computes the LM head).
     pub fn step(self: *CudaLM, io: std.Io, ids: []const u32, logits: []f32) !void {
+        try kvmod.checkRoom(self.remaining(), ids.len);
         self.io = io; // the CPU half of a hybrid split runs host matmuls through it
         std.debug.assert(ids.len >= 1 and ids.len <= self.remaining());
         std.debug.assert(logits.len == self.cfg.vocab);
@@ -948,6 +949,7 @@ pub const CudaLM = struct {
     /// first (opPenalize; see sample.zig), keeps penalized greedy decode
     /// on the GPU path instead of the full-vocab download.
     pub fn stepArgmaxPen(self: *CudaLM, io: std.Io, ids: []const u32, pen: []const sample.PenaltyEntry, sp: sample.Params) !u32 {
+        try kvmod.checkRoom(self.remaining(), ids.len);
         try self.forwardDecode(io, ids, null);
         const be = self.be;
         const b = &self.bufs;
@@ -974,6 +976,7 @@ pub const CudaLM = struct {
     /// before the top-k (opPenalize), the selected candidates are the true
     /// post-penalty top set, so penalized stochastic decode stays on the GPU.
     pub fn stepSelectPen(self: *CudaLM, io: std.Io, ids: []const u32, pen: []const sample.PenaltyEntry, sp: sample.Params, out_id: []u32, out_logit: []f32) !usize {
+        try kvmod.checkRoom(self.remaining(), ids.len);
         try self.forwardDecode(io, ids, null);
         const be = self.be;
         const b = &self.bufs;
@@ -989,6 +992,7 @@ pub const CudaLM = struct {
 
     /// Prefill text tokens (no logits), for interleaving with prefillImage.
     pub fn prefill(self: *CudaLM, ids: []const u32) !void {
+        try kvmod.checkRoom(self.remaining(), ids.len);
         var off: usize = 0;
         while (off < ids.len) {
             try bnd.check(self);
@@ -1022,6 +1026,7 @@ pub const CudaLM = struct {
     }
 
     pub fn prefillImage(self: *CudaLM, embeds: []const f32, grid_w: usize, grid_h: usize) !void {
+        try kvmod.checkRoom(self.remaining(), embeds.len / self.cfg.hidden);
         _ = grid_w;
         _ = grid_h;
         const cfg = self.cfg;

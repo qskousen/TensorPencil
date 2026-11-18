@@ -1031,6 +1031,7 @@ pub const CudaLM = struct {
     }
 
     pub fn step(self: *CudaLM, io: std.Io, ids: []const u32, logits: []f32) !void {
+        try kvmod.checkRoom(self.remaining(), ids.len);
         self.io = io;
         std.debug.assert(ids.len >= 1 and ids.len <= self.remaining());
         std.debug.assert(logits.len == self.cfg.vocab);
@@ -1084,6 +1085,7 @@ pub const CudaLM = struct {
     /// the capped logits, so the winner comes from the finalized candidate set
     /// (stepSelectPen's superset argument) instead of a raw device argmax.
     pub fn stepArgmaxPen(self: *CudaLM, io: std.Io, ids: []const u32, pen: []const sample.PenaltyEntry, sp: sample.Params) !u32 {
+        try kvmod.checkRoom(self.remaining(), ids.len);
         if (pen.len != 0) {
             const cap = self.maxSelect();
             const out_id = try self.gpa.alloc(u32, cap);
@@ -1124,6 +1126,7 @@ pub const CudaLM = struct {
     }
 
     pub fn stepSelectPen(self: *CudaLM, io: std.Io, ids: []const u32, pen: []const sample.PenaltyEntry, sp: sample.Params, out_id: []u32, out_logit: []f32) !usize {
+        try kvmod.checkRoom(self.remaining(), ids.len);
         try self.forwardDeviceLogits(io, ids);
         const be = self.be;
         const b = &self.bufs;
@@ -1141,6 +1144,7 @@ pub const CudaLM = struct {
 
     /// Prefill text tokens (no logits), for interleaving with prefillImage.
     pub fn prefill(self: *CudaLM, ids: []const u32) !void {
+        try kvmod.checkRoom(self.remaining(), ids.len);
         var off: usize = 0;
         while (off < ids.len) {
             try bnd.check(self);
@@ -1285,6 +1289,7 @@ pub const CudaLM = struct {
     }
 
     pub fn prefillImage(self: *CudaLM, embeds: []const f32, grid_w: usize, grid_h: usize) !void {
+        try kvmod.checkRoom(self.remaining(), embeds.len / self.cfg.hidden);
         _ = grid_w;
         _ = grid_h;
         const cfg = self.cfg;

@@ -26,6 +26,7 @@ const std = @import("std");
 const build_options = @import("build_options");
 const anima = @import("anima.zig");
 const anima_dev = @import("anima_dev.zig");
+const dev_trace = @import("dev_trace.zig");
 const lin = @import("lin.zig");
 const lin_gpu = @import("lin_gpu.zig");
 const gpu = @import("tp_gpu").context;
@@ -359,8 +360,8 @@ pub const Workspace = struct {
             @field(self, name) = try ctx.tensorCreate(size);
             made += 1;
         }
-        // The attention block stays f32 (`anima_dev.streamDtFor`).
-        inline for (.{ "x_d", "nrm_d", "dlt_d", "mlp_d" }) |name| @field(self, name).dt = act;
+        // The attention block and the sublayer delta stay f32 (`anima_dev.streamDtFor`).
+        inline for (.{ "x_d", "nrm_d", "mlp_d" }) |name| @field(self, name).dt = act;
         return self;
     }
 
@@ -425,6 +426,10 @@ pub fn forward(
     const rows = try gpa.alloc(f32, sess.seq * cfg.dim);
     defer gpa.free(rows);
     try ctx.downloadF32At(ws.x_d, 0, rows);
+    const div = anima_dev.streamDiv(ws.x_d.dt);
+    if (div != 1) for (rows) |*v| {
+        v.* *= div;
+    };
     try model.finalize(io, gpa, out, rows, mod[cfg.n_layers * 9 * cfg.dim ..][0 .. 2 * cfg.dim], sess.lat_h, sess.lat_w);
 }
 
@@ -441,15 +446,29 @@ const Dev = struct {
 
     /// `x_embedder` is one of the two weights the loader materializes to f32 (it feeds
     /// the fused `opMatmul`, which has no bf16 pipeline), so it takes the f32 arm.
-    pub fn embed(d: Dev) !void {
-        try d.sess.lin.linearAt(d.sess.lin_plan, d.ws.x_d, 0, d.ws.patch_d, 0, d.sess.seq, d.model.x_embedder, null);
+    /// `x_d = embed(patches) * scale`, through the f32 delta when the stream is stored
+    /// narrower or scaled.
+    pub fn embed(d: Dev, k: f32) !void {
+        const ws = d.ws;
+        if (ws.x_d.dt == .f32 and k == 1) return d.sess.lin.linearAt(d.sess.lin_plan, ws.x_d, 0, ws.patch_d, 0, d.sess.seq, d.model.x_embedder, null);
+        try d.sess.lin.linearAt(d.sess.lin_plan, ws.dlt_d, 0, ws.patch_d, 0, d.sess.seq, d.model.x_embedder, null);
+        const n = d.sess.seq * d.model.cfg.dim;
+        try d.ctx.opElt(gpu.eltAt("scale_to", ws.x_d.dt), ws.dlt_d, ws.x_d, null, null, .{ .u0 = @intCast(n), .f0 = k }, n, 1, 1);
     }
 
     pub fn blockBegin(_: Dev, _: usize) !void {}
 
-    pub fn lnMod(d: Dev, rows: usize, premul: usize, shift: usize) !void {
-        const cfg = d.model.cfg;
-        try File.lnMod(d.ctx, d.ws, rows, cfg.dim, @intCast(premul), @intCast(shift), cfg.norm_eps);
+    /// DIAGNOSTIC (`TP_ANIMA_TRACE`): a download per call.
+    pub fn trace(d: Dev, what: []const u8, i: usize, buf: Buf, elems: usize) void {
+        if (!dev_trace.on("TP_ANIMA_TRACE")) return;
+        const host = d.ctx.gpa.alloc(f32, elems) catch return;
+        defer d.ctx.gpa.free(host);
+        d.ctx.downloadF32At(buf, 0, host) catch return;
+        dev_trace.report("anima-vk", what, i, host);
+    }
+
+    pub fn lnMod(d: Dev, rows: usize, premul: usize, shift: usize, eps: f32) !void {
+        try File.lnMod(d.ctx, d.ws, rows, d.model.cfg.dim, @intCast(premul), @intCast(shift), eps);
     }
 
     pub fn prep(d: Dev, x: Buf, m: usize, cols: usize, group: []const Weight) !lin_gpu.Group {
@@ -494,9 +513,12 @@ const Dev = struct {
         try d.ctx.opElt(gpu.eltAt("gelu_erf", d.ws.mlp_d.dt), d.ws.mlp_d, null, null, null, .{ .u0 = @intCast(n) }, n, 1, 1);
     }
 
-    pub fn gatedAdd(d: Dev, seq: usize, off: usize) !void {
+    pub fn gatedAdd(d: Dev, seq: usize, off: usize, k: f32) !void {
         const dim = d.model.cfg.dim;
-        try d.ctx.opElt(gpu.eltAt("gated_add", d.ws.x_d.dt), d.ws.x_d, d.ws.dlt_d, d.ws.mod_d, null, .{ .u0 = @intCast(seq * dim), .u1 = @intCast(dim), .u2 = @intCast(off) }, seq * dim, 1, 1);
+        const ws = d.ws;
+        const plain = ws.x_d.dt == ws.dlt_d.dt and k == 1;
+        const op = if (plain) gpu.eltAt("gated_add", ws.x_d.dt) else gpu.eltAt("gated_add_scaled", ws.x_d.dt);
+        try d.ctx.opElt(op, ws.x_d, ws.dlt_d, ws.mod_d, null, .{ .u0 = @intCast(seq * dim), .u1 = @intCast(dim), .u2 = @intCast(off), .f0 = k }, seq * dim, 1, 1);
     }
 };
 
@@ -850,7 +872,10 @@ test "the Vulkan int4 decode matches the CPU nibble unpack, including the row pa
 
 test "Anima gpu forward matches the CPU forward on a real checkpoint" {
     // The definitive one: same weights, same latent, same conditioning, both forwards.
-    try forwardParity(anima_ckpt, 2e-3);
+    // The f16 arm runs the stream divided by `anima_dev.streamDiv`: two blocks never
+    // overflow, but a scale missed on any side of it is off by a power of two.
+    try forwardParity(anima_ckpt, .f32, 2e-3);
+    try forwardParity(anima_ckpt, .f16, 2e-3);
 }
 
 test "Anima gpu forward matches the CPU forward on a real W4A8 checkpoint" {
@@ -864,7 +889,7 @@ test "Anima gpu forward matches the CPU forward on a real W4A8 checkpoint" {
     // quantized int8 measures the same figure: 2.0721e-3 (int8) against 2.0968e-3 (w4a8)
     // through `anima-cuda-test`, a 1.2% gap, with both attention arms agreeing to three
     // digits. W4A8 decodes TO int8-convrot, so landing anywhere else would be the bug.
-    try forwardParity(anima_w4a8_ckpt, 6e-3);
+    try forwardParity(anima_w4a8_ckpt, .f32, 6e-3);
 }
 
 /// One checkpoint's Vulkan forward against `anima.DiT.predict` on the same weights.
@@ -873,7 +898,7 @@ test "Anima gpu forward matches the CPU forward on a real W4A8 checkpoint" {
 /// kernel port gets wrong, the block's shape is, and the end-to-end render covers the
 /// depth. Two blocks is also the minimum that reaches a quantized one, since every real
 /// mixed checkpoint leaves block 0 dense.
-fn forwardParity(path: []const u8, tol: f64) !void {
+fn forwardParity(path: []const u8, act: gpu.Dt, tol: f64) !void {
     const gpa = testing.allocator;
     const io = testing.io;
     try test_gate.requireIntegration();
@@ -920,7 +945,7 @@ fn forwardParity(path: []const u8, tol: f64) !void {
     var sess = try Session.init(gpa, io, ctx, &model, lat_h, lat_w, cond, ctx_seq, &.{ sigma, 0 }, sched);
     defer sess.deinit(gpa, ctx);
     if (!sess.tc) return error.SkipZigTest;
-    var ws = try Workspace.init(ctx, &model, lat_h, lat_w, sess.tc, .f32);
+    var ws = try Workspace.init(ctx, &model, lat_h, lat_w, sess.tc, act);
     defer ws.deinit(ctx);
 
     const got = try gpa.alloc(f32, x_lat.len);
@@ -928,7 +953,7 @@ fn forwardParity(path: []const u8, tol: f64) !void {
     try forward(&model, ctx, &sess, &ws, io, gpa, got, x_lat, sigma, null);
 
     const rel = relL2(want, got);
-    errdefer std.debug.print("anima gpu forward on {s}: rel L2 {e:.4} (tol {e:.1})\n", .{ path, rel, tol });
+    errdefer std.debug.print("anima gpu forward on {s} at {t}: rel L2 {e:.4} (tol {e:.1})\n", .{ path, act, rel, tol });
     // bf16 GEMMs and f16 attention against the CPU's f32 accumulation, the regime
     // `zimage_gpu` and `sd_unet_cuda` already sit in.
     try testing.expect(rel < tol);

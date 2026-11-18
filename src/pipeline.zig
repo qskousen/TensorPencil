@@ -5141,8 +5141,9 @@ pub const Session = struct {
                 .krea2 => .f16,
                 // Finite at 1024², and as close to ComfyUI's own render as f32.
                 .fibo2 => .f16,
-                // f16 only where its range fits unaided: SenseNova and H3 run f16 only
-                // through a scaled residual (`streamDiv`), so they stay f32 unless asked.
+                // f16 only where its range fits unaided: SenseNova, H3 and Anima run f16
+                // only through a scaled residual (`streamDiv`), Z-Image through a scaled
+                // SwiGLU product (`zimage_dev.ffnDiv`), so they stay f32 unless asked.
                 else => .f32,
             },
             .vae => switch (self.models) {

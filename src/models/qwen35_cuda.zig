@@ -1039,6 +1039,7 @@ pub const CudaLM = struct {
     /// of ~1700) once the first decode step has warmed weight residency;
     /// --profile and capture failures fall back to per-op launches.
     pub fn step(self: *CudaLM, io: std.Io, ids_new: []const u32, logits: []f32) !void {
+        try kvmod.checkRoom(self.remaining(), ids_new.len);
         std.debug.assert(logits.len == self.cfg.vocab);
         try self.forwardDecode(io, ids_new);
         try self.be.tensorDownload(self.bufs.logits.slice(0, self.cfg.vocab * 4), std.mem.sliceAsBytes(logits));
@@ -1076,6 +1077,7 @@ pub const CudaLM = struct {
     /// first (opPenalize; see sample.zig), keeps penalized greedy decode
     /// on the GPU path instead of the full-vocab download.
     pub fn stepArgmaxPen(self: *CudaLM, io: std.Io, ids_new: []const u32, pen: []const sample.PenaltyEntry, sp: sample.Params) !u32 {
+        try kvmod.checkRoom(self.remaining(), ids_new.len);
         try self.forwardDecode(io, ids_new);
         const be = self.be;
         const b = &self.bufs;
@@ -1102,6 +1104,7 @@ pub const CudaLM = struct {
     /// before the top-k (opPenalize), the selected candidates are the true
     /// post-penalty top set, so penalized stochastic decode stays on the GPU.
     pub fn stepSelectPen(self: *CudaLM, io: std.Io, ids_new: []const u32, pen: []const sample.PenaltyEntry, sp: sample.Params, out_id: []u32, out_logit: []f32) !usize {
+        try kvmod.checkRoom(self.remaining(), ids_new.len);
         try self.forwardDecode(io, ids_new);
         const be = self.be;
         const b = &self.bufs;
@@ -1117,6 +1120,7 @@ pub const CudaLM = struct {
 
     /// Prefill tokens without reading logits, in batched chunks.
     pub fn prefill(self: *CudaLM, ids: []const u32) !void {
+        try kvmod.checkRoom(self.remaining(), ids.len);
         const cfg = self.cfg;
         const gpa = self.gpa;
         const x = try gpa.alloc(f32, @min(ids.len, prefill_chunk) * cfg.hidden);
@@ -1146,6 +1150,7 @@ pub const CudaLM = struct {
     /// current length: what a text encoder reads of this model. `out` is
     /// `[ids.len][hidden]`.
     pub fn encode(self: *CudaLM, ids: []const u32, out: []f32) !void {
+        try kvmod.checkRoom(self.remaining(), ids.len);
         const cfg = self.cfg;
         const hidden = cfg.hidden;
         std.debug.assert(out.len == ids.len * hidden);
@@ -1179,6 +1184,7 @@ pub const CudaLM = struct {
     /// fixed at the image start, h/w = merged-grid row/col); the next text
     /// position continues at start + max(grid_w, grid_h) (mtmd semantics).
     pub fn prefillImage(self: *CudaLM, embeds: []const f32, grid_w: usize, grid_h: usize) !void {
+        try kvmod.checkRoom(self.remaining(), embeds.len / self.cfg.hidden);
         const cfg = self.cfg;
         std.debug.assert(embeds.len == grid_w * grid_h * cfg.hidden);
         std.debug.assert(grid_w * grid_h <= self.remaining());

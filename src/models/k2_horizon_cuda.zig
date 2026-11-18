@@ -631,6 +631,7 @@ pub const CudaLM = struct {
     }
 
     pub fn step(self: *CudaLM, io: std.Io, ids: []const u32, logits: []f32) !void {
+        try kvmod.checkRoom(self.remaining(), ids.len);
         self.useIo(io);
         var off: usize = 0;
         while (off < ids.len) {
@@ -641,6 +642,7 @@ pub const CudaLM = struct {
     }
 
     pub fn prefill(self: *CudaLM, ids: []const u32) !void {
+        try kvmod.checkRoom(self.remaining(), ids.len);
         var off: usize = 0;
         while (off < ids.len) {
             try bnd.check(self);
@@ -1137,6 +1139,7 @@ pub const CudaLM = struct {
     }
 
     pub fn stepArgmaxPen(self: *CudaLM, io: std.Io, ids: []const u32, pen: []const sample.PenaltyEntry, params: sample.Params) !u32 {
+        try kvmod.checkRoom(self.remaining(), ids.len);
         self.useIo(io);
         var off: usize = 0;
         while (off < ids.len) {
@@ -1165,6 +1168,7 @@ pub const CudaLM = struct {
     }
 
     pub fn stepSelectPen(self: *CudaLM, io: std.Io, ids: []const u32, pen: []const sample.PenaltyEntry, params: sample.Params, out_id: []u32, out_logit: []f32) !usize {
+        try kvmod.checkRoom(self.remaining(), ids.len);
         self.useIo(io);
         var off: usize = 0;
         while (off < ids.len) {
