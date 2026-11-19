@@ -34,6 +34,7 @@ fn dumpTopLogits(step: usize, logits: []const f32, tok: *const Tokenizer, gpa: s
 const sample = @import("tp_core").sample;
 const spec = @import("spec.zig");
 const kv_cache_mod = @import("tp_core").kv_cache;
+const bnd = @import("tp_runtime").boundary;
 
 const Tokenizer = tokenizer_mod.Tokenizer;
 const KvCache = kv_cache_mod.KvCache;
@@ -743,8 +744,10 @@ pub const CpuModel = struct {
     tree_k: ?[]f32 = null,
     tree_v: ?[]f32 = null,
     tree_n: usize = 0,
+    io: std.Io,
+    boundary: ?bnd.Hook = null,
 
-    pub fn init(gpa: std.mem.Allocator, lm: *const qwen3.CausalLM, cap: Capacity) !CpuModel {
+    pub fn init(gpa: std.mem.Allocator, io: std.Io, lm: *const qwen3.CausalLM, cap: Capacity) !CpuModel {
         var cache = try KvCache.init(gpa, lm.cfg.n_layers, cap.initial, lm.cfg.kvDim(), cap.kv_dtype);
         errdefer cache.deinit(gpa);
         var rope = try ops.rope.RopeTables(1).init(gpa, .{
@@ -752,7 +755,7 @@ pub const CpuModel = struct {
         }, cap.initial);
         errdefer rope.deinit(gpa);
         const last_hidden = try gpa.alloc(f32, lm.cfg.hidden);
-        return .{ .lm = lm, .gpa = gpa, .cache = cache, .rope = rope, .last_hidden = last_hidden, .max_capacity = cap.max };
+        return .{ .lm = lm, .gpa = gpa, .io = io, .cache = cache, .rope = rope, .last_hidden = last_hidden, .max_capacity = cap.max };
     }
 
     pub fn capacityMax(self: *const CpuModel) usize {
@@ -791,6 +794,15 @@ pub const CpuModel = struct {
     pub fn step(self: *CpuModel, io: std.Io, ids_new: []const u32, logits: []f32) !void {
         try self.lm.forwardCached(io, self.gpa, ids_new, &self.cache, self.rope.get(0), self.last_hidden);
         try ops.matmul.matmul(io, self.gpa, logits, self.last_hidden, 1, self.lm.lmHead(), null);
+    }
+
+    /// Forward `ids` into the cache without the head.
+    pub fn prefill(self: *CpuModel, ids: []const u32) !void {
+        try kv_cache_mod.checkRoom(self.remaining(), ids.len);
+        var it = bnd.chunks(ids.len, qwen3.cpu_prefill_chunk);
+        while (try it.next(self)) |c| {
+            try self.lm.forwardCached(self.io, self.gpa, ids[c.start..][0..c.len], &self.cache, self.rope.get(0), null);
+        }
     }
 
     /// step, but with vocab logits for every new token ([ids_new.len, vocab]
@@ -907,6 +919,92 @@ test "utf8 prefix scanner" {
     try std.testing.expectEqual(@as(usize, 0), completeUtf8Prefix("\xF0\x9F"));
 }
 
+const tiny_cfg: qwen3.Config = .{
+    .n_layers = 2,
+    .hidden = 32,
+    .n_heads = 2,
+    .n_kv_heads = 1,
+    .intermediate = 48,
+    .rope_theta = 1e4,
+    .prefix = "",
+    .vocab = 24,
+};
+
+fn tinyPrompt(buf: []u32, seed: u64) []u32 {
+    var prng = std.Random.DefaultPrng.init(seed);
+    for (buf) |*t| t.* = prng.random().uintLessThan(u32, tiny_cfg.vocab);
+    return buf;
+}
+
+test "cpu prefill in chunks gives the logits of one whole forward" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var lm = try qwen3.CausalLM.synthetic(gpa, tiny_cfg, 7);
+    defer lm.deinit();
+    // Three chunks, the last one short.
+    var buf: [2 * qwen3.cpu_prefill_chunk + 37]u32 = undefined;
+    const ids = tinyPrompt(&buf, 11);
+    const n = ids.len;
+    var want: [tiny_cfg.vocab]f32 = undefined;
+    var got: [tiny_cfg.vocab]f32 = undefined;
+    {
+        var whole = try CpuModel.init(gpa, io, &lm, .fixed(n));
+        defer whole.deinit();
+        try whole.step(io, ids[0 .. n - 1], &want);
+        try whole.step(io, ids[n - 1 ..], &want);
+    }
+    var m = try CpuModel.init(gpa, io, &lm, .fixed(n));
+    defer m.deinit();
+    try m.prefill(ids[0 .. n - 1]);
+    try std.testing.expectEqual(n - 1, m.cached());
+    try m.step(io, ids[n - 1 ..], &got);
+    for (want, got, 0..) |w, g, i| {
+        errdefer std.debug.print("logit {d}: whole {d} chunked {d}\n", .{ i, w, g });
+        try std.testing.expectEqual(w, g);
+    }
+}
+
+test "a cpu prefill stopped at its boundary keeps whole chunks and resumes" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var lm = try qwen3.CausalLM.synthetic(gpa, tiny_cfg, 7);
+    defer lm.deinit();
+    var buf: [2 * qwen3.cpu_prefill_chunk + 37]u32 = undefined;
+    const ids = tinyPrompt(&buf, 12);
+    const n = ids.len;
+    const Stop = struct {
+        proceeds: usize,
+        seen: usize = 0,
+        fn at(ctx: *anyopaque) bnd.Outcome {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            defer self.seen += 1;
+            return if (self.seen >= self.proceeds) .stop else .proceed;
+        }
+    };
+    var want: [tiny_cfg.vocab]f32 = undefined;
+    var got: [tiny_cfg.vocab]f32 = undefined;
+    {
+        var whole = try CpuModel.init(gpa, io, &lm, .fixed(n));
+        defer whole.deinit();
+        try whole.step(io, ids[0 .. n - 1], &want);
+        try whole.step(io, ids[n - 1 ..], &want);
+    }
+    var m = try CpuModel.init(gpa, io, &lm, .fixed(n));
+    defer m.deinit();
+    var stop: Stop = .{ .proceeds = 1 };
+    m.boundary = .{ .ctx = &stop, .at = Stop.at };
+    try std.testing.expectError(error.Stopped, m.prefill(ids[0 .. n - 1]));
+    try std.testing.expectEqual(qwen3.cpu_prefill_chunk, m.cached());
+    // Resuming from `cached()` reaches the same state as never stopping.
+    m.boundary = null;
+    try m.prefill(ids[m.cached() .. n - 1]);
+    try m.step(io, ids[n - 1 ..], &got);
+    for (want, got, 0..) |w, g, i| {
+        errdefer std.debug.print("logit {d}: whole {d} resumed {d}\n", .{ i, w, g });
+        try std.testing.expectEqual(w, g);
+    }
+}
+
 // Multi-turn cache continuation: a second generate() on the same model must
 // prefill only the new turn's tokens (kept tiny, gated on the model).
 test "multi-turn generation continues the cache" {
@@ -924,7 +1022,7 @@ test "multi-turn generation continues the cache" {
     defer tok.deinit();
 
     const opts: Options = .{ .max_new_tokens = 1, .sampling = .{ .temperature = 0 } };
-    var model = try CpuModel.init(gpa, &lm, .fixed(128));
+    var model = try CpuModel.init(gpa, io, &lm, .fixed(128));
     defer model.deinit();
 
     var ids: std.ArrayList(u32) = .empty;
@@ -964,7 +1062,7 @@ test "Progress publishes what Timing finally reports" {
     var tok = try Tokenizer.init(gpa);
     defer tok.deinit();
 
-    var model = try CpuModel.init(gpa, &lm, .fixed(128));
+    var model = try CpuModel.init(gpa, io, &lm, .fixed(128));
     defer model.deinit();
     var ids: std.ArrayList(u32) = .empty;
     defer ids.deinit(gpa);
@@ -1034,7 +1132,7 @@ test "generation with a growing cache matches fixed capacity" {
     var out_fixed: u32 = undefined;
     var out_grown: u32 = undefined;
     for ([2]Capacity{ .fixed(128), .{ .initial = 4, .max = 128 } }, [2]*u32{ &out_fixed, &out_grown }) |cap, out| {
-        var model = try CpuModel.init(gpa, &lm, cap);
+        var model = try CpuModel.init(gpa, io, &lm, cap);
         defer model.deinit();
         var ids: std.ArrayList(u32) = .empty;
         defer ids.deinit(gpa);
@@ -1070,7 +1168,7 @@ test "greedy generation produces valid tokens" {
     const prompt_len = ids.items.len;
 
     const opts: Options = .{ .max_new_tokens = 2, .sampling = .{ .temperature = 0 } };
-    var model = try CpuModel.init(gpa, &lm, try capacityPlanFor(opts, prompt_len));
+    var model = try CpuModel.init(gpa, io, &lm, try capacityPlanFor(opts, prompt_len));
     defer model.deinit();
     const n = try generate(&model, &tok, io, gpa, &ids, opts, null);
     try std.testing.expectEqual(prompt_len + n, ids.items.len);

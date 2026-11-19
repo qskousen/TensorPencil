@@ -45,6 +45,10 @@ pub const vocab_size = 151936;
 pub const rms_eps: f32 = 1e-6;
 pub const rope_theta: f64 = 5000000.0;
 
+/// Rows per forward of a CPU stepper's `prefill`, the engine's default batch: it
+/// bounds the per-forward scratch, and each chunk edge is a boundary check.
+pub const cpu_prefill_chunk = 256;
+
 /// Per-layer dims for the shared transformer body. qwen3 has uniform geometry
 /// and a compile-time `head_dim`, so these are constant across layers. The
 /// encoder uses module-const dims; `CausalLM` derives them from its runtime
@@ -869,6 +873,45 @@ pub const CausalLM = struct {
         var head = self.head;
         head.tag = "lm_head";
         return lin.collect(alloc, "layers", self.layers, &.{ "q", "k", "v", "o", "gate", "up", "down" }, &.{head});
+    }
+
+    /// Random f32 weights in `cfg`'s shape, for a test that needs a forward and no
+    /// checkpoint. Norm weights are 1, the rest small enough that nothing saturates.
+    pub fn synthetic(gpa: std.mem.Allocator, cfg: Config, seed: u64) !CausalLM {
+        var arena = std.heap.ArenaAllocator.init(gpa);
+        errdefer arena.deinit();
+        const a = arena.allocator();
+        var prng = std.Random.DefaultPrng.init(seed);
+        const rand = prng.random();
+        const S = struct {
+            fn weight(al: std.mem.Allocator, r: std.Random, rows: usize, cols: usize) !Weight {
+                const d = try al.alloc(f32, rows * cols);
+                for (d) |*v| v.* = (r.float(f32) - 0.5) * 0.2;
+                return Weight.fromF32(d, rows, cols);
+            }
+            fn ones(al: std.mem.Allocator, n: usize) ![]const f32 {
+                const d = try al.alloc(f32, n);
+                @memset(d, 1);
+                return d;
+            }
+        };
+        const layers = try a.alloc(Layer, cfg.n_layers);
+        for (layers) |*l| l.* = .{
+            .input_norm = try S.ones(a, cfg.hidden),
+            .q = try S.weight(a, rand, cfg.qDim(), cfg.hidden),
+            .k = try S.weight(a, rand, cfg.kvDim(), cfg.hidden),
+            .v = try S.weight(a, rand, cfg.kvDim(), cfg.hidden),
+            .o = try S.weight(a, rand, cfg.hidden, cfg.qDim()),
+            .q_norm = try S.ones(a, head_dim),
+            .k_norm = try S.ones(a, head_dim),
+            .post_norm = try S.ones(a, cfg.hidden),
+            .gate = try S.weight(a, rand, cfg.intermediate, cfg.hidden),
+            .up = try S.weight(a, rand, cfg.intermediate, cfg.hidden),
+            .down = try S.weight(a, rand, cfg.hidden, cfg.intermediate),
+        };
+        const embed = try S.weight(a, rand, cfg.vocab, cfg.hidden);
+        const final_norm = try S.ones(a, cfg.hidden);
+        return .{ .arena = arena, .cfg = cfg, .embed = embed, .head = embed, .layers = layers, .final_norm = final_norm };
     }
 
     pub fn deinit(self: *CausalLM) void {

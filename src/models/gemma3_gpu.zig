@@ -515,15 +515,12 @@ pub const VulkanLM = struct {
         const x = try self.gpa.alloc(f32, @min(ids.len, prefill_chunk) * cfg.hidden);
         defer self.gpa.free(x);
         const scale = cfg.embedScale();
-        var off: usize = 0;
-        while (off < ids.len) {
-            if (!want_logits) try bnd.check(self);
-            const n: usize = @min(prefill_chunk, ids.len - off);
-            const xs = x[0 .. n * cfg.hidden];
-            try qwen3.embedTokens(self.lm.embed, ids[off..][0..n], xs);
+        var it = bnd.chunks(ids.len, prefill_chunk);
+        while (if (want_logits) it.nextUnchecked() else try it.next(self)) |c| {
+            const xs = x[0 .. c.len * cfg.hidden];
+            try qwen3.embedTokens(self.lm.embed, ids[c.start..][0..c.len], xs);
             for (xs) |*v| v.* *= scale;
-            try self.forwardRows(xs, want_logits and off + n == ids.len);
-            off += n;
+            try self.forwardRows(xs, want_logits and c.start + c.len == ids.len);
         }
     }
 

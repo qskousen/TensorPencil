@@ -206,9 +206,6 @@
   gridded TAESD's previews; unmeasured for TAEHV. On Vulkan the TAESD block's residual add
   is still its own pass (~1.5 ms of a ~21 ms 1024x1024 decode): `coopmat.ConvGemm` has no
   binding left for the residual in the shared 4-buffer layout
-- the CPU steppers' `prefill()` is still one un-chunked forward over the whole
-  tail, so it has no boundary to stop or re-plan at. Inert today (the GUI is
-  CUDA-only and the CLI arms no cancel), but any CPU-backed frontend needs it
 - even a tiny bit of offloading of gemma4 31b is extremely slow
 - diffusion model weights are "bouncing" during steps, vram-wise
 - cond noise: a trajectory axis (noise varying over the denoising steps; high sigma sets
@@ -325,7 +322,9 @@
   all 42 layers it fails the check's bound (8.2e-2 against 4.4e-2 on cuda, f32), which was
   fitted to 32 layers
 - tp-gui chat runs every arch on Vulkan. There is no CPU arm: `chat.zig` refuses `.cpu`. A
-  new stepper joins `Arch` only once `llm/stepper.zig`'s ledger line for it is empty.
+  new stepper joins `Arch` only once `llm/stepper.zig`'s ledger line for it is empty. The
+  CPU steppers already prefill in chunks at the `boundary` hook; qwen35 and k2 still lack
+  `prefillImage` and the rest of the CUDA method set.
 - k2-horizon on Vulkan decodes at 85% of CUDA (BACKEND.md 9). What is left is GPU kernel
   time, the q6_k `_sdot` GEMVs below half the card's bandwidth at its shapes; `gemvx`
   reading each weight row once for several of an expert's rows would let device routing

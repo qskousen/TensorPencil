@@ -32,6 +32,7 @@ const loader = @import("loader.zig");
 const lin = @import("lin.zig");
 const transformer = @import("transformer.zig");
 const kv_cache_mod = @import("tp_core").kv_cache;
+const bnd = @import("tp_runtime").boundary;
 
 const Gguf = gguf_mod.Gguf;
 const WeightStore = weights_mod.WeightStore;
@@ -419,11 +420,10 @@ pub const CpuModel = struct {
     rope: ops.rope.RopeTables(2),
     last_hidden: []f32,
     max_capacity: usize,
-    /// Io for the CPU matmuls; set by step, or by the caller before an image
-    /// prefill (which happens before the first step).
-    io: std.Io = undefined,
+    io: std.Io,
+    boundary: ?bnd.Hook = null,
 
-    pub fn init(gpa: std.mem.Allocator, lm: *const Model, cap: kv_cache_mod.Capacity) !CpuModel {
+    pub fn init(gpa: std.mem.Allocator, io: std.Io, lm: *const Model, cap: kv_cache_mod.Capacity) !CpuModel {
         const cfg = lm.cfg;
         const dims = try kvDims(cfg, gpa);
         defer gpa.free(dims);
@@ -437,7 +437,7 @@ pub const CpuModel = struct {
         }, cap.initial);
         errdefer rope.deinit(gpa);
         const last_hidden = try gpa.alloc(f32, cfg.hidden);
-        return .{ .lm = lm, .gpa = gpa, .cache = cache, .rope = rope, .last_hidden = last_hidden, .max_capacity = cap.max };
+        return .{ .lm = lm, .gpa = gpa, .io = io, .cache = cache, .rope = rope, .last_hidden = last_hidden, .max_capacity = cap.max };
     }
 
     pub fn capacityMax(self: *const CpuModel) usize {
@@ -470,15 +470,18 @@ pub const CpuModel = struct {
     }
 
     pub fn step(self: *CpuModel, io: std.Io, ids_new: []const u32, logits: []f32) !void {
-        self.io = io;
         try self.lm.forwardCached(io, self.gpa, ids_new, &self.cache, self.rope.get(0), self.rope.get(1), self.last_hidden);
         try ops.matmul.matmul(io, self.gpa, logits, self.last_hidden, 1, self.lm.head, null);
     }
 
     /// Prefill text tokens (no logits), for interleaving with prefillImage.
-    /// Uses `self.io` (set by step, or by the caller before an image turn).
+    /// Chunked at `prefill_chunk`, the partition `forwardHidden` makes anyway.
     pub fn prefill(self: *CpuModel, ids: []const u32) !void {
-        try self.lm.forwardCached(self.io, self.gpa, ids, &self.cache, self.rope.get(0), self.rope.get(1), null);
+        try kv_cache_mod.checkRoom(self.remaining(), ids.len);
+        var it = bnd.chunks(ids.len, prefill_chunk);
+        while (try it.next(self)) |c| {
+            try self.lm.forwardCached(self.io, self.gpa, ids[c.start..][0..c.len], &self.cache, self.rope.get(0), self.rope.get(1), null);
+        }
     }
 
     /// Prefill one image's projected embeddings ([grid_w*grid_h][hidden],
@@ -487,6 +490,8 @@ pub const CpuModel = struct {
     pub fn prefillImage(self: *CpuModel, embeds: []const f32, grid_w: usize, grid_h: usize) !void {
         _ = grid_w;
         _ = grid_h;
+        try kv_cache_mod.checkRoom(self.remaining(), embeds.len / self.lm.cfg.hidden);
+        try bnd.check(self);
         const x = try self.gpa.dupe(f32, embeds);
         defer self.gpa.free(x);
         // Image tokens attend bidirectionally within the block (llama.cpp marks

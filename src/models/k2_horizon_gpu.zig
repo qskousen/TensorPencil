@@ -334,13 +334,8 @@ pub const VulkanLM = struct {
     pub fn prefill(self: *VulkanLM, ids: []const u32) !void {
         try kvmod.checkRoom(self.remaining(), ids.len);
         std.debug.assert(ids.len <= self.remaining());
-        var off: usize = 0;
-        while (off < ids.len) {
-            try bnd.check(self);
-            const n: usize = @min(prefill_chunk, ids.len - off);
-            try self.forwardChunk(ids[off..][0..n], false);
-            off += n;
-        }
+        var it = bnd.chunks(ids.len, prefill_chunk);
+        while (try it.next(self)) |c| try self.forwardChunk(ids[c.start..][0..c.len], false);
     }
 
     /// Every chunk of `ids`, the last position's logits left in `bufs.logits`.
@@ -1269,7 +1264,7 @@ test "vulkan k2 matches the CPU forward" {
     defer for (bufs) |b| gpa.free(b);
 
     {
-        var cpu = try k2.CpuModel.init(gpa, &f.lm, .{ .initial = 32, .max = 32 });
+        var cpu = try k2.CpuModel.init(gpa, io, &f.lm, .{ .initial = 32, .max = 32 });
         defer cpu.deinit();
         try cpu.step(io, prompt[0 .. prompt.len - 1], bufs[0]);
         try cpu.step(io, prompt[prompt.len - 1 ..], bufs[1]);

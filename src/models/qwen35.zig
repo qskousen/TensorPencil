@@ -36,6 +36,7 @@ const ops = @import("tp_ops");
 const loader = @import("loader.zig");
 const quant_weight = @import("quant_weight.zig");
 const kv_cache_mod = @import("tp_core").kv_cache;
+const bnd = @import("tp_runtime").boundary;
 const prof = @import("tp_core").prof;
 
 const Gguf = gguf_mod.Gguf;
@@ -913,8 +914,10 @@ pub const CpuModel = struct {
     last_hidden: []f32,
     /// Growth ceiling (rows); the KV cache starts at cap.initial and grows here.
     max_capacity: usize,
+    io: std.Io,
+    boundary: ?bnd.Hook = null,
 
-    pub fn init(gpa: std.mem.Allocator, lm: *const Model, cap: kv_cache_mod.Capacity) !CpuModel {
+    pub fn init(gpa: std.mem.Allocator, io: std.Io, lm: *const Model, cap: kv_cache_mod.Capacity) !CpuModel {
         var state = try State.init(gpa, lm.cfg, cap.initial, cap.kv_dtype);
         errdefer state.deinit(gpa);
         var rope = try ops.rope.RopeTables(1).init(gpa, .{
@@ -922,7 +925,7 @@ pub const CpuModel = struct {
         }, cap.initial);
         errdefer rope.deinit(gpa);
         const last_hidden = try gpa.alloc(f32, lm.cfg.hidden);
-        return .{ .lm = lm, .gpa = gpa, .state = state, .rope = rope, .last_hidden = last_hidden, .max_capacity = cap.max };
+        return .{ .lm = lm, .gpa = gpa, .io = io, .state = state, .rope = rope, .last_hidden = last_hidden, .max_capacity = cap.max };
     }
 
     pub fn capacityMax(self: *const CpuModel) usize {
@@ -961,6 +964,15 @@ pub const CpuModel = struct {
     pub fn step(self: *CpuModel, io: std.Io, ids_new: []const u32, logits: []f32) !void {
         try self.lm.forwardCached(io, self.gpa, ids_new, &self.state, self.rope.get(0), self.last_hidden);
         try ops.matmul.matmul(io, self.gpa, logits, self.last_hidden, 1, self.lm.head, null);
+    }
+
+    /// Forward `ids` into the cache and the recurrent state without the head.
+    pub fn prefill(self: *CpuModel, ids: []const u32) !void {
+        try kv_cache_mod.checkRoom(self.remaining(), ids.len);
+        var it = bnd.chunks(ids.len, qwen3.cpu_prefill_chunk);
+        while (try it.next(self)) |c| {
+            try self.lm.forwardCached(self.io, self.gpa, ids[c.start..][0..c.len], &self.state, self.rope.get(0), null);
+        }
     }
 };
 

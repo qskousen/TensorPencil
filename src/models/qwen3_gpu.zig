@@ -606,15 +606,12 @@ pub const VulkanLM = struct {
     pub fn prefill(self: *VulkanLM, ids: []const u32) !void {
         try kvmod.checkRoom(self.remaining(), ids.len);
         std.debug.assert(ids.len <= self.remaining());
-        var off: usize = 0;
-        while (off < ids.len) {
-            try bnd.check(self);
-            const n: usize = @min(prefill_chunk, ids.len - off);
-            try self.layersForward(ids[off..][0..n]);
+        var it = bnd.chunks(ids.len, prefill_chunk);
+        while (try it.next(self)) |c| {
+            try self.layersForward(ids[c.start..][0..c.len]);
             errdefer if (self.be.batching) self.be.abortBatch();
             try self.be.endBatch();
-            self.advance(n);
-            off += n;
+            self.advance(c.len);
         }
     }
 
@@ -1927,7 +1924,7 @@ test "vulkan bf16 prefill argmax matches cpu" {
         defer st.deinit();
         var lm = try qwen3.CausalLM.load(gpa, .{ .safetensors = &st });
         defer lm.deinit();
-        var model = try engine.CpuModel.init(gpa, &lm, try engine.capacityPlanFor(opts, ids.items.len));
+        var model = try engine.CpuModel.init(gpa, io, &lm, try engine.capacityPlanFor(opts, ids.items.len));
         defer model.deinit();
         try model.step(io, ids.items, cpu_logits);
     }

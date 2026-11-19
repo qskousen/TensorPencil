@@ -993,13 +993,8 @@ pub const CudaLM = struct {
     /// Prefill text tokens (no logits), for interleaving with prefillImage.
     pub fn prefill(self: *CudaLM, ids: []const u32) !void {
         try kvmod.checkRoom(self.remaining(), ids.len);
-        var off: usize = 0;
-        while (off < ids.len) {
-            try bnd.check(self);
-            const n: usize = @min(prefill_chunk, ids.len - off);
-            try self.embedChunk(ids[off..][0..n], false, null);
-            off += n;
-        }
+        var it = bnd.chunks(ids.len, prefill_chunk);
+        while (try it.next(self)) |c| try self.embedChunk(ids[c.start..][0..c.len], false, null);
     }
 
     /// Prefill one image's projected embeddings ([grid_w*grid_h][hidden],

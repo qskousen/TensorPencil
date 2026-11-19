@@ -303,8 +303,8 @@ pub fn UniformSpec(
         pub const Cuda = Cuda_;
         pub const Vulkan = Vulkan_;
 
-        pub fn buildCpu(gpa: std.mem.Allocator, lm: *const Model, cap: kv_cache.Capacity) !Cpu {
-            return Cpu.init(gpa, lm, cap);
+        pub fn buildCpu(gpa: std.mem.Allocator, io: std.Io, lm: *const Model, cap: kv_cache.Capacity) !Cpu {
+            return Cpu.init(gpa, io, lm, cap);
         }
         pub fn buildCuda(gpa: std.mem.Allocator, be: *cuda.Backend, lm: *const Model, cap: kv_cache.Capacity, first_seq: usize) !Cuda {
             _ = first_seq; // uniform steppers size KV from `cap`, not the prompt
@@ -348,11 +348,8 @@ pub fn run(
     }
     switch (backend) {
         .cpu => {
-            var model = try S.buildCpu(gpa, lm, cap);
+            var model = try S.buildCpu(gpa, io, lm, cap);
             defer model.deinit();
-            // The gemma CPU steppers run image prefill before the first step and
-            // need `io`; qwen3/qwen35 steppers take it per-call and have no field.
-            if (@hasField(@TypeOf(model), "io")) model.io = io;
             try prefiller.prefill(&model);
             return driver.drive(&model);
         },
@@ -487,12 +484,13 @@ test "bringUpCuda returns null for cpu / vulkan (no device)" {
 // Stub steppers + model to exercise `run`'s CPU arm end-to-end (forcing the
 // generic `run`/`UniformSpec`/`no_prefill` to be analyzed on CPU, no device).
 // `run` analyzes every arm, so the CPU and CUDA steppers must carry the real
-// (differing) init arities, CPU `(gpa, lm, cap)`, CUDA `(gpa, be, lm, cap)`.
+// (differing) init arities, CPU `(gpa, io, lm, cap)`, CUDA `(gpa, be, lm, cap)`.
 const StubModel = struct {};
 const StubCpu = struct {
     driven: bool = false,
-    pub fn init(gpa: std.mem.Allocator, lm: *const StubModel, cap: kv_cache.Capacity) !StubCpu {
+    pub fn init(gpa: std.mem.Allocator, io: std.Io, lm: *const StubModel, cap: kv_cache.Capacity) !StubCpu {
         _ = gpa;
+        _ = io;
         _ = lm;
         _ = cap;
         return .{};

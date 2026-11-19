@@ -6,6 +6,7 @@ const kvmod = @import("tp_core").kv_cache;
 const Tokenizer = @import("tp_core").tokenizer.Tokenizer;
 const ops = @import("tp_ops");
 const qwen3 = @import("qwen3.zig");
+const bnd = @import("tp_runtime").boundary;
 
 const Weight = ops.matmul.Weight;
 
@@ -815,8 +816,10 @@ pub const CpuModel = struct {
     freqs: ops.rope.Freqs,
     last_hidden: []f32,
     max_capacity: usize,
+    io: std.Io,
+    boundary: ?bnd.Hook = null,
 
-    pub fn init(gpa: std.mem.Allocator, lm: *const Model, cap: kvmod.Capacity) !CpuModel {
+    pub fn init(gpa: std.mem.Allocator, io: std.Io, lm: *const Model, cap: kvmod.Capacity) !CpuModel {
         var cache = try kvmod.KvCache.init(gpa, lm.cfg.n_layers, cap.initial, lm.cfg.kvDim(), cap.kv_dtype);
         errdefer cache.deinit(gpa);
         var freqs = try ops.rope.rotateHalfFreqs(gpa, cap.initial, lm.cfg.head_dim, lm.cfg.rope_theta);
@@ -824,6 +827,7 @@ pub const CpuModel = struct {
         return .{
             .lm = lm,
             .gpa = gpa,
+            .io = io,
             .cache = cache,
             .freqs = freqs,
             .last_hidden = try gpa.alloc(f32, lm.cfg.hidden),
@@ -863,6 +867,16 @@ pub const CpuModel = struct {
     pub fn step(self: *CpuModel, io: std.Io, ids: []const u32, logits: []f32) !void {
         try self.lm.forwardCached(io, self.gpa, ids, &self.cache, self.freqs, self.last_hidden);
         try ops.matmul.matmul(io, self.gpa, logits, self.last_hidden, 1, self.lm.head, null);
+    }
+
+    /// Forward `ids` into the cache without the head. `forwardCached` always norms
+    /// the last row, which `last_hidden` takes and nothing reads.
+    pub fn prefill(self: *CpuModel, ids: []const u32) !void {
+        try kvmod.checkRoom(self.remaining(), ids.len);
+        var it = bnd.chunks(ids.len, qwen3.cpu_prefill_chunk);
+        while (try it.next(self)) |c| {
+            try self.lm.forwardCached(self.io, self.gpa, ids[c.start..][0..c.len], &self.cache, self.freqs, self.last_hidden);
+        }
     }
 };
 

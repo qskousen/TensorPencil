@@ -1126,23 +1126,13 @@ pub const CudaLM = struct {
         const x = try gpa.alloc(f32, @min(ids.len, prefill_chunk) * cfg.hidden);
         defer gpa.free(x);
         var pos3s: [prefill_chunk * 3]u32 = undefined;
-        var off: usize = 0;
-        while (off < ids.len) {
-            try bnd.check(self);
-            // usize annotation matters: @min with a comptime_int bound yields
-            // a range-narrowed type (u7 here), and `n * 3` would overflow it.
-            //
-            const n: usize = @min(prefill_chunk, ids.len - off);
-            try qwen3.embedTokens(self.lm.embed, ids[off..][0..n], x[0 .. n * cfg.hidden]);
-            for (0..n) |t| {
-                const p: u32 = @intCast(self.pos_next + t);
-                pos3s[t * 3 + 0] = p;
-                pos3s[t * 3 + 1] = p;
-                pos3s[t * 3 + 2] = p;
-            }
+        var it = bnd.chunks(ids.len, prefill_chunk);
+        while (try it.next(self)) |c| {
+            const n = c.len;
+            try qwen3.embedTokens(self.lm.embed, ids[c.start..][0..n], x[0 .. n * cfg.hidden]);
+            for (0..n) |t| pos3s[t * 3 ..][0..3].* = @splat(@intCast(self.pos_next + t));
             try self.stepBatch(x[0 .. n * cfg.hidden], pos3s[0 .. n * 3]);
             self.pos_next += n;
-            off += n;
         }
     }
 
@@ -1190,15 +1180,11 @@ pub const CudaLM = struct {
         std.debug.assert(grid_w * grid_h <= self.remaining());
         const pos0: u32 = @intCast(self.pos_next);
         var pos3s: [prefill_chunk * 3]u32 = undefined;
-        var off: usize = 0;
-        const total = grid_w * grid_h;
-        while (off < total) {
-            try bnd.check(self);
-            // usize annotation: see prefill (@min narrows its result type).
-            const n: usize = @min(prefill_chunk, total - off);
-            for (0..n) |t| pos3s[t * 3 ..][0..3].* = qwen35.imagePos3(pos0, grid_w, off + t);
-            try self.stepBatch(embeds[off * cfg.hidden ..][0 .. n * cfg.hidden], pos3s[0 .. n * 3]);
-            off += n;
+        var it = bnd.chunks(grid_w * grid_h, prefill_chunk);
+        while (try it.next(self)) |c| {
+            const n = c.len;
+            for (0..n) |t| pos3s[t * 3 ..][0..3].* = qwen35.imagePos3(pos0, grid_w, c.start + t);
+            try self.stepBatch(embeds[c.start * cfg.hidden ..][0 .. n * cfg.hidden], pos3s[0 .. n * 3]);
         }
         self.pos_next = pos0 + @max(grid_w, grid_h);
     }

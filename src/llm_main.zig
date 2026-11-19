@@ -1618,8 +1618,8 @@ const Qwen3Spec = struct {
     pub const Cpu = llm.engine.CpuModel;
     pub const Cuda = qwen3_cuda.CudaLM;
     pub const Vulkan = TensorPencil.models.qwen3_gpu.VulkanLM;
-    pub fn buildCpu(gpa: std.mem.Allocator, lm: *const Model, cap: llm.engine.Capacity) !Cpu {
-        return Cpu.init(gpa, lm, cap);
+    pub fn buildCpu(gpa: std.mem.Allocator, io: std.Io, lm: *const Model, cap: llm.engine.Capacity) !Cpu {
+        return Cpu.init(gpa, io, lm, cap);
     }
     pub fn buildCuda(gpa: std.mem.Allocator, be: *TensorPencil.gpu.cuda.Backend, lm: *const Model, cap: llm.engine.Capacity, first_seq: usize) !Cuda {
         return Cuda.init(gpa, be, lm, cap, first_seq);
@@ -1708,7 +1708,7 @@ const Qwen3Driver = struct {
             }
         } else if (comptime M == Qwen3Spec.Cpu) {
             if (self.draft_lm) |dlm| {
-                var draft = try M.init(self.gpa, dlm, self.cap);
+                var draft = try M.init(self.gpa, self.io, dlm, self.cap);
                 defer draft.deinit();
                 var drafter = try llm.spec.ModelDrafter(M).init(self.gpa, self.io, &draft);
                 defer drafter.deinit();

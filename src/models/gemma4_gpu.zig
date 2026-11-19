@@ -676,15 +676,12 @@ pub const VulkanLM = struct {
         const x = try self.gpa.alloc(f32, @min(ids.len, prefill_chunk) * cfg.hidden);
         defer self.gpa.free(x);
         const scale = cfg.embedScale();
-        var off: usize = 0;
-        while (off < ids.len) {
-            if (out == .none) try bnd.check(self);
-            const n: usize = @min(prefill_chunk, ids.len - off);
-            const xs = x[0 .. n * cfg.hidden];
-            try qwen3.embedTokens(self.lm.embed, ids[off..][0..n], xs);
+        var it = bnd.chunks(ids.len, prefill_chunk);
+        while (if (out == .none) try it.next(self) else it.nextUnchecked()) |c| {
+            const xs = x[0 .. c.len * cfg.hidden];
+            try qwen3.embedTokens(self.lm.embed, ids[c.start..][0..c.len], xs);
             for (xs) |*v| v.* *= scale;
-            try self.forwardRows(xs, if (off + n == ids.len) out else .none);
-            off += n;
+            try self.forwardRows(xs, if (c.start + c.len == ids.len) out else .none);
         }
     }
 
@@ -1248,7 +1245,7 @@ test "vulkan gemma4 tracks the CPU forward" {
     for (&bufs) |*b| b.* = try gpa.alloc(f32, vocab);
     defer for (bufs) |b| gpa.free(b);
 
-    var cpu = try gemma4.CpuModel.init(gpa, &f.lm, .{ .initial = 64, .max = 64 });
+    var cpu = try gemma4.CpuModel.init(gpa, io, &f.lm, .{ .initial = 64, .max = 64 });
     defer cpu.deinit();
     try cpu.step(io, prompt[0 .. prompt.len - 1], bufs[0]);
     try cpu.step(io, prompt[prompt.len - 1 ..], bufs[1]);

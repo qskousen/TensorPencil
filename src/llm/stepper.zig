@@ -56,3 +56,12 @@ test "each Vulkan stepper's gaps against its CUDA twin are exactly the ledger's"
     try expectGaps(models.gemma4_cuda.CudaLM, models.gemma4_gpu.VulkanLM, &.{});
     try expectGaps(models.k2_horizon_cuda.CudaLM, models.k2_horizon_gpu.VulkanLM, &.{});
 }
+
+// No frontend runs these yet, so nothing else analyzes their bodies.
+test "every CPU stepper's prefill compiles" {
+    const models = @import("../models.zig");
+    const engine = @import("engine.zig");
+    inline for (.{ engine.CpuModel, models.qwen35.CpuModel, models.gemma3.CpuModel, models.gemma4.CpuModel, models.k2_horizon.CpuModel }) |T| {
+        _ = &T.prefill;
+    }
+}

@@ -643,13 +643,8 @@ pub const CudaLM = struct {
 
     pub fn prefill(self: *CudaLM, ids: []const u32) !void {
         try kvmod.checkRoom(self.remaining(), ids.len);
-        var off: usize = 0;
-        while (off < ids.len) {
-            try bnd.check(self);
-            const n = @min(self.max_rows, ids.len - off);
-            try self.stepChunk(ids[off..][0..n], null);
-            off += n;
-        }
+        var it = bnd.chunks(ids.len, self.max_rows);
+        while (try it.next(self)) |c| try self.stepChunk(ids[c.start..][0..c.len], null);
     }
 
     fn stepChunk(self: *CudaLM, ids: []const u32, logits: ?[]f32) !void {

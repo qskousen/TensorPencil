@@ -40,17 +40,48 @@ pub fn check(st: anytype) error{Stopped}!void {
     if (h.at(h.ctx) == .stop) return error.Stopped;
 }
 
+/// Rows [start, start + len) of a chunked forward.
+pub const Chunk = struct { start: usize, len: usize };
+
+/// The chunk loop every stepper's prefill runs, checking the boundary before each
+/// chunk: `var it = chunks(ids.len, max); while (try it.next(self)) |c| ...`.
+pub const Chunks = struct {
+    total: usize,
+    max: usize,
+    off: usize = 0,
+
+    pub fn next(self: *Chunks, st: anytype) error{Stopped}!?Chunk {
+        if (self.off == self.total) return null;
+        try check(st);
+        return self.nextUnchecked();
+    }
+
+    /// `next` without the boundary, for a forward that must finish (one whose last
+    /// chunk produces the logits a caller reads).
+    pub fn nextUnchecked(self: *Chunks) ?Chunk {
+        if (self.off == self.total) return null;
+        const len = @min(self.max, self.total - self.off);
+        defer self.off += len;
+        return .{ .start = self.off, .len = len };
+    }
+};
+
+pub fn chunks(total: usize, max: usize) Chunks {
+    std.debug.assert(max > 0);
+    return .{ .total = total, .max = max };
+}
+
 // --- tests -----------------------------------------------------------------
 
 const Stepper = struct {
     boundary: ?Hook = null,
-    chunks: usize = 0,
+    rows: usize = 0,
 
-    fn prefill(self: *Stepper, n: usize) !void {
-        var off: usize = 0;
-        while (off < n) : (off += 1) {
-            try check(self);
-            self.chunks += 1;
+    fn prefill(self: *Stepper, n: usize, max: usize) !void {
+        var it = chunks(n, max);
+        while (try it.next(self)) |c| {
+            std.debug.assert(c.start == self.rows);
+            self.rows += c.len;
         }
     }
 };
@@ -70,20 +101,28 @@ const Coordinator = struct {
     }
 };
 
-test "no hook installed: every chunk runs" {
+test "no hook installed: every row runs, the last chunk short" {
     var st: Stepper = .{};
-    try st.prefill(4);
-    try std.testing.expectEqual(@as(usize, 4), st.chunks);
+    try st.prefill(10, 4);
+    try std.testing.expectEqual(@as(usize, 10), st.rows);
 }
 
 test "a stop unwinds the loop at the boundary, keeping earlier chunks" {
     var co: Coordinator = .{ .stop_after = 2 };
     var st: Stepper = .{ .boundary = co.hook() };
-    try std.testing.expectError(error.Stopped, st.prefill(8));
+    try std.testing.expectError(error.Stopped, st.prefill(10, 4));
     // Committed exactly the chunks that ran before the stop: the caller's
     // `cached()` stays whole, which is what separates this from a mid-kernel
     // cancel.
-    try std.testing.expectEqual(@as(usize, 2), st.chunks);
+    try std.testing.expectEqual(@as(usize, 8), st.rows);
+    try std.testing.expectEqual(@as(usize, 3), co.seen);
+}
+
+test "an empty prefill checks no boundary" {
+    var co: Coordinator = .{ .stop_after = 0 };
+    var st: Stepper = .{ .boundary = co.hook() };
+    try st.prefill(0, 4);
+    try std.testing.expectEqual(@as(usize, 0), co.seen);
 }
 
 test "a stepper without the field compiles to a no-op" {
