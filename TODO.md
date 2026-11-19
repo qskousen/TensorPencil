@@ -532,10 +532,6 @@
   bf16/f16-source cases differ), and the int8 linear cases log "[200, 1024] i8; this
   backend's int8 GEMM cannot take that shape". Find which libs route changed, or whether
   the expectation is stale
-- the stricter `host_stamp` (hits of another length compared on the longest shared
-  power-of-two prefix) has run only under sd-cuda-test, lin-cuda-test, wan-vae-test and two
-  SD1.5 renders: run `zig build test -Dintegration` (ReleaseSafe, so cache-check is on) to
-  surface any other stale pointer-keyed hit, on Vulkan as well as CUDA
 - the CPU UNet (every CPU conv with checkpoint-order weights) decodes every conv weight to
   f32 on every forward, 2.2 GB of decode per SD1.5 forward: deliberate to keep quantized
   files small, but its cost against the GEMMs in a CPU render is unmeasured
