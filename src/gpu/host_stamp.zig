@@ -6,6 +6,10 @@
 //! Only a bounded head and tail are hashed: a hit must not fault a whole mmapped weight in
 //! (the CUDA `WeightReader` path exists to avoid exactly that), and a check costing a full
 //! read of every weight per forward would make ReleaseSafe runs unusable.
+//!
+//! A hit of another length is the common stale case, not an edge: a freed 768-wide bias
+//! whose address goes to a 512-wide one. `prefix` holds a hash of every power-of-two
+//! prefix up to `head`, so such a hit is compared over the longest prefix both cover.
 
 const std = @import("std");
 
@@ -16,27 +20,39 @@ pub const enabled = @import("build_options").cache_check orelse std.debug.runtim
 const head = 16 << 10;
 const tail = 4 << 10;
 
+/// Prefix lengths 1, 2, 4, ... `head`.
+const ladder = std.math.log2_int(usize, head) + 1;
+
 pub const Stamp = if (enabled) struct {
     len: usize = 0,
     head: u64 = 0,
     tail: u64 = 0,
+    /// `prefix[k]` hashes the first `2^k` bytes, for `2^k <= len`.
+    prefix: [ladder]u64 = @splat(0),
 } else struct {};
 
 pub fn take(bytes: []const u8) Stamp {
     if (!enabled) return .{};
-    return .{ .len = bytes.len, .head = hashHead(bytes, bytes.len), .tail = hashTail(bytes) };
+    var s: Stamp = .{ .len = bytes.len, .head = hashHead(bytes, bytes.len), .tail = hashTail(bytes) };
+    for (&s.prefix, 0..) |*p, k| {
+        const n = @as(usize, 1) << @intCast(k);
+        if (n > bytes.len) break;
+        p.* = hashPrefix(bytes[0..n]);
+    }
+    return s;
 }
 
 /// Whether `bytes`, the slice a cache hit was asked for, still holds what `s` was taken
 /// from. A hit may ask for a different length than was uploaded (a sub-slice sharing the
-/// start, or a cache that serves a larger entry to a shorter request): then only the head
-/// both cover is compared, and a short sub-slice of a short vector goes unchecked.
+/// start, or a cache that serves a larger entry to a shorter request): then the longest
+/// power-of-two prefix both cover is compared.
 pub fn matches(s: Stamp, bytes: []const u8) bool {
     if (!enabled) return true;
     if (bytes.len == s.len) return hashHead(bytes, s.len) == s.head and hashTail(bytes) == s.tail;
-    const n = @min(bytes.len, s.len);
-    if (n < head) return true;
-    return hashHead(bytes, n) == s.head;
+    const n: usize = @min(bytes.len, s.len, head);
+    if (n == 0) return true;
+    const k = std.math.log2_int(usize, n);
+    return hashPrefix(bytes[0 .. @as(usize, 1) << k]) == s.prefix[k];
 }
 
 /// Panic when a hit's host bytes no longer match the upload it would be served.
@@ -53,6 +69,10 @@ pub fn check(s: Stamp, bytes: []const u8, cache: []const u8) void {
 
 fn hashHead(bytes: []const u8, len: usize) u64 {
     return std.hash.Wyhash.hash(0, bytes[0..@min(len, head)]);
+}
+
+fn hashPrefix(bytes: []const u8) u64 {
+    return std.hash.Wyhash.hash(2, bytes);
 }
 
 fn hashTail(bytes: []const u8) u64 {
@@ -87,8 +107,21 @@ test "a hit of another length compares the head both cover" {
     @memset(buf, 3);
     const s = take(buf);
     try std.testing.expect(matches(s, buf[0 .. 2 * head]));
+    try std.testing.expect(matches(s, buf[0..100]));
     buf[10] = 4;
     try std.testing.expect(!matches(s, buf[0 .. 2 * head]));
-    // A sub-slice shorter than the head cannot be compared against the whole one.
-    try std.testing.expect(matches(s, buf[0..100]));
+    try std.testing.expect(!matches(s, buf[0..100]));
+}
+
+test "a short entry served to a shorter request at a recycled address is caught" {
+    if (!enabled) return error.SkipZigTest;
+    // A 768-wide f32 bias freed with its model, then a 512-wide one at the same address:
+    // the hit asks for 2048 of the 3072 bytes uploaded.
+    var old: [768]f32 = undefined;
+    for (&old, 0..) |*v, i| v.* = @floatFromInt(i);
+    const s = take(std.mem.sliceAsBytes(&old));
+    try std.testing.expect(matches(s, std.mem.sliceAsBytes(old[0..512])));
+    for (old[0..512], 0..) |*v, i| v.* = -@as(f32, @floatFromInt(i)) - 1;
+    try std.testing.expect(!matches(s, std.mem.sliceAsBytes(old[0..512])));
+    try std.testing.expect(!matches(s, std.mem.sliceAsBytes(old[0..1])));
 }

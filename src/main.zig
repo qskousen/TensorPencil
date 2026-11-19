@@ -3530,6 +3530,58 @@ fn sdCudaTest(gpa: std.mem.Allocator, io: Io, stdout: *Io.Writer, ckpt: []const 
         }
     }
 
+    // --- a recycled host address ---------------------------------------------
+    // Every device weight cache keys on the host address and serves a larger entry to a
+    // shorter request there. A CLIP encoder freed under a live backend left its 768-wide
+    // bias cached, a VAE conv's 512-wide bias landed on that address, and every decode
+    // in this command came out wrong with no error. Two convs share one weight and one
+    // bias allocation, the second narrower with new values; `evictWeightRange` between
+    // them is what whoever frees a model's bytes owes the cache.
+    {
+        const h: usize = 9;
+        const w: usize = 7;
+        const ci: usize = 32;
+        const widths = [2]usize{ 128, 96 };
+        var own_prng = std.Random.DefaultPrng.init(0x5eed);
+        const own = own_prng.random();
+        const wbuf = try arena.alloc(f32, widths[0] * 9 * ci);
+        const bbuf = try arena.alloc(f32, widths[0]);
+        // f16 storage, the VAE's, which is what takes cuDNN on the library arm.
+        const in = try arena.alloc(f32, h * w * ci);
+        const inh = try arena.alloc(u16, in.len);
+        for (in, inh) |*x, *o| {
+            const v: f16 = @floatCast(own.floatNorm(f32));
+            x.* = v;
+            o.* = @bitCast(v);
+        }
+        try be.ensureDeviceBuffer(&c_d, inh.len * 2);
+        try be.tensorUpload(c_d, std.mem.sliceAsBytes(inh));
+        var patch: Buf = .{};
+        defer be.tensorDestroy(&patch);
+        for (widths, 0..) |co, round| {
+            if (round > 0) {
+                be.evictWeightRange(std.mem.sliceAsBytes(wbuf));
+                be.evictWeightRange(std.mem.sliceAsBytes(bbuf));
+            }
+            for (wbuf[0 .. co * 9 * ci]) |*x| x.* = own.floatNorm(f32) * 0.1;
+            for (bbuf[0..co]) |*x| x.* = own.floatNorm(f32);
+            const cv: TensorPencil.ops.conv.Conv2d = .{ .w = .{ .krsc = wbuf[0 .. co * 9 * ci] }, .b = bbuf[0..co], .co = co, .ci = ci, .k = 3, .stride = 1, .pad = 1 };
+            try be.ensureDeviceBuffer(&d_d, h * w * co * 2);
+            const src16 = c_d.as(.f16);
+            var dst16 = d_d.as(.f16);
+            try conv_cuda.conv2d(be, &patch, &dst16, &src16, h, w, cv, .stride1, null, 1.0);
+            const outh = try arena.alloc(u16, h * w * co);
+            try be.tensorDownload(d_d, std.mem.sliceAsBytes(outh));
+            const got = try arena.alloc(f32, outh.len);
+            for (outh, got) |v, *o| o.* = @as(f16, @bitCast(v));
+            const want = try arena.alloc(f32, got.len);
+            try ops.conv.conv2d(io, arena, want, in, h, w, cv);
+            var name_buf: [80]u8 = undefined;
+            const name = try std.mem.print(&name_buf, "conv at a recycled weight address, co {d}", .{co});
+            try rep.check(name, want, got, 5e-3);
+        }
+    }
+
     // --- CLIP's two GELU forms -----------------------------------------------
     // Checked value by value (max, not just rel L2): the three GELU forms in this
     // codebase agree to ~1e-2, so an aggregate bound loose enough to pass f32 noise
@@ -3562,6 +3614,7 @@ fn sdCudaTest(gpa: std.mem.Allocator, io: Io, stdout: *Io.Writer, ckpt: []const 
         try summarize(stdout, failures);
         return;
     };
+    be.evictWeights();
     _ = scratch.reset(.free_all);
     var st = try TensorPencil.SafeTensors.open(gpa, io, ckpt);
     defer st.deinit();
@@ -3623,6 +3676,9 @@ fn sdCudaTest(gpa: std.mem.Allocator, io: Io, stdout: *Io.Writer, ckpt: []const 
                 continue;
             };
             defer enc.deinit();
+            // Before the free: the device caches key on host addresses, and the VAE
+            // loaded below lands on this encoder's (see the recycled-address case).
+            defer be.evictWeights();
 
             // Two chunks with a mix of weighted and unweighted rows, so the chunk
             // batching, the causal mask per chunk and `applyWeights` are all live.
@@ -3675,6 +3731,7 @@ fn sdCudaTest(gpa: std.mem.Allocator, io: Io, stdout: *Io.Writer, ckpt: []const 
     if (family == .sd15) {
         var unet = try sd_unet.UNet.load(gpa, store, sd_unet.sd15, "model.diffusion_model.");
         defer unet.deinit();
+        defer be.evictWeights();
         const ctx_seq = 77;
         const context = try gpa.alloc(f32, ctx_seq * 768);
         defer gpa.free(context);
