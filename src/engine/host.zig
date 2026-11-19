@@ -101,7 +101,7 @@ pub const limits = struct {
         for (p.steers[0..p.steer_count]) |t| {
             if (!steerScaleOk(t.scale)) return "steers";
         }
-        if (!inRange(p.act_scale, -max_act_scale, max_act_scale)) return "act_scale";
+        if (!actScaleOk(p.act_scale)) return "act_scale";
         return null;
     }
 
@@ -114,6 +114,10 @@ pub const limits = struct {
         for (hs.cond_steers.slice()) |t| {
             if (!steerScaleOk(t.scale)) return "cond_steers";
         }
+        // Stamped onto a render's fixed-size recipe, which would cut a longer one
+        // short and read some other file.
+        if (hs.act_dirs.slice().len >= wire.max_path) return "act_dirs";
+        if (!actScaleOk(hs.act_scale)) return "act_scale";
         return checkSampling(&hs.sampling);
     }
 
@@ -140,6 +144,10 @@ pub const limits = struct {
 
     fn steerScaleOk(x: f32) bool {
         return inRange(x, -max_steer_scale, max_steer_scale);
+    }
+
+    fn actScaleOk(x: f32) bool {
+        return inRange(x, -max_act_scale, max_act_scale);
     }
 
     fn edgeOk(e: u64) bool {
@@ -508,6 +516,9 @@ pub const Host = struct {
                 const next = a.create(config.Config) catch return self.emitErr(.internal, "OutOfMemory");
                 next.* = drv.settings;
                 config.applyHost(next, &hs);
+                // Dropped like a plain model path, not refused: the client sends one
+                // act_dirs to every host, and the rest of the push still applies.
+                if (!self.actDirsOk(next.act_dirs.slice())) next.act_dirs.set("");
                 if (self.folders != null) {
                     resolveModelRefs(next, &scan.cat, true);
                     inline for (config.machine_fields) |name| @field(next, name) = @field(drv.settings, name);
@@ -1645,6 +1656,23 @@ test "a settings push out of range is refused by field and leaves the settings i
                         c.cond_steers.count = 1;
                     }
                 }.f },
+                .{ .field = "act_scale", .apply = &struct {
+                    fn f(c: *config.Config) void {
+                        c.act_scale = std.math.nan(f32);
+                    }
+                }.f },
+                .{ .field = "act_scale", .apply = &struct {
+                    fn f(c: *config.Config) void {
+                        c.act_scale = limits.max_act_scale + 0.5;
+                    }
+                }.f },
+                // Fits the settings, not the recipe a render is stamped with.
+                .{ .field = "act_dirs", .apply = &struct {
+                    fn f(c: *config.Config) void {
+                        const long: [wire.max_path]u8 = @splat('x');
+                        c.act_dirs.set(&long);
+                    }
+                }.f },
             };
             for (cases) |case| {
                 var bad: config.Config = .{};
@@ -1769,9 +1797,48 @@ test "a remote host reads only a direction set it derived itself" {
     }.body);
 }
 
+test "a remote host keeps only a saved direction set it derived itself" {
+    try TestHost.run(.{ .folders = .{ .dirs = &.{}, .files = &.{} } }, struct {
+        fn body(h: *Host) !void {
+            var cfg: config.Config = .{};
+            cfg.steps = 31;
+            cfg.act_scale = 0.1;
+            // No model folder yet, so nothing can have been derived. The path is
+            // dropped and the rest of the push still applies.
+            cfg.act_dirs.set("/srv/models/look.actd");
+            try TestHost.pushSettings(h, &cfg);
+            try TestHost.expectOk(h, .snapshot);
+            try testing.expectEqualStrings("", h.drv.settings.act_dirs.slice());
+            try testing.expectEqual(@as(usize, 31), h.drv.settings.steps);
+
+            h.out_dir.set("/srv/models");
+            for ([_][]const u8{ "/home/u/look.actd", "/srv/models/../x.actd", "/srv/models/sub/x.actd" }, 32..) |bad, steps| {
+                cfg.act_dirs.set(bad);
+                cfg.steps = steps;
+                try TestHost.pushSettings(h, &cfg);
+                errdefer std.debug.print("{s} was not dropped\n", .{bad});
+                try TestHost.expectOk(h, .snapshot);
+                try testing.expectEqualStrings("", h.drv.settings.act_dirs.slice());
+                try testing.expectEqual(steps, h.drv.settings.steps);
+            }
+
+            cfg.act_dirs.set("/srv/models/look.actd");
+            try TestHost.pushSettings(h, &cfg);
+            try TestHost.expectOk(h, .snapshot);
+            try testing.expectEqualStrings("/srv/models/look.actd", h.drv.settings.act_dirs.slice());
+        }
+    }.body);
+}
+
 test "a local host takes a direction set by path" {
     try TestHost.run(.{}, struct {
         fn body(h: *Host) !void {
+            var cfg: config.Config = .{};
+            cfg.act_dirs.set("/home/u/look.actd");
+            try TestHost.pushSettings(h, &cfg);
+            try TestHost.expectOk(h, .snapshot);
+            try testing.expectEqualStrings("/home/u/look.actd", h.drv.settings.act_dirs.slice());
+
             var p: wire.RenderParams = .{ .act_scale = 0.1 };
             p.act_dirs.set("/home/u/look.actd");
             try TestHost.expectErr(h, .{ .img_enqueue = .{ .prompt = .of("x"), .params = p } }, .no_model, "no image model");

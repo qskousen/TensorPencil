@@ -1273,6 +1273,7 @@ pub const Driver = struct {
         var steers: [config.max_steers]tp.pipeline.CondNoise.Steer = undefined;
         d.setCondNoise(pipeline_map.condNoise(c, &steers)) catch
             log.warn("conditioning noise settings not applied: out of memory", .{});
+        d.setActSteer(c.act_dirs.slice(), c.act_curve.slice(), c.act_scale, pipeline_map.toPipelineActOp(c.act_op), c.act_keep_norm);
         d.setPreview(c.preview);
         d.setPreviewSize(c.taesd_size.divisor());
     }

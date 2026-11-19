@@ -610,6 +610,10 @@ pub const Diffuser = struct {
     path_store: std.heap.ArenaAllocator,
     /// Holds `opts.cond_noise`'s curve and term text (see `setCondNoise`).
     cond_store: std.heap.ArenaAllocator,
+    /// The saved act-steer direction file and curve, which `opts.act_steer` has no
+    /// room for (it holds the loaded directions). Read only by `enqueue`.
+    act_dirs: wire.PathBuf = .{},
+    act_curve: wire.CurveBuf = .{},
     /// The model config the resident `session` is currently loaded for (gpa-owned
     /// dupes; null when no session). The worker compares the next image's snapshot
     /// against this to decide whether to reuse the pipeline or reload at the seam.
@@ -744,7 +748,12 @@ pub const Diffuser = struct {
         // Same rule for the recipe: a caller that set one (the studio, which
         // edits per image) keeps it; one that did not (the chat tool path) gets
         // the current defaults frozen here rather than read at dispatch.
-        if (gi.params == null) gi.params = RenderParams.from(&self.opts);
+        if (gi.params == null) {
+            var p = RenderParams.from(&self.opts);
+            p.act_dirs = self.act_dirs;
+            p.act_curve = self.act_curve;
+            gi.params = p;
+        }
         try self.queue.append(self.gpa, gi);
     }
 
@@ -1381,6 +1390,15 @@ pub const Diffuser = struct {
         self.cond_store.deinit();
         self.cond_store = next;
         self.opts.cond_noise = owned;
+    }
+
+    /// Set the residual-stream steering `enqueue` stamps on an image that brought no
+    /// recipe. The path and curve are copied by value, so the settings they came
+    /// from may be replaced at once.
+    pub fn setActSteer(self: *Diffuser, dirs: []const u8, curve: []const u8, scale: f32, op: pipeline.dit_act.Op, keep_norm: bool) void {
+        self.act_dirs.set(dirs);
+        self.act_curve.set(curve);
+        self.opts.act_steer = .{ .scale = scale, .op = op, .keep_norm = keep_norm };
     }
 
     /// Update the scheduler (from settings). Load-neutral, same as `setSampler`.
@@ -2271,6 +2289,52 @@ test "a render with no recipe is stamped with the saved conditioning noise and s
     try std.testing.expectEqualStrings("", d.opts.cond_noise.curve);
     try std.testing.expectEqual(@as(usize, 1), d.opts.cond_noise.steers.len);
     try std.testing.expectEqualStrings("less anime", d.opts.cond_noise.steers[0].text);
+}
+
+test "a render with no recipe is stamped with the saved act steer, and keeps it" {
+    // As for conditioning noise: the path and curve come from settings the next
+    // push replaces, so a stamp that borrowed them would read freed memory.
+    const nop = struct {
+        fn f() void {}
+    }.f;
+    const gpa = std.testing.allocator;
+    var d = Diffuser.init(gpa, std.testing.io, nop, .{ .dit_path = "" }, VramCoordinator.none);
+    defer d.deinit();
+
+    const saved = try gpa.create(config.Config);
+    saved.* = .{};
+    saved.act_dirs.set("/srv/models/moon.actd");
+    saved.act_curve.set("max(0, (t-0.6)/0.2)");
+    saved.act_scale = -0.25;
+    saved.act_op = .gain;
+    saved.act_keep_norm = false;
+    d.setActSteer(saved.act_dirs.slice(), saved.act_curve.slice(), saved.act_scale, pipeline_map.toPipelineActOp(saved.act_op), saved.act_keep_norm);
+    gpa.destroy(saved);
+
+    const gi = try gpa.create(GenImage);
+    gi.* = .{ .prompt = try gpa.dupe(u8, "a fox"), .wake = nop, .io = std.testing.io };
+    try d.enqueue(gi);
+
+    var next: config.Config = .{};
+    next.act_dirs.set("/srv/models/smoke.actd");
+    d.setActSteer(next.act_dirs.slice(), next.act_curve.slice(), 0.1, .add, true);
+    next.act_dirs.set("overwritten");
+
+    const p = gi.params orelse return error.NotStamped;
+    try std.testing.expectEqualStrings("/srv/models/moon.actd", p.act_dirs.slice());
+    try std.testing.expectEqualStrings("max(0, (t-0.6)/0.2)", p.act_curve.slice());
+    try std.testing.expectEqual(@as(f32, -0.25), p.act_scale);
+    try std.testing.expectEqual(pipeline.dit_act.Op.gain, p.act_op);
+    try std.testing.expect(!p.act_keep_norm);
+
+    // The next image takes the new settings.
+    const gi2 = try gpa.create(GenImage);
+    gi2.* = .{ .prompt = try gpa.dupe(u8, "a hen"), .wake = nop, .io = std.testing.io };
+    try d.enqueue(gi2);
+    const p2 = gi2.params orelse return error.NotStamped;
+    try std.testing.expectEqualStrings("/srv/models/smoke.actd", p2.act_dirs.slice());
+    try std.testing.expectEqualStrings("", p2.act_curve.slice());
+    try std.testing.expectEqual(pipeline.dit_act.Op.add, p2.act_op);
 }
 
 test "every render-recipe field survives the round trip through Options" {

@@ -213,13 +213,14 @@
 - cond noise: multiplicative mode (`x *= 1 + sigma*u`). Stays nearer the manifold but
   gives up the ray property
 - cond noise: a saved curve library and a curve-shape sparkline are unwired
-- act steer (`act_dirs`, `act_scale`, `act_op`, `act_curve`, `act_keep_norm`) is still
-  studio-only: not in `host_fields`, so a chat-model render never carries it. Same shape as
-  cond noise (a `Diffuser` setter owning the path and curve text), plus deciding what a
-  client-saved `act_dirs` path means on a remote host
+- act steer: the client sends one saved `act_dirs` to every host, and a remote host drops
+  any it did not derive, so a steer derived on remote host A works on A only and a local
+  path on no remote host. Better: the client remembers which host derived the file and
+  sends `act_dirs` only there (`Hosts.postSettingsTo`)
 - act steer: `pipeline.generateOnce` refuses a direction file whose size is not this
   krea2's blocks x features (`error.ActDirsShape`) with no test; it needs a krea2 session,
-  so a gated real-model check. And the diffuser renders unsteered (a warning) when an
+  so a gated real-model check; now also reachable from chat-model renders, which carry
+  the saved act steer. And the diffuser renders unsteered (a warning) when an
   `act_dirs` file fails to load but fails the whole render on `ActDirsShape`: pick one
 - cond steer: terms whose directions overlap partly cancel where their signs oppose. The
   engine logs the overlap; orthogonalizing terms against each other would fix the

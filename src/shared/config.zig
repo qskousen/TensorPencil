@@ -1063,7 +1063,8 @@ pub const Config = struct {
     /// tentacles" and "less anime" are two entries rather than one compromise.
     cond_steers: CondSteerList = .{},
     /// Residual-stream steering: a direction file on the host, how far to move along
-    /// it, and where in the block stack. See `pipeline.ActSteerSpec`.
+    /// it, and where in the block stack. See `pipeline.ActSteerSpec`. Per image like
+    /// cond noise; a remote host drops any `act_dirs` it did not derive itself.
     act_dirs: TextBuf(max_path) = .{},
     act_scale: f32 = 0,
     act_op: ActOp = .add,
@@ -2138,7 +2139,8 @@ pub const host_fields = [_][]const u8{
     "vae_act",                   "reasoning_markers",
     "cond_noise",                "cond_noise_curve",          "cond_noise_amount",
     "cond_noise_shape",          "cond_noise_keep_norm",      "cond_noise_negative",
-    "cond_steers",
+    "cond_steers",               "act_dirs",                  "act_scale",
+    "act_op",                    "act_curve",                 "act_keep_norm",
 };
 
 /// `Config` cut down to `host_fields`, each with the type and default it has
@@ -3343,6 +3345,11 @@ test "HostSettings carries every host field and none of the client's" {
     cfg.cond_noise_negative = 0.5;
     cfg.cond_steers.items[0] = .{ .text = .lit("more tentacles"), .scale = -0.75, .mode = .concat };
     cfg.cond_steers.count = 1;
+    cfg.act_dirs.set("/srv/models/moon.actd");
+    cfg.act_scale = -0.25;
+    cfg.act_op = .gain;
+    cfg.act_curve.set("max(0, (t-0.6)/0.2)");
+    cfg.act_keep_norm = false;
     cfg.kv_dtype = .f16;
     cfg.weight_read = .mmap;
     cfg.vision_budget = .low;
@@ -3393,6 +3400,11 @@ test "HostSettings carries every host field and none of the client's" {
     try std.testing.expectEqualStrings("a*(1-t)", applied.cond_noise_curve.slice());
     try std.testing.expectEqualStrings("more tentacles", applied.cond_steers.slice()[0].text.slice());
     try std.testing.expectEqual(SteerMode.concat, applied.cond_steers.slice()[0].mode);
+    try std.testing.expectEqualStrings("/srv/models/moon.actd", applied.act_dirs.slice());
+    try std.testing.expectEqual(@as(f32, -0.25), applied.act_scale);
+    try std.testing.expectEqual(ActOp.gain, applied.act_op);
+    try std.testing.expectEqualStrings("max(0, (t-0.6)/0.2)", applied.act_curve.slice());
+    try std.testing.expect(!applied.act_keep_norm);
     try std.testing.expect(applied.output_dir.opt() == null);
     try std.testing.expectEqual(@as(usize, 0), applied.sys_prompts.count);
     try std.testing.expectEqual(@as(usize, 0), applied.model_dirs.count);
