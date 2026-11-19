@@ -427,7 +427,7 @@ fn submitChat(text: []const u8) bool {
         if (g_pending_text) |p| g_gpa.free(p);
         g_pending_text = g_gpa.dupe(u8, trimmed) catch null;
     }
-    post(.{ .chat_submit = .{ .text = trimmed } });
+    post(.{ .chat_submit = .{ .text = .of(trimmed) } });
     return true;
 }
 
@@ -959,7 +959,7 @@ fn autoImage() void {
     if (!g_auto_image_sent) {
         g_auto_image_sent = true;
         g_auto_image_ref = g_hosts.enqueueImage(&g_config, .{
-            .prompt = std.mem.span(prompt_z),
+            .prompt = .of(std.mem.span(prompt_z)),
             .width = @intCast(g_config.width),
             .height = @intCast(g_config.height),
             .steps = @intCast(g_config.steps),
@@ -1319,7 +1319,7 @@ fn renderQueueRail() void {
         if (n_jobs >= jobs_buf.len) break;
         jobs_buf[n_jobs] = .{
             .id = a.ref,
-            .title = style.ellipsize(&titles[n_jobs], a.req.prompt, style.F.row_hi, 150),
+            .title = style.ellipsize(&titles[n_jobs], a.req.prompt.reveal(), style.F.row_hi, 150),
             .state = .{ .queued = .{ .note = waitNote(&notes[n_jobs], a) } },
             .from_studio = a.req.from_studio,
             .host = "",
@@ -1381,7 +1381,7 @@ fn renderQueueRail() void {
 /// A queue row's title: the first line of the prompt, since that is what the
 /// user recognizes. Truncation is left to the rail, which knows its own width.
 fn railTitle(buf: []u8, im: *const mirror.Image) []const u8 {
-    const p = std.mem.trim(u8, im.info.prompt, " \t\r\n");
+    const p = std.mem.trim(u8, im.info.prompt.reveal(), " \t\r\n");
     const line = p[0 .. std.mem.findScalar(u8, p, '\n') orelse p.len];
     if (line.len == 0) return "untitled";
     const n = @min(line.len, buf.len);
@@ -1511,7 +1511,7 @@ fn renderToolCard(imgs: []const wire.ImageId, slots: usize, key: usize, id: usiz
         else
             1) else 1,
         .selected = if (g_card_sel_key == key) g_card_sel_tile else null,
-        .prompt = if (first) |f| f.info.prompt else "",
+        .prompt = if (first) |f| f.info.prompt.reveal() else "",
         .expanded = g_card_open == key,
         .busy = busy,
         .status = status,
@@ -1826,7 +1826,7 @@ fn applyPendingConversationLoad() void {
     for (loaded.turns) |t| {
         const v = a.alloc(wire.Variant, 1) catch break;
         v[0] = .{
-            .text = t.text,
+            .text = .of(t.text),
             // Without this a primed reply parses as having no thought at all and
             // the whole reasoning block spills into the answer (see history.Turn).
             .thought_primed = t.primed,
@@ -1835,7 +1835,7 @@ fn applyPendingConversationLoad() void {
             .reason_open = t.reason_open,
             .reason_close = t.reason_close,
             .gen_model = t.model,
-            .gen_system = t.system,
+            .gen_system = .maybe(t.system),
             .images = restoreImages(a, t.images),
         };
         n_saved += v[0].images.len;
@@ -2417,7 +2417,7 @@ fn closeSystemOffer() void {
 fn renderSystemOffer() void {
     const offer = g_sys_offer orelse return;
     const answer = system_offer.render(g_m.conv_system orelse "", offer) orelse return;
-    if (answer == .use) post(.{ .chat_set_system = .{ .prompt = offer } });
+    if (answer == .use) post(.{ .chat_set_system = .{ .prompt = .of(offer) } });
     closeSystemOffer();
 }
 
@@ -3157,7 +3157,7 @@ fn genInfo(im: *const mirror.Image) void {
     if (dvui.expander(@src(), "Prompt", .{ .default_expanded = false }, .{})) {
         var tl = dvui.textLayout(@src(), .{}, .{ .expand = .horizontal, .padding = .{ .x = 6, .y = 2, .w = 6, .h = 4 } });
         defer tl.deinit();
-        fonts.addRich(tl, info.prompt);
+        fonts.addRich(tl, info.prompt.reveal());
     }
 }
 

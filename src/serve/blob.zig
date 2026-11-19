@@ -40,7 +40,7 @@ const io_buf_len: usize = 512 << 10;
 /// A manifest names at most `max_chunks` chunks of 64 hex each.
 pub const max_manifest_bytes: usize = 8 << 20;
 
-const log = std.log.scoped(.blob);
+const log = @import("log.zig").scoped(.blob);
 
 pub fn digestHex(d: Digest) [64]u8 {
     return std.fmt.bytesToHex(d, .lower);
@@ -335,7 +335,7 @@ pub const Store = struct {
         }
         const s = idlest orelse return null;
         const t = s.*.?;
-        log.info("evicting idle transfer of {s}; its partial stays", .{t.man.name});
+        log.info("evicting idle transfer of {f}; its partial stays", .{log.safe(t.man.name)});
         t.deinit(self.io);
         self.gpa.destroy(t);
         s.* = null;
@@ -348,7 +348,7 @@ pub const Store = struct {
         if (@import("builtin").target.os.tag == .linux) {
             const rc = std.os.linux.fallocate(file.handle, 0, 0, @intCast(size));
             const err = std.os.linux.errno(rc);
-            if (err != .SUCCESS) log.warn("could not reserve {d} bytes for {s} ({t}); the file grows as chunks land", .{ size, name, err });
+            if (err != .SUCCESS) log.warn("could not reserve {d} bytes for {f} ({t}); the file grows as chunks land", .{ size, log.safe(name), err });
         } else {
             file.setLength(io, size) catch {};
         }

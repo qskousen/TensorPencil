@@ -157,7 +157,7 @@ depend on any of them without the ones above it. They are not part of the
 
 | module | root | what it is for |
 |---|---|---|
-| `serve` | `src/serve/serve.zig` | the protocol: wire types, WebSocket framing, the link (unix socket, loopback, or pinned TLS), the HTTP client half, the engine-free server routing, certificates and the chunked model-file store. Pure std plus this library's vocabulary, so it carries no engine and no UI |
+| `serve` | `src/serve/serve.zig` | the protocol: wire types, WebSocket framing, the link (unix socket, loopback, or pinned TLS), the HTTP client half, the engine-free server routing, certificates and the chunked model-file store. User text in the wire types is `wire.Content` (build one with `.of(s)`, read it with `.reveal()`; it formats as its length). Pure std plus this library's vocabulary, so it carries no engine and no UI |
 | `shared` | `src/shared/shared.zig` | what a client and a host both hold: settings, the model catalog, the pipeline enum maps |
 | `engine` | `src/engine/engine.zig` | what owns a GPU: the chat session, the diffusion queue, the scanner, and `host.zig`, which runs them behind an inbox and outbox of wire frames |
 | `client` | `src/client/client.zig` | what a client holds: the mirror of a host rebuilt from events, selection memory, history, the host list, placement, and model sync |

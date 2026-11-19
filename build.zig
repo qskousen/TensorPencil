@@ -37,6 +37,9 @@ pub fn build(b: *std.Build) !void {
     // a promise; a missing code path is a fact. `-Dprivacy=false` puts the
     // dumps back for a debugging build of chat-probe.
     const privacy = b.option(bool, "privacy", "Compile the prompt/reply debug dumps out of the engine layer (default true)") orelse true;
+    // `serve/log.zig`'s compile-time refusal of `{any}` and of raw byte strings
+    // in tp-serve's log lines. `-Dprivacy-audit=false` is for a debugging build.
+    const privacy_audit = b.option(bool, "privacy-audit", "Refuse {any} and raw byte strings in tp-serve's log lines at compile time (default true)") orelse true;
     // Where the real-model tests and device commands look for checkpoints.
     const model_root = b.option([]const u8, "model-root", "Root of the diffusion model folders (checkpoints/, vae/, text_encoders/, ...)") orelse "/mnt/watch/models/diffusion";
     const test_filter = b.option([]const u8, "test-filter", "Only run tests whose name matches this substring");
@@ -373,6 +376,12 @@ pub fn build(b: *std.Build) !void {
     exe.root_module.addImport("version", version_mod);
     llm_exe.root_module.addImport("version", version_mod);
 
+    // Its own options module, so flipping an engine option does not rebuild the
+    // protocol layer. `src_dir` is for privacy_test.zig's scan of the log sites;
+    // the serve test run's cwd is set to match below.
+    const serve_opts = b.addOptions();
+    serve_opts.addOption(bool, "privacy_audit", privacy_audit);
+    serve_opts.addOptionPathUntracked("src_dir", b.path("src"));
     const serve_mod = b.createModule(.{
         .root_source_file = b.path("src/serve/serve.zig"),
         .target = target,
@@ -381,6 +390,7 @@ pub fn build(b: *std.Build) !void {
             .{ .name = "tp_core", .module = core_mod },
             .{ .name = "TensorPencil", .module = mod },
             .{ .name = "version", .module = version_mod },
+            .{ .name = "serve_options", .module = serve_opts.createModule() },
         },
     });
 
@@ -818,6 +828,8 @@ pub fn build(b: *std.Build) !void {
             .test_runner = test_runner,
         }));
         if (root == exe.root_module) if (av_dlls) |l| l.findFrom(b, run, is_windows);
+        // `serve_options.src_dir` is relative to the build root.
+        if (root == serve_mod) run.setCwd(b.path("."));
         if (one_at_a_time > 1) run.step.max_rss = one_at_a_time;
         test_step.dependOn(&run.step);
     }

@@ -102,10 +102,10 @@ pub fn main(init: std.process.Init) !void {
     host.postRequest(.{ .hello = .{} });
     host.postRequest(.snapshot);
     if (system_scenario) return systemScenario(gpa, io, host, &cfg, out, timeout_s);
-    if (message) |m| host.postRequest(.{ .chat_submit = .{ .text = m } });
+    if (message) |m| host.postRequest(.{ .chat_submit = .{ .text = .of(m) } });
     if (image) |p| host.postRequest(.{ .img_enqueue = .{
         .client_ref = 1,
-        .prompt = p,
+        .prompt = .of(p),
         .width = @intCast(cfg.width),
         .height = @intCast(cfg.height),
         .steps = @intCast(cfg.steps),
@@ -228,7 +228,7 @@ fn pump(gpa: std.mem.Allocator, io: Io, host: *host_mod.Host, seen: *Seen, turn:
                 .transcript => |t| {
                     _ = seen.arena.reset(.free_all);
                     const a = seen.arena.allocator();
-                    seen.system = if (t.system) |sys| try a.dupe(u8, sys) else null;
+                    seen.system = if (t.system) |sys| try a.dupe(u8, sys.reveal()) else null;
                     // Re-decode into the kept arena so the messages outlive this frame.
                     const keep = try wire.decode(wire.Event, a, f.text);
                     seen.msgs = keep.transcript.messages;
@@ -253,7 +253,7 @@ fn pump(gpa: std.mem.Allocator, io: Io, host: *host_mod.Host, seen: *Seen, turn:
                     const a = seen.arena.allocator();
                     const ev = wire.decode(wire.Event, a, f.text) catch continue;
                     if (ev == .transcript) {
-                        seen.system = ev.transcript.system;
+                        seen.system = if (ev.transcript.system) |c| c.reveal() else null;
                         seen.msgs = ev.transcript.messages;
                     }
                 }
@@ -272,7 +272,8 @@ fn lastRecorded(msgs: []const wire.Message) ?[]const u8 {
     while (i > 0) {
         i -= 1;
         if (msgs[i].role != .assistant) continue;
-        return msgs[i].variants[msgs[i].cur].gen_system;
+        const g = msgs[i].variants[msgs[i].cur].gen_system orelse return null;
+        return g.reveal();
     }
     return null;
 }
@@ -303,21 +304,21 @@ fn systemScenario(gpa: std.mem.Allocator, io: Io, host: *host_mod.Host, cfg: *co
     try pump(gpa, io, host, &seen, false, timeout_s);
     ok = try expectSystem(out, "empty chat", "published", seen.system, "Prompt A.") and ok;
 
-    host.postRequest(.{ .chat_submit = .{ .text = "Say hi." } });
+    host.postRequest(.{ .chat_submit = .{ .text = .of("Say hi.") } });
     try pump(gpa, io, host, &seen, true, timeout_s);
     ok = try expectSystem(out, "first message", "reply", lastRecorded(seen.msgs), "Prompt A.") and ok;
 
     try postPrompt(gpa, host, cfg, "Prompt B.");
     try pump(gpa, io, host, &seen, false, timeout_s);
     ok = try expectSystem(out, "settings edit", "published", seen.system, "Prompt A.") and ok;
-    host.postRequest(.{ .chat_submit = .{ .text = "Again." } });
+    host.postRequest(.{ .chat_submit = .{ .text = .of("Again.") } });
     try pump(gpa, io, host, &seen, true, timeout_s);
     ok = try expectSystem(out, "settings edit", "reply", lastRecorded(seen.msgs), "Prompt A.") and ok;
 
-    host.postRequest(.{ .chat_set_system = .{ .prompt = "Prompt C." } });
+    host.postRequest(.{ .chat_set_system = .{ .prompt = .of("Prompt C.") } });
     try pump(gpa, io, host, &seen, false, timeout_s);
     ok = try expectSystem(out, "chat_set_system", "published", seen.system, "Prompt C.") and ok;
-    host.postRequest(.{ .chat_submit = .{ .text = "Once more." } });
+    host.postRequest(.{ .chat_submit = .{ .text = .of("Once more.") } });
     try pump(gpa, io, host, &seen, true, timeout_s);
     ok = try expectSystem(out, "chat_set_system", "reply", lastRecorded(seen.msgs), "Prompt C.") and ok;
 
@@ -329,14 +330,14 @@ fn systemScenario(gpa: std.mem.Allocator, io: Io, host: *host_mod.Host, cfg: *co
     host.postRequest(.chat_new);
     try pump(gpa, io, host, &seen, false, timeout_s);
     ok = try expectSystem(out, "new chat", "published", seen.system, "Prompt B.") and ok;
-    host.postRequest(.{ .chat_submit = .{ .text = "Hello." } });
+    host.postRequest(.{ .chat_submit = .{ .text = .of("Hello.") } });
     try pump(gpa, io, host, &seen, true, timeout_s);
     ok = try expectSystem(out, "new chat", "reply", lastRecorded(seen.msgs), "Prompt B.") and ok;
 
     host.postRequest(.{ .chat_adopt = .{ .messages = saved } });
     try pump(gpa, io, host, &seen, false, timeout_s);
     ok = try expectSystem(out, "reopen", "published", seen.system, "Prompt C.") and ok;
-    host.postRequest(.{ .chat_submit = .{ .text = "Back again." } });
+    host.postRequest(.{ .chat_submit = .{ .text = .of("Back again.") } });
     try pump(gpa, io, host, &seen, true, timeout_s);
     ok = try expectSystem(out, "reopen", "reply", lastRecorded(seen.msgs), "Prompt C.") and ok;
 

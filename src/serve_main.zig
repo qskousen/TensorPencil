@@ -76,7 +76,7 @@ const blob = @import("serve").blob;
 const host_mod = @import("engine").host;
 const serve_tls = @import("serve_tls");
 
-const log = std.log.scoped(.tp_serve);
+const log = @import("serve").log.scoped(.tp_serve);
 
 const Ctx = struct {
     gpa: std.mem.Allocator,
@@ -130,7 +130,7 @@ const Ctx = struct {
     /// own folders, so the empty request is the whole message).
     fn fileAdded(ctx: *anyopaque, path: []const u8) void {
         const self: *Ctx = @ptrCast(@alignCast(ctx));
-        log.info("received {s}", .{std.Io.Dir.path.basename(path)});
+        log.info("received {f}", .{log.safe(std.Io.Dir.path.basename(path))});
         self.host.postRequest(.{ .scan = .{} });
     }
 
@@ -201,7 +201,7 @@ const Ctx = struct {
     /// Whether this is the first reason to stop.
     fn beginStop(self: *Ctx, why: []const u8) bool {
         if (self.stop.swap(true, .acq_rel)) return false;
-        log.info("shutting down: {s}", .{why});
+        log.info("shutting down: {f}", .{log.safe(why)});
         self.wakeOut();
         return true;
     }
@@ -274,7 +274,7 @@ const RemoteArgs = struct {
 fn remoteSetup(gpa: std.mem.Allocator, arena: std.mem.Allocator, io: Io, environ: *const std.process.Environ.Map, cfg_path: ?[]const u8, ra: RemoteArgs, out: *Io.Writer) !*Remote {
     const dir = ra.state_dir orelse (config.Config.siblingPath(io, arena, environ, cfg_path, "serve") catch null) orelse return error.NoStateDir;
     const p = try pairing.Paths.init(arena, dir);
-    if (try pairing.ensureIdentity(gpa, io, dir, p, Io.Clock.real.now(io).toSeconds())) log.info("minted a certificate at {s}", .{p.cert});
+    if (try pairing.ensureIdentity(gpa, io, dir, p, Io.Clock.real.now(io).toSeconds())) log.info("minted a certificate at {f}", .{log.safe(p.cert)});
 
     const r = try gpa.create(Remote);
     errdefer gpa.destroy(r);
@@ -283,12 +283,12 @@ fn remoteSetup(gpa: std.mem.Allocator, arena: std.mem.Allocator, io: Io, environ
 
     if (!ra.new_token) if (pairing.readTokenHash(io, p)) |have| {
         r.auth = have;
-        log.info("token {s}: the pairing string was printed when it was minted; --new-token mints another", .{&link.fingerprint(have)});
+        log.info("token {f}: the pairing string was printed when it was minted; --new-token mints another", .{log.safe(&link.fingerprint(have))});
         return r;
     };
     const token = try pairing.newToken(io, p);
     r.auth = link.hashSecret(token);
-    log.info("token {s}: minted, and in the pairing string below", .{&link.fingerprint(r.auth)});
+    log.info("token {f}: minted, and in the pairing string below", .{log.safe(&link.fingerprint(r.auth))});
     const host = ra.pair_host orelse try hostName(arena);
     // One write: stderr logging from other threads must not land inside the
     // line a user is about to copy.
@@ -410,7 +410,7 @@ pub fn main(init: std.process.Init) !void {
                 log.warn("no incoming folder ({t}); this host takes no model files", .{err});
                 break :blk null;
             };
-            if (store != null) log.info("incoming models: {s}", .{dir});
+            if (store != null) log.info("incoming models: {f}", .{log.safe(dir)});
         }
     }
     defer if (store) |*s| s.deinit();

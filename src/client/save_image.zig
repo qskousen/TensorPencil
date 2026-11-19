@@ -18,8 +18,8 @@ pub fn paramsAlloc(gpa: std.mem.Allocator, info: *const wire.ImageInfo, w: usize
     info.params.applyTo(&opts, &steer_scratch);
     const base = try tp.pipeline.buildA1111Params(
         gpa,
-        info.prompt,
-        info.negative,
+        info.prompt.reveal(),
+        info.negative.reveal(),
         info.req_steps,
         info.req_cfg,
         info.req_seed,
@@ -244,8 +244,8 @@ pub fn parseA1111Params(text: []const u8) A1111Params {
 
 test "the parameters block names the request the way the engine's writer did" {
     const info: wire.ImageInfo = .{
-        .prompt = "a red cube",
-        .negative = "blur",
+        .prompt = .of("a red cube"),
+        .negative = .of("blur"),
         .req_steps = 12,
         .req_cfg = 3.5,
         .req_seed = 1234,
@@ -268,7 +268,7 @@ test "a saved PNG carries the parameters chunk and the pixels" {
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const info: wire.ImageInfo = .{ .prompt = "p", .req_seed = 9, .start_ns = 5, .req_steps = 1 };
+    const info: wire.ImageInfo = .{ .prompt = .of("p"), .req_seed = 9, .start_ns = 5, .req_steps = 1 };
     const rgba = [_]u8{ 10, 20, 30, 255, 40, 50, 60, 255 };
     const path = try saveIn(std.testing.allocator, io, tmp.dir, "out", &info, &rgba, 2, 1);
     defer std.testing.allocator.free(path);
@@ -281,7 +281,7 @@ test "a saved PNG carries the parameters chunk and the pixels" {
 
 test "a saved PNG keeps a render's alpha, and stays RGB when there is none" {
     const gpa = std.testing.allocator;
-    const info: wire.ImageInfo = .{ .prompt = "p", .req_seed = 9, .start_ns = 5, .req_steps = 1 };
+    const info: wire.ImageInfo = .{ .prompt = .of("p"), .req_seed = 9, .start_ns = 5, .req_steps = 1 };
     for ([_][8]u8{ .{ 10, 20, 30, 255, 40, 50, 60, 128 }, .{ 10, 20, 30, 255, 40, 50, 60, 255 } }) |rgba| {
         const png = try encodeAlloc(gpa, &info, &rgba, 2, 1);
         defer gpa.free(png);
@@ -488,7 +488,7 @@ test "the block names the build that wrote it, before the Civitai hashes" {
     try std.testing.expectEqual(@as(?u64, 3), parseA1111Params(out).seed);
 
     // The GUI's saver fills it in from its own build.
-    const info: wire.ImageInfo = .{ .prompt = "p", .req_steps = 1 };
+    const info: wire.ImageInfo = .{ .prompt = .of("p"), .req_steps = 1 };
     const p = try paramsAlloc(gpa, &info, 8, 8);
     defer gpa.free(p);
     const want = try gpa.print(", Version: TensorPencil {s}", .{@import("serve").version});

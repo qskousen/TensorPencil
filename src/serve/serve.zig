@@ -4,6 +4,8 @@
 //! sampler vocabulary and on TensorPencil for the pipeline's, and on nothing
 //! above it; the tls dependency is only linked where a remote link needs it.
 pub const wire = @import("wire.zig");
+pub const Content = wire.Content;
+pub const log = @import("log.zig");
 pub const turn_stats = @import("turn_stats.zig");
 pub const x509 = @import("x509.zig");
 pub const ws = @import("ws.zig");
@@ -27,6 +29,8 @@ pub fn printVersion(io: @import("std").Io, name: []const u8) !void {
 
 test {
     _ = blob;
+    _ = @import("content.zig");
+    _ = log;
     _ = @import("privacy_test.zig");
     _ = wire;
     _ = turn_stats;

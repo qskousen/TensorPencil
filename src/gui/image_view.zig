@@ -1715,8 +1715,8 @@ fn renderActModal() void {
             g_m.act_path.set("");
             g_m.act_err.set("");
             g_post(.{ .act_derive = .{
-                .set_a = std.mem.sliceTo(&g_act_set_a, 0),
-                .set_b = std.mem.sliceTo(&g_act_set_b, 0),
+                .set_a = .of(std.mem.sliceTo(&g_act_set_a, 0)),
+                .set_b = .of(std.mem.sliceTo(&g_act_set_b, 0)),
                 .name = std.mem.sliceTo(&g_act_name, 0),
                 .size = @intCast(parseNum(&g_act_size, 256)),
                 .steps = @intCast(parseNum(&g_act_steps, 8)),
@@ -1992,8 +1992,8 @@ fn generate(cfg: *const config.Config) void {
     // Random: the host draws a fresh distinct seed each (0). Fixed: the entered
     // seed, advanced per image so a batch still varies.
     const recipe: wire.ImageRequest = .{
-        .prompt = prompt,
-        .negative = neg,
+        .prompt = .of(prompt),
+        .negative = .of(neg),
         .width = @intCast(dims.w),
         .height = @intCast(dims.h),
         .steps = @intCast(steps),
@@ -2266,8 +2266,8 @@ pub fn loadFrom(im: *const Image) void {
         if (loadFromFile(path)) return;
     };
 
-    setBuf(&prompt_buf, info.prompt);
-    setBuf(&negative_buf, info.negative);
+    setBuf(&prompt_buf, info.prompt.reveal());
+    setBuf(&negative_buf, info.negative.reveal());
     setDims(info.req_width, info.req_height);
     setFmt(&steps_buf, "{d}", .{info.req_steps});
     setFmt(&cfg_buf, "{d:.1}", .{info.req_cfg});

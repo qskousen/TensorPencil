@@ -15,6 +15,7 @@ const pipeline = @import("TensorPencil").pipeline;
 const models = @import("TensorPencil").models;
 
 pub const turn_stats = @import("turn_stats.zig");
+pub const Content = @import("content.zig").Content;
 pub const TurnStats = turn_stats.TurnStats;
 
 /// Bumped when a change is not additive. `hello` refuses a mismatch by name.
@@ -223,7 +224,7 @@ pub const LoraSpec = struct {
 /// One take of a message. Assistant messages accumulate variants as the user
 /// regenerates; user messages always have exactly one.
 pub const Variant = struct {
-    text: []const u8 = "",
+    text: Content = .{},
     /// The prompt this take was generated from already had the reasoning block
     /// OPEN, so the text starts inside the thought and only emits the close.
     thought_primed: bool = false,
@@ -234,7 +235,7 @@ pub const Variant = struct {
     gen_model: []const u8 = "",
     /// The system prompt it was generated under, as the user set it ("" when none
     /// was sent); null is not recorded.
-    gen_system: ?[]const u8 = null,
+    gen_system: ?Content = null,
     stats: TurnStats = .{},
     /// Images this take asked for, in emission order.
     images: []const ImageId = &.{},
@@ -254,8 +255,8 @@ pub const ImageRequest = struct {
     /// Echoed back on the first `img` event, so the client can tie the id the
     /// host minted to the row it already drew.
     client_ref: u64 = 0,
-    prompt: []const u8 = "",
-    negative: []const u8 = "",
+    prompt: Content = .{},
+    negative: Content = .{},
     width: u32 = 1024,
     height: u32 = 1024,
     steps: u32 = 20,
@@ -298,15 +299,15 @@ pub const Request = union(enum) {
     /// duration, which is seconds: an explicit, one-off action.
     act_derive: struct {
         /// Prompts separated by ';'.
-        set_a: []const u8 = "",
-        set_b: []const u8 = "",
+        set_a: Content = .{},
+        set_b: Content = .{},
         /// File stem; the host picks the folder and adds `.actd`.
         name: []const u8 = "",
         size: u32 = 256,
         steps: u32 = 8,
     },
 
-    chat_submit: struct { text: []const u8 = "" },
+    chat_submit: struct { text: Content = .{} },
     chat_regenerate,
     chat_cancel,
     chat_pause: struct { paused: bool = false },
@@ -315,7 +316,7 @@ pub const Request = union(enum) {
     chat_adopt: struct { messages: []const Message = &.{} },
     /// Run the open conversation under this system prompt from its next message
     /// on. The setting, the default for new conversations, is untouched.
-    chat_set_system: struct { prompt: []const u8 = "" },
+    chat_set_system: struct { prompt: Content = .{} },
     chat_select_variant: struct { msg: u32 = 0, variant: u32 = 0 },
     /// Attach an image the host already holds (a render) to the next message.
     chat_remove_attachment: struct { index: u32 = 0 },
@@ -329,7 +330,7 @@ pub const Request = union(enum) {
     /// Text for the model to read at the next turn boundary, as its own
     /// message. The client sends it: only the client knows what became of a
     /// render it placed on some other host.
-    chat_note: struct { text: []const u8 = "" },
+    chat_note: struct { text: Content = .{} },
 
     /// Run one prompt on the chat host's LLM, apart from the conversation: the
     /// transcript and its KV are untouched. Queued behind chat turns; answered
@@ -366,8 +367,8 @@ pub const Effort = enum { low, medium, high };
 /// `llm_complete`'s request. `ref` is the client's own, echoed back.
 pub const Complete = struct {
     ref: u64 = 0,
-    system: []const u8 = "",
-    user: []const u8 = "",
+    system: Content = .{},
+    user: Content = .{},
     think: bool = false,
     effort: Effort = .high,
     /// The sampling seed; the host's sampling settings otherwise.
@@ -437,8 +438,8 @@ pub const ImageInfo = struct {
     req_steps: u32 = 0,
     req_cfg: f32 = 1.0,
     req_seed: u64 = 0,
-    prompt: []const u8 = "",
-    negative: []const u8 = "",
+    prompt: Content = .{},
+    negative: Content = .{},
     params: RenderParams = .{},
     from_studio: bool = false,
     /// Error name, "" while it has not failed.
@@ -524,8 +525,8 @@ pub const Event = union(enum) {
     /// regenerate adding a variant) and in a snapshot; text then streams by `delta`.
     /// `system` is the system prompt the conversation's next message runs under;
     /// null from a host that predates it.
-    transcript: struct { messages: []const Message = &.{}, system: ?[]const u8 = null },
-    delta: struct { msg: u32 = 0, variant: u32 = 0, text: []const u8 = "" },
+    transcript: struct { messages: []const Message = &.{}, system: ?Content = null },
+    delta: struct { msg: u32 = 0, variant: u32 = 0, text: Content = .{} },
     stats: struct { msg: u32 = 0, variant: u32 = 0, stats: TurnStats = .{} },
     turn_end: struct { msg: u32 = 0, variant: u32 = 0 },
     /// The tool calls a finished reply made, and again in a snapshot, since the
@@ -535,7 +536,7 @@ pub const Event = union(enum) {
     /// One `llm_complete` finished: `text` is the answer with any thought
     /// removed, or `err` names why there is none (`Stopped`, `ThoughtUnfinished`,
     /// a load or device error). Sent once, to whoever is attached.
-    llm_completion: struct { ref: u64 = 0, text: []const u8 = "", err: []const u8 = "" },
+    llm_completion: struct { ref: u64 = 0, text: Content = .{}, err: []const u8 = "" },
     ctx: struct { tokens: u64 = 0, kv_bytes: u64 = 0 },
     /// The whole unified image list, in creation order (snapshot).
     queue: struct { images: []const ImageInfo = &.{} },
@@ -637,17 +638,17 @@ test "a populated transcript round-trips with its nested slices" {
     defer arena.deinit();
     const a = arena.allocator();
     const v: Event = .{ .transcript = .{ .messages = &.{
-        .{ .role = .user, .variants = &.{.{ .text = "hi 日本語" }}, .attachments = &.{ 7, 8 } },
+        .{ .role = .user, .variants = &.{.{ .text = .of("hi 日本語") }}, .attachments = &.{ 7, 8 } },
         .{ .role = .assistant, .cur = 1, .variants = &.{
-            .{ .text = "a" },
-            .{ .text = "b", .thought_primed = true, .reason_open = "<think>", .reason_close = "</think>", .images = &.{42}, .stats = .{ .gen_tokens = 3, .decode_ns = 1_000_000_000, .decode_tokens = 3 } },
+            .{ .text = .of("a") },
+            .{ .text = .of("b"), .thought_primed = true, .reason_open = "<think>", .reason_close = "</think>", .images = &.{42}, .stats = .{ .gen_tokens = 3, .decode_ns = 1_000_000_000, .decode_tokens = 3 } },
         } },
     } } };
     const bytes = try encodeAlloc(a, v);
     const back = try decode(Event, a, bytes);
     const msgs = back.transcript.messages;
     try testing.expectEqual(@as(usize, 2), msgs.len);
-    try testing.expectEqualStrings("hi 日本語", msgs[0].variants[0].text);
+    try testing.expectEqualStrings("hi 日本語", msgs[0].variants[0].text.reveal());
     try testing.expectEqualSlices(ImageId, &.{ 7, 8 }, msgs[0].attachments);
     try testing.expectEqual(@as(u32, 1), msgs[1].cur);
     try testing.expectEqualStrings("</think>", msgs[1].variants[1].reason_close);
@@ -661,8 +662,8 @@ test "a completion request round-trips with every field set" {
     const a = arena.allocator();
     const req: Request = .{ .llm_complete = .{
         .ref = 1 << 40,
-        .system = "write prompts",
-        .user = "adventurer returning home",
+        .system = .of("write prompts"),
+        .user = .of("adventurer returning home"),
         .think = true,
         .effort = .low,
         .seed = 7,
@@ -671,8 +672,8 @@ test "a completion request round-trips with every field set" {
     const back = try decode(Request, a, try encodeAlloc(a, req));
     const c = back.llm_complete;
     try testing.expectEqual(@as(u64, 1 << 40), c.ref);
-    try testing.expectEqualStrings("write prompts", c.system);
-    try testing.expectEqualStrings("adventurer returning home", c.user);
+    try testing.expectEqualStrings("write prompts", c.system.reveal());
+    try testing.expectEqualStrings("adventurer returning home", c.user.reveal());
     try testing.expect(c.think);
     try testing.expectEqual(Effort.low, c.effort);
     try testing.expectEqual(@as(u64, 7), c.seed);
@@ -684,7 +685,7 @@ test "unknown fields are ignored and missing fields take their defaults" {
     defer arena.deinit();
     const a = arena.allocator();
     const req = try decode(Request, a, "{\"chat_submit\":{\"text\":\"x\",\"later_field\":true}}");
-    try testing.expectEqualStrings("x", req.chat_submit.text);
+    try testing.expectEqualStrings("x", req.chat_submit.text.reveal());
     const ev = try decode(Event, a, "{\"img\":{\"id\":9}}");
     try testing.expectEqual(@as(ImageId, 9), ev.img.id);
     try testing.expectEqual(ImageStatus.pending, ev.img.status);

@@ -588,8 +588,8 @@ pub const Hosts = struct {
             .params = im.info.params,
             .from_studio = im.info.from_studio,
         };
-        req.prompt = a.dupe(u8, req.prompt) catch return;
-        req.negative = a.dupe(u8, req.negative) catch return;
+        req.prompt = .of(a.dupe(u8, req.prompt.reveal()) catch return);
+        req.negative = .of(a.dupe(u8, req.negative.reveal()) catch return);
         const loras = a.alloc(wire.LoraSpec, req.loras.len) catch return;
         for (req.loras, loras) |src, *dst| dst.* = .{
             .path = a.dupe(u8, src.path) catch "",
@@ -1129,7 +1129,7 @@ pub const Hosts = struct {
             to.post(if (msgs.len > 0) .{ .chat_adopt = .{ .messages = msgs } } else .chat_new);
             // An adopt reopens under the last recorded prompt; a change applied
             // since, and not yet used by a reply, travels on its own.
-            if (msgs.len > 0) if (from.mirror.conv_system) |sys| to.post(.{ .chat_set_system = .{ .prompt = sys } });
+            if (msgs.len > 0) if (from.mirror.conv_system) |sys| to.post(.{ .chat_set_system = .{ .prompt = .of(sys) } });
         } else |_| {}
         from.post(.chat_cancel);
         from.post(.chat_new);
@@ -1466,8 +1466,8 @@ pub const Hosts = struct {
         }
 
         fn free(self: *Asked, gpa: std.mem.Allocator) void {
-            gpa.free(self.req.prompt);
-            gpa.free(self.req.negative);
+            gpa.free(self.req.prompt.reveal());
+            gpa.free(self.req.negative.reveal());
             for (self.req.loras) |l| {
                 gpa.free(l.path);
                 gpa.free(l.schedule);
@@ -1506,14 +1506,14 @@ pub const Hosts = struct {
         self.next_ref += 1;
         var owned = req;
         owned.client_ref = client_ref_base | self.next_ref;
-        owned.prompt = self.gpa.dupe(u8, req.prompt) catch return 0;
-        owned.negative = self.gpa.dupe(u8, req.negative) catch {
-            self.gpa.free(owned.prompt);
+        owned.prompt = .of(self.gpa.dupe(u8, req.prompt.reveal()) catch return 0);
+        owned.negative = .of(self.gpa.dupe(u8, req.negative.reveal()) catch {
+            self.gpa.free(owned.prompt.reveal());
             return 0;
-        };
+        });
         const loras = self.gpa.alloc(wire.LoraSpec, req.loras.len) catch {
-            self.gpa.free(owned.prompt);
-            self.gpa.free(owned.negative);
+            self.gpa.free(owned.prompt.reveal());
+            self.gpa.free(owned.negative.reveal());
             return 0;
         };
         for (req.loras, loras) |src, *dst| {
@@ -1596,7 +1596,7 @@ pub const Hosts = struct {
             var buf: [220]u8 = undefined;
             const text = outcomeText(&buf, im) orelse continue;
             a.outcome_told = true;
-            to.post(.{ .chat_note = .{ .text = text } });
+            to.post(.{ .chat_note = .{ .text = .of(text) } });
         }
     }
 
@@ -1664,8 +1664,8 @@ pub const Hosts = struct {
         a.sent_reconnects = chat.reconnects;
         chat.post(.{ .llm_complete = .{
             .ref = a.ref,
-            .system = j.system,
-            .user = j.idea,
+            .system = .of(j.system),
+            .user = .of(j.idea),
             .think = j.think,
             .effort = j.effort,
             .seed = j.seed,
@@ -1867,7 +1867,7 @@ pub const Hosts = struct {
                 self.askedOf(prompt_ref).?.batch = batch;
             }
             var req = e.recipe;
-            req.prompt = e.idea;
+            req.prompt = .of(e.idea);
             if (req.seed != 0) req.seed +%= i;
             const ref = self.remember(req);
             const a = self.askedOf(ref) orelse {
@@ -1909,20 +1909,20 @@ pub const Hosts = struct {
         job.system = gpa.dupe(u8, e.system) catch return null;
         job.idea = gpa.dupe(u8, e.idea) catch return null;
         const ref = self.mintRef();
-        var a: Asked = .{ .ref = ref, .req = .{ .client_ref = ref, .prompt = "", .negative = "" }, .kind = .prompt, .job = job };
-        a.req.prompt = gpa.dupe(u8, "") catch return null;
-        a.req.negative = gpa.dupe(u8, "") catch {
-            gpa.free(a.req.prompt);
+        var a: Asked = .{ .ref = ref, .req = .{ .client_ref = ref }, .kind = .prompt, .job = job };
+        a.req.prompt = .of(gpa.dupe(u8, "") catch return null);
+        a.req.negative = .of(gpa.dupe(u8, "") catch {
+            gpa.free(a.req.prompt.reveal());
             return null;
-        };
+        });
         a.req.loras = gpa.alloc(wire.LoraSpec, 0) catch {
-            gpa.free(a.req.prompt);
-            gpa.free(a.req.negative);
+            gpa.free(a.req.prompt.reveal());
+            gpa.free(a.req.negative.reveal());
             return null;
         };
         self.asked.append(gpa, a) catch {
-            gpa.free(a.req.prompt);
-            gpa.free(a.req.negative);
+            gpa.free(a.req.prompt.reveal());
+            gpa.free(a.req.negative.reveal());
             gpa.free(a.req.loras);
             return null;
         };
@@ -1980,8 +1980,8 @@ pub const Hosts = struct {
                     continue;
                 }
                 if (joined) |j| if (self.gpa.dupe(u8, j)) |owned| {
-                    self.gpa.free(a.req.prompt);
-                    a.req.prompt = owned;
+                    self.gpa.free(a.req.prompt.reveal());
+                    a.req.prompt = .of(owned);
                     a.prompt_ref = 0;
                     k += 1;
                     continue;
@@ -2496,23 +2496,23 @@ test "the queue is pulled from as hosts free up, and an unplaceable job does not
     const a = h.local();
 
     for ([_][]const u8{ "one", "two", "three" }) |p| {
-        _ = h.remember(.{ .prompt = p, .width = 512, .height = 512, .steps = 8 });
+        _ = h.remember(.{ .prompt = .of(p), .width = 512, .height = 512, .steps = 8 });
     }
     var buf: [16]*const Hosts.Asked = undefined;
     h.dispatch(&cfg);
     try testing.expectEqual(@as(usize, 3), h.waiting(&buf).len);
-    try testing.expectEqualStrings("one", h.waiting(&buf)[0].req.prompt);
+    try testing.expectEqualStrings("one", h.waiting(&buf)[0].req.prompt.reveal());
 
     // A waiting job carries a client id, so the rail can name it; cancelling
     // one takes it out of the queue and leaves the rest in order.
     try testing.expect(mirror.isQueueRef(h.waiting(&buf)[1].ref));
     h.post(&cfg, .{ .img_cancel = .{ .image = h.waiting(&buf)[1].ref } });
     try testing.expectEqual(@as(usize, 2), h.waiting(&buf).len);
-    try testing.expectEqualStrings("one", h.waiting(&buf)[0].req.prompt);
-    try testing.expectEqualStrings("three", h.waiting(&buf)[1].req.prompt);
+    try testing.expectEqualStrings("one", h.waiting(&buf)[0].req.prompt.reveal());
+    try testing.expectEqualStrings("three", h.waiting(&buf)[1].req.prompt.reveal());
 
     h.post(&cfg, .{ .img_move = .{ .image = h.waiting(&buf)[1].ref, .before = h.waiting(&buf)[0].ref } });
-    try testing.expectEqualStrings("three", h.waiting(&buf)[0].req.prompt);
+    try testing.expectEqualStrings("three", h.waiting(&buf)[0].req.prompt.reveal());
 
     var ra = fakeRemote();
     defer ra.outbox.deinit(testing.allocator);
@@ -2537,7 +2537,7 @@ test "the queue is pulled from as hosts free up, and an unplaceable job does not
     a.mirror.state.pending_images = 1;
     h.dispatch(&cfg);
     try testing.expectEqual(@as(usize, 2), h.waiting(&buf).len);
-    try testing.expectEqualStrings("three", h.waiting(&buf)[0].req.prompt);
+    try testing.expectEqualStrings("three", h.waiting(&buf)[0].req.prompt.reveal());
 
     // It frees up: it gets ONE job, and the other waits until the host lists
     // that one, however many passes run in between.
@@ -2546,12 +2546,12 @@ test "the queue is pulled from as hosts free up, and an unplaceable job does not
     h.dispatch(&cfg);
     h.dispatch(&cfg);
     try testing.expectEqual(@as(usize, 1), h.waiting(&buf).len);
-    try testing.expectEqualStrings("one", h.waiting(&buf)[0].req.prompt);
+    try testing.expectEqualStrings("one", h.waiting(&buf)[0].req.prompt.reveal());
     try testing.expectEqual(@as(usize, 1), ra.outbox.items.items.len);
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const sent = try sentRequest(&ra, arena.allocator(), 0);
-    try testing.expectEqualStrings("three", sent.img_enqueue.prompt);
+    try testing.expectEqualStrings("three", sent.img_enqueue.prompt.reveal());
     // The host lists it as done and idle: the next one goes.
     try feedEvent(a, .{ .img = .{ .id = 9, .client_ref = sent.img_enqueue.client_ref, .status = .done } });
     h.dispatch(&cfg);
@@ -2559,7 +2559,7 @@ test "the queue is pulled from as hosts free up, and an unplaceable job does not
     try testing.expectEqual(@as(usize, 2), ra.outbox.items.items.len);
 
     // Cancel-all empties this client's queue as well as the hosts'.
-    _ = h.remember(.{ .prompt = "four", .width = 512, .height = 512, .steps = 8 });
+    _ = h.remember(.{ .prompt = .of("four"), .width = 512, .height = 512, .steps = 8 });
     a.mirror.state.diff_busy = true;
     try testing.expectEqual(@as(usize, 1), h.waiting(&buf).len);
     h.post(&cfg, .img_cancel_all);
@@ -2585,7 +2585,7 @@ test "a render a host never lists again does not wedge that host's queue" {
     // Taken, failed there, and the row cleared away. The record stays (it is
     // what stops a re-parsed tool call being placed twice) but claims nothing,
     // or this host takes no further render for the life of the client.
-    _ = h.remember(.{ .prompt = "one", .width = 512, .height = 512, .steps = 8 });
+    _ = h.remember(.{ .prompt = .of("one"), .width = 512, .height = 512, .steps = 8 });
     h.dispatch(&cfg);
     const one = try sentRequest(&ra, arena.allocator(), 0);
     try feedEvent(a, .{ .img = .{ .id = 9, .client_ref = one.img_enqueue.client_ref, .status = .failed, .failure = "OutOfMemory" } });
@@ -2595,14 +2595,14 @@ test "a render a host never lists again does not wedge that host's queue" {
     // Handed over and NEVER listed, on a link that then drops: the enqueue may
     // not have arrived, so it goes back in the queue rather than being lost AND
     // counted against that host forever.
-    _ = h.remember(.{ .prompt = "two", .width = 512, .height = 512, .steps = 8 });
+    _ = h.remember(.{ .prompt = .of("two"), .width = 512, .height = 512, .steps = 8 });
     h.dispatch(&cfg);
     try testing.expectEqual(@as(usize, 0), h.waiting(&buf).len);
     try testing.expect(!h.hasRoom(a)); // outstanding there while the link is up
     a.mirror.linkDown();
     h.requeueUnlisted(a);
     try testing.expectEqual(@as(usize, 1), h.waiting(&buf).len);
-    try testing.expectEqualStrings("two", h.waiting(&buf)[0].req.prompt);
+    try testing.expectEqualStrings("two", h.waiting(&buf)[0].req.prompt.reveal());
     ready(a);
     try testing.expect(h.hasRoom(a));
 }
@@ -2644,8 +2644,8 @@ test "a job is held for a busy host that will finish sooner, and the next spread
     try setCatalog(a, &.{.{ .path = "/m/dream.safetensors", .size = 1, .mtime_ns = 1, .ckpt = .{ .family = .sd15, .contents = .{} } }});
     cfg.diffusion_model.set("/m/dream.safetensors");
 
-    _ = h.remember(.{ .prompt = "one", .width = 512, .height = 512, .steps = 20 });
-    _ = h.remember(.{ .prompt = "two", .width = 512, .height = 512, .steps = 20 });
+    _ = h.remember(.{ .prompt = .of("one"), .width = 512, .height = 512, .steps = 20 });
+    _ = h.remember(.{ .prompt = .of("two"), .width = 512, .height = 512, .steps = 20 });
     var buf: [16]*const Hosts.Asked = undefined;
     h.dispatch(&cfg);
     // "one" waits for A (2 s left plus 20 s beats B's 200 s); "two" would
@@ -2658,7 +2658,7 @@ test "a job is held for a busy host that will finish sooner, and the next spread
     try testing.expect(b.table.note(.{ .family = "sd15", .mpx = 0.262144, .steps = 20, .first_step_ns = s_ns, .last_step_ns = 39 * s_ns }));
     h.dispatch(&cfg);
     try testing.expectEqual(@as(usize, 1), h.waiting(&buf).len);
-    try testing.expectEqualStrings("one", h.waiting(&buf)[0].req.prompt);
+    try testing.expectEqualStrings("one", h.waiting(&buf)[0].req.prompt.reveal());
     try testing.expectEqual(@as(usize, 1), rb.outbox.items.items.len);
     // A frees: "one" goes there.
     a.mirror.state.diff_busy = false;
@@ -2680,8 +2680,8 @@ test "a render this client asked for is kept whole, and a failure names a host t
     // What the client asked for, LoRAs and all.
     const loras = [_]wire.LoraSpec{.{ .path = "/m/ink.safetensors", .strength = 0.7 }};
     const ref = h.remember(.{
-        .prompt = "a lighthouse",
-        .negative = "blurry",
+        .prompt = .of("a lighthouse"),
+        .negative = .of("blurry"),
         .width = 512,
         .height = 512,
         .steps = 8,
@@ -2690,8 +2690,8 @@ test "a render this client asked for is kept whole, and a failure names a host t
     });
     try testing.expect(ref != 0);
     const asked = h.askedOf(ref).?;
-    try testing.expectEqualStrings("a lighthouse", asked.req.prompt);
-    try testing.expectEqualStrings("blurry", asked.req.negative);
+    try testing.expectEqualStrings("a lighthouse", asked.req.prompt.reveal());
+    try testing.expectEqualStrings("blurry", asked.req.negative.reveal());
     try testing.expectEqualStrings("/m/ink.safetensors", asked.req.loras[0].path);
     try testing.expectEqual(@as(f32, 0.7), asked.req.loras[0].strength);
     try testing.expectEqual(ref, asked.req.client_ref);
@@ -2787,7 +2787,7 @@ test "a chat host met for the first time starts a new chat; a reconnect, a carri
     try testing.expect(sentIndex(&ra, ar, mark, .chat_new) == null);
     // A transcript to carry on replaces it instead.
     mark = ra.outbox.items.items.len;
-    const msgs = [_]wire.Message{.{ .role = .user, .variants = &.{.{ .text = "hello" }} }};
+    const msgs = [_]wire.Message{.{ .role = .user, .variants = &.{.{ .text = .of("hello") }} }};
     h.greet(a, &cfg, &msgs, true);
     try testing.expect(sentIndex(&ra, ar, mark, .chat_adopt) != null);
     try testing.expect(sentIndex(&ra, ar, mark, .chat_new) == null);
@@ -2856,8 +2856,8 @@ test "the same daemon coming back is told to stop what this client already put e
     ready(a);
     ready(b);
     var buf: [16]*const Hosts.Asked = undefined;
-    _ = h.remember(.{ .prompt = "moved", .width = 512, .height = 512, .steps = 8 });
-    _ = h.remember(.{ .prompt = "stays", .width = 512, .height = 512, .steps = 8 });
+    _ = h.remember(.{ .prompt = .of("moved"), .width = 512, .height = 512, .steps = 8 });
+    _ = h.remember(.{ .prompt = .of("stays"), .width = 512, .height = 512, .steps = 8 });
     // A is paused, so both go to B: the first is taken, the second waits.
     a.mirror.state.diff_paused = true;
     h.dispatch(&cfg);
@@ -2881,7 +2881,7 @@ test "the same daemon coming back is told to stop what this client already put e
     try testing.expectEqual(@as(usize, 1), ra.outbox.items.items.len);
     const replayed = try sentRequest(&ra, arena.allocator(), 0);
     try testing.expectEqual(first.img_enqueue.client_ref, replayed.img_enqueue.client_ref);
-    try testing.expectEqualStrings("moved", replayed.img_enqueue.prompt);
+    try testing.expectEqualStrings("moved", replayed.img_enqueue.prompt.reveal());
     // Same generation answers: the renders now elsewhere are cancelled there,
     // and nothing else is.
     const before = rb.outbox.items.items.len;
@@ -2984,8 +2984,8 @@ test "a restarted daemon holds none of what it was given, and neither does one t
         s.remote = null;
     };
     ready(b);
-    const done_ref = h.remember(.{ .prompt = "done", .width = 512, .height = 512, .steps = 8 });
-    const lost_ref = h.remember(.{ .prompt = "lost", .width = 512, .height = 512, .steps = 8 });
+    const done_ref = h.remember(.{ .prompt = .of("done"), .width = 512, .height = 512, .steps = 8 });
+    const lost_ref = h.remember(.{ .prompt = .of("lost"), .width = 512, .height = 512, .steps = 8 });
     for (h.asked.items) |*a| {
         a.waiting = false;
         a.at = b.id;
@@ -3137,8 +3137,8 @@ test "a render is cancelled where it is, and a row that only records a failure i
     ready(a);
 
     // One waiting here, one running there.
-    const ref = h.remember(.{ .prompt = "one", .width = 512, .height = 512, .steps = 8 });
-    _ = h.remember(.{ .prompt = "two", .width = 512, .height = 512, .steps = 8 });
+    const ref = h.remember(.{ .prompt = .of("one"), .width = 512, .height = 512, .steps = 8 });
+    _ = h.remember(.{ .prompt = .of("two"), .width = 512, .height = 512, .steps = 8 });
     try feedEvent(a, .{ .img = .{ .id = 5, .status = .generating } });
     var buf: [8]*const Hosts.Asked = undefined;
     try testing.expectEqual(@as(usize, 2), h.waiting(&buf).len);
@@ -3193,7 +3193,7 @@ test "trying a failed render again asks for it whole, as a job any host can take
     ready(a);
     // Asked for with a LoRA stack, taken by the host, and failed there.
     const loras = [_]wire.LoraSpec{.{ .path = "/m/ink.safetensors", .strength = 0.7 }};
-    const ref = h.remember(.{ .prompt = "a lighthouse", .negative = "blurry", .width = 512, .height = 512, .steps = 8, .seed = 99, .loras = &loras });
+    const ref = h.remember(.{ .prompt = .of("a lighthouse"), .negative = .of("blurry"), .width = 512, .height = 512, .steps = 8, .seed = 99, .loras = &loras });
     h.dispatch(&cfg);
     try feedEvent(a, .{ .img = .{ .id = 9, .client_ref = ref, .status = .failed, .failure = "OutOfMemory" } });
 
@@ -3204,20 +3204,20 @@ test "trying a failed render again asks for it whole, as a job any host can take
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const sent = (try sentRequest(&ra, arena.allocator(), before)).img_enqueue;
-    try testing.expectEqualStrings("a lighthouse", sent.prompt);
-    try testing.expectEqualStrings("blurry", sent.negative);
+    try testing.expectEqualStrings("a lighthouse", sent.prompt.reveal());
+    try testing.expectEqualStrings("blurry", sent.negative.reveal());
     try testing.expectEqualStrings("/m/ink.safetensors", sent.loras[0].path);
     try testing.expectEqual(@as(u64, 99), sent.seed);
     try testing.expect(sent.client_ref != ref);
 
     // One the model asked a host for has no request of ours behind it, so it is
     // rebuilt from what came back.
-    try feedEvent(a, .{ .img = .{ .id = 10, .status = .failed, .prompt = "a mug", .req_width = 256, .req_height = 256, .req_steps = 4, .req_seed = 7 } });
+    try feedEvent(a, .{ .img = .{ .id = 10, .status = .failed, .prompt = .of("a mug"), .req_width = 256, .req_height = 256, .req_steps = 4, .req_seed = 7 } });
     const asked_before = h.asked.items.len;
     h.retry(&cfg, 10);
     try testing.expectEqual(asked_before + 1, h.asked.items.len);
     const rebuilt = h.asked.items[h.asked.items.len - 1].req;
-    try testing.expectEqualStrings("a mug", rebuilt.prompt);
+    try testing.expectEqualStrings("a mug", rebuilt.prompt.reveal());
     try testing.expectEqual(@as(u32, 256), rebuilt.width);
     try testing.expectEqual(@as(u64, 7), rebuilt.seed);
     // An id nobody knows asks for nothing.
@@ -3250,7 +3250,7 @@ test "a render the model asks for is placed like any other and reported back to 
     a.mirror.state.diff_busy = true;
 
     try feedEvent(a, .{ .img_requested = .{ .calls = &.{
-        .{ .msg = 1, .variant = 0, .index = 0, .req = .{ .prompt = "a lighthouse", .width = 512, .height = 512, .steps = 8 } },
+        .{ .msg = 1, .variant = 0, .index = 0, .req = .{ .prompt = .of("a lighthouse"), .width = 512, .height = 512, .steps = 8 } },
     } } });
     h.pump(&cfg);
     try testing.expectEqual(@as(usize, 1), rb.outbox.items.items.len);
@@ -3258,14 +3258,14 @@ test "a render the model asks for is placed like any other and reported back to 
     // The host says it again after a reconnect, not knowing it was heard. The
     // same call is not placed twice.
     try feedEvent(a, .{ .img_requested = .{ .calls = &.{
-        .{ .msg = 1, .variant = 0, .index = 0, .req = .{ .prompt = "a lighthouse", .width = 512, .height = 512, .steps = 8 } },
+        .{ .msg = 1, .variant = 0, .index = 0, .req = .{ .prompt = .of("a lighthouse"), .width = 512, .height = 512, .steps = 8 } },
     } } });
     h.pump(&cfg);
     try testing.expectEqual(@as(usize, 1), rb.outbox.items.items.len);
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const sent = (try sentRequest(&rb, arena.allocator(), 0)).img_enqueue;
-    try testing.expectEqualStrings("a lighthouse", sent.prompt);
+    try testing.expectEqualStrings("a lighthouse", sent.prompt.reveal());
     try testing.expect(sent.client_ref != 0);
 
     // The rendering host mints the id; the conversation is told which image
@@ -3284,8 +3284,8 @@ test "a render the model asks for is placed like any other and reported back to 
     try feedEvent(b, .{ .img = .{ .id = 77, .client_ref = sent.client_ref, .status = .done, .width = 512, .height = 512, .req_seed = 5 } });
     h.pump(&cfg);
     const note = (try sentRequest(&ra, arena.allocator(), 1)).chat_note;
-    try testing.expect(std.mem.find(u8, note.text, "finished") != null);
-    try testing.expect(std.mem.find(u8, note.text, "512") != null);
+    try testing.expect(std.mem.find(u8, note.text.reveal(), "finished") != null);
+    try testing.expect(std.mem.find(u8, note.text.reveal(), "512") != null);
     // Once, however many passes run.
     h.pump(&cfg);
     try testing.expectEqual(@as(usize, 2), ra.outbox.items.items.len);
@@ -3306,9 +3306,9 @@ test "a reply's renders stay counted as unplaced until the transcript has an ima
 
     // Three in one breath, one host: it takes one and the rest wait here.
     try feedEvent(a, .{ .img_requested = .{ .calls = &.{
-        .{ .msg = 1, .variant = 0, .index = 0, .req = .{ .prompt = "one", .width = 512, .height = 512, .steps = 8 } },
-        .{ .msg = 1, .variant = 0, .index = 1, .req = .{ .prompt = "two", .width = 512, .height = 512, .steps = 8 } },
-        .{ .msg = 1, .variant = 0, .index = 2, .req = .{ .prompt = "three", .width = 512, .height = 512, .steps = 8 } },
+        .{ .msg = 1, .variant = 0, .index = 0, .req = .{ .prompt = .of("one"), .width = 512, .height = 512, .steps = 8 } },
+        .{ .msg = 1, .variant = 0, .index = 1, .req = .{ .prompt = .of("two"), .width = 512, .height = 512, .steps = 8 } },
+        .{ .msg = 1, .variant = 0, .index = 2, .req = .{ .prompt = .of("three"), .width = 512, .height = 512, .steps = 8 } },
     } } });
     h.pump(&cfg);
     // The card holds three slots: not one per image, one per call.
@@ -3347,7 +3347,7 @@ test "the model is not told a render failed while this client is still moving it
     ready(b);
     a.mirror.state.diff_busy = true;
     try feedEvent(a, .{ .img_requested = .{ .calls = &.{
-        .{ .msg = 1, .variant = 0, .req = .{ .prompt = "a mug", .width = 512, .height = 512, .steps = 8 } },
+        .{ .msg = 1, .variant = 0, .req = .{ .prompt = .of("a mug"), .width = 512, .height = 512, .steps = 8 } },
     } } });
     h.pump(&cfg);
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
@@ -3581,34 +3581,34 @@ test "an expanded batch waits until every prompt is written, then renders prefix
     // One prompt per image, both asked of the chat host at once; no render yet.
     const asks = try sentOf(&ra, ar, .llm_complete);
     try testing.expectEqual(@as(usize, 2), asks.len);
-    try testing.expectEqualStrings("write prompts", asks[0].llm_complete.system);
-    try testing.expectEqualStrings("adventurer returning home", asks[0].llm_complete.user);
+    try testing.expectEqualStrings("write prompts", asks[0].llm_complete.system.reveal());
+    try testing.expectEqualStrings("adventurer returning home", asks[0].llm_complete.user.reveal());
     try testing.expect(asks[0].llm_complete.ref != asks[1].llm_complete.ref);
     try testing.expect(asks[0].llm_complete.seed != asks[1].llm_complete.seed);
     try testing.expectEqual(@as(usize, 0), (try sentOf(&ra, ar, .img_enqueue)).len);
     var buf: [8]*const Hosts.Asked = undefined;
     const rows = h.waiting(&buf);
     try testing.expectEqual(@as(usize, 2), rows.len);
-    try testing.expectEqualStrings("adventurer returning home", rows[0].req.prompt);
+    try testing.expectEqualStrings("adventurer returning home", rows[0].req.prompt.reveal());
     try testing.expectEqual(Hosts.Wait.writing, h.waitReason(&cfg, rows[0]));
 
     // One answer: that render has its prompt, but its batch still waits.
-    try feedEvent(a, .{ .llm_completion = .{ .ref = asks[0].llm_complete.ref, .text = "Prompt: \"a knight at a gate\"" } });
+    try feedEvent(a, .{ .llm_completion = .{ .ref = asks[0].llm_complete.ref, .text = .of("Prompt: \"a knight at a gate\"") } });
     h.takeAnswers(a);
     h.dispatch(&cfg);
     try testing.expectEqual(@as(usize, 0), (try sentOf(&ra, ar, .img_enqueue)).len);
     try testing.expectEqual(Hosts.Wait.writing, h.waitReason(&cfg, h.waiting(&buf)[0]));
 
-    try feedEvent(a, .{ .llm_completion = .{ .ref = asks[1].llm_complete.ref, .text = "a lantern on a hill" } });
+    try feedEvent(a, .{ .llm_completion = .{ .ref = asks[1].llm_complete.ref, .text = .of("a lantern on a hill") } });
     h.takeAnswers(a);
     h.dispatch(&cfg);
     const sent = try sentOf(&ra, ar, .img_enqueue);
     try testing.expectEqual(@as(usize, 1), sent.len);
-    try testing.expectEqualStrings("oil painting\na knight at a gate\ngolden hour", sent[0].img_enqueue.prompt);
+    try testing.expectEqualStrings("oil painting\na knight at a gate\ngolden hour", sent[0].img_enqueue.prompt.reveal());
     try testing.expectEqual(@as(u64, 100), sent[0].img_enqueue.seed);
     const left = h.waiting(&buf);
     try testing.expectEqual(@as(usize, 1), left.len);
-    try testing.expectEqualStrings("oil painting\na lantern on a hill\ngolden hour", left[0].req.prompt);
+    try testing.expectEqualStrings("oil painting\na lantern on a hill\ngolden hour", left[0].req.prompt.reveal());
     try testing.expectEqual(@as(u64, 101), left[0].req.seed);
     try testing.expectEqual(@as(usize, 0), h.promptCount());
 }
@@ -3635,13 +3635,13 @@ test "a shared prompt is written once for the whole batch" {
     try testing.expect(h.expand(&cfg, e) != 0);
     const asks = try sentOf(&ra, arena.allocator(), .llm_complete);
     try testing.expectEqual(@as(usize, 1), asks.len);
-    try feedEvent(a, .{ .llm_completion = .{ .ref = asks[0].llm_complete.ref, .text = "a knight" } });
+    try feedEvent(a, .{ .llm_completion = .{ .ref = asks[0].llm_complete.ref, .text = .of("a knight") } });
     h.takeAnswers(a);
     var buf: [8]*const Hosts.Asked = undefined;
     const rows = h.waiting(&buf);
     try testing.expectEqual(@as(usize, 3), rows.len);
     for (rows, 0..) |r, i| {
-        try testing.expectEqualStrings("a knight", r.req.prompt);
+        try testing.expectEqualStrings("a knight", r.req.prompt.reveal());
         try testing.expectEqual(@as(u64, 100 + i), r.req.seed);
         try testing.expect(h.waitReason(&cfg, r) != .writing);
     }
@@ -3720,7 +3720,7 @@ test "a prompt that fails drops its renders and says why; a stopped one says not
     // An answer that is blank once cleaned is a failure too.
     _ = h.expand(&cfg, one);
     const third = (try sentOf(&ra, arena.allocator(), .llm_complete))[2].llm_complete.ref;
-    try feedEvent(a, .{ .llm_completion = .{ .ref = third, .text = "Prompt: \"\"" } });
+    try feedEvent(a, .{ .llm_completion = .{ .ref = third, .text = .of("Prompt: \"\"") } });
     h.takeAnswers(a);
     try testing.expectEqual(@as(usize, 0), h.waiting(&buf).len);
     const blank = h.takeNotice() orelse return error.TestExpectedNotice;
@@ -3773,13 +3773,13 @@ test "a prompt is asked again when its host has dropped since, or the chat has m
     const third = on_b[0].llm_complete.ref;
 
     // Answers to the abandoned asks change nothing; the live one lands.
-    try feedEvent(a, .{ .llm_completion = .{ .ref = first, .text = "stale one" } });
-    try feedEvent(a, .{ .llm_completion = .{ .ref = second, .text = "stale two" } });
+    try feedEvent(a, .{ .llm_completion = .{ .ref = first, .text = .of("stale one") } });
+    try feedEvent(a, .{ .llm_completion = .{ .ref = second, .text = .of("stale two") } });
     h.takeAnswers(a);
     try testing.expectEqual(Hosts.Wait.writing, h.waitReason(&cfg, h.waiting(&buf)[0]));
-    try feedEvent(b, .{ .llm_completion = .{ .ref = third, .text = "a knight" } });
+    try feedEvent(b, .{ .llm_completion = .{ .ref = third, .text = .of("a knight") } });
     h.takeAnswers(b);
-    try testing.expectEqualStrings("oil painting\na knight\ngolden hour", h.waiting(&buf)[0].req.prompt);
+    try testing.expectEqualStrings("oil painting\na knight\ngolden hour", h.waiting(&buf)[0].req.prompt.reveal());
 }
 
 test "a later batch's prompts wait behind the renders ahead of them on the chat host, and not on a host of their own" {
@@ -3803,7 +3803,7 @@ test "a later batch's prompts wait behind the renders ahead of them on the chat 
     one.count = 1;
     _ = h.expand(&cfg, one);
     const p1 = (try sentOf(&ra, ar, .llm_complete))[0].llm_complete.ref;
-    try feedEvent(a, .{ .llm_completion = .{ .ref = p1, .text = "a knight" } });
+    try feedEvent(a, .{ .llm_completion = .{ .ref = p1, .text = .of("a knight") } });
     h.takeAnswers(a);
     h.dispatch(&cfg);
     const sent = try sentOf(&ra, ar, .img_enqueue);
@@ -3842,7 +3842,7 @@ test "a later batch's prompts wait behind the renders ahead of them on the chat 
     ready(d);
     _ = h2.expand(&cfg, one);
     const q1 = (try sentOf(&rc, ar, .llm_complete))[0].llm_complete.ref;
-    try feedEvent(c, .{ .llm_completion = .{ .ref = q1, .text = "a lantern" } });
+    try feedEvent(c, .{ .llm_completion = .{ .ref = q1, .text = .of("a lantern") } });
     h2.takeAnswers(c);
     h2.dispatch(&cfg);
     try testing.expectEqual(@as(usize, 1), (try sentOf(&rd, ar, .img_enqueue)).len);

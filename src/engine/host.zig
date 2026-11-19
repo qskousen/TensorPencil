@@ -27,7 +27,7 @@ const scan = @import("scan.zig");
 const config = @import("shared").config;
 const catalog = @import("shared").catalog;
 
-const log = std.log.scoped(.host);
+const log = @import("serve").log.scoped(.host);
 
 pub const Frame = queue.Frame;
 pub const Queue = queue.Queue;
@@ -485,14 +485,14 @@ pub const Host = struct {
                 drv.applyMeterPolicy();
             },
             .chat_submit => |c| {
-                if (!drv.submit(c.text)) self.emitErr(.refused, "submit");
+                if (!drv.submit(c.text.reveal())) self.emitErr(.refused, "submit");
             },
             .chat_regenerate => drv.regenerate() catch |err| self.emitErr(.internal, @errorName(err)),
             .chat_cancel => drv.cancelLlm(),
             .chat_pause => |p| drv.setLlmPaused(p.paused),
             .chat_new => drv.newChat(),
             .chat_adopt => |a| self.adopt(a.messages),
-            .chat_set_system => |c| drv.setConversationSystem(c.prompt),
+            .chat_set_system => |c| drv.setConversationSystem(c.prompt.reveal()),
             .chat_select_variant => |sv| if (drv.uiSession()) |s| {
                 // The session's own API navigates the LAST message only.
                 if (@as(usize, sv.msg) + 1 == s.messages.items.len) drv.selectVariant(sv.variant);
@@ -512,7 +512,7 @@ pub const Host = struct {
             .chat_eject => drv.llm_eject_armed = true,
             .chat_image => |ci| self.recordImage(ci),
             .chat_note => |n| if (n.text.len > 0) {
-                drv.queueNote(self.gpa.dupe(u8, n.text) catch return);
+                drv.queueNote(self.gpa.dupe(u8, n.text.reveal()) catch return);
             },
             .llm_complete => |c| self.complete(c),
             .llm_complete_cancel => |c| drv.cancelCompletion(c.ref),
@@ -568,8 +568,8 @@ pub const Host = struct {
     /// do meanwhile, so it blocks rather than growing a second kind of queued job.
     fn complete(self: *Host, c: wire.Complete) void {
         if (c.max_tokens < 1 or c.max_tokens > limits.max_new_tokens) return self.emitErr(.bad_request, "max_tokens");
-        const system = self.gpa.dupe(u8, c.system) catch return self.emitErr(.internal, "OutOfMemory");
-        const user = self.gpa.dupe(u8, c.user) catch {
+        const system = self.gpa.dupe(u8, c.system.reveal()) catch return self.emitErr(.internal, "OutOfMemory");
+        const user = self.gpa.dupe(u8, c.user.reveal()) catch {
             self.gpa.free(system);
             return self.emitErr(.internal, "OutOfMemory");
         };
@@ -593,7 +593,7 @@ pub const Host = struct {
         const done = &self.drv.completions_done;
         while (done.items.len > 0) {
             const d = done.items[0];
-            if (!self.emitOk(.{ .llm_completion = .{ .ref = d.ref, .text = d.text, .err = d.err } })) return;
+            if (!self.emitOk(.{ .llm_completion = .{ .ref = d.ref, .text = .of(d.text), .err = d.err } })) return;
             var owned = done.orderedRemove(0);
             owned.deinit(self.gpa);
         }
@@ -616,7 +616,7 @@ pub const Host = struct {
         defer a_list.deinit(gpa);
         var b_list: std.ArrayList([]const u8) = .empty;
         defer b_list.deinit(gpa);
-        for ([_][]const u8{ dr.set_a, dr.set_b }, [_]*std.ArrayList([]const u8){ &a_list, &b_list }) |set, list| {
+        for ([_][]const u8{ dr.set_a.reveal(), dr.set_b.reveal() }, [_]*std.ArrayList([]const u8){ &a_list, &b_list }) |set, list| {
             var it = std.mem.splitScalar(u8, set, ';');
             while (it.next()) |raw| {
                 const p = std.mem.trim(u8, raw, " \t\r\n");
@@ -626,7 +626,7 @@ pub const Host = struct {
         if (a_list.items.len == 0 or b_list.items.len == 0) return self.actFailed("needs prompts on both sides");
 
         d.deriveActDirs(gpa, self.io, a_list.items, b_list.items, dr.size, dr.steps, path) catch |err| {
-            std.log.err("act-derive failed: {t}", .{err});
+            log.err("act-derive failed: {t}", .{err});
             var buf: [96]u8 = undefined;
             const text = std.mem.print(&buf, "{t}", .{err}) catch "failed";
             self.emit(.{ .act_derived = .{ .err = text } });
@@ -636,7 +636,7 @@ pub const Host = struct {
     }
 
     fn actFailed(self: *Host, text: []const u8) void {
-        std.log.err("act-derive: {s}", .{text});
+        log.err("act-derive: {f}", .{log.safe(text)});
         self.emit(.{ .act_derived = .{ .err = text } });
     }
 
@@ -657,7 +657,7 @@ pub const Host = struct {
         const gi = gpa.create(diffuser.GenImage) catch return self.emitErr(.internal, "OutOfMemory");
         gi.* = .{
             .client_ref = ir.client_ref,
-            .prompt = gpa.dupe(u8, ir.prompt) catch {
+            .prompt = gpa.dupe(u8, ir.prompt.reveal()) catch {
                 gpa.destroy(gi);
                 return self.emitErr(.internal, "OutOfMemory");
             },
@@ -671,7 +671,7 @@ pub const Host = struct {
             .from_studio = ir.from_studio,
             .req_seed = if (ir.seed == 0) d.nextSeed() else ir.seed,
         };
-        if (ir.negative.len > 0) gi.req_negative = gpa.dupe(u8, ir.negative) catch "";
+        if (ir.negative.len > 0) gi.req_negative = gpa.dupe(u8, ir.negative.reveal()) catch "";
         if (ir.loras.len > 0) {
             // Before `enqueue`, which only stamps an image with no snapshot of its own.
             d.setImageLoras(gi, specs[0..ir.loras.len]) catch {
@@ -711,7 +711,7 @@ pub const Host = struct {
             .variant = @intCast(c.variant),
             .index = @intCast(i),
             .req = .{
-                .prompt = c.prompt,
+                .prompt = .of(c.prompt),
                 .width = @intCast(c.width),
                 .height = @intCast(c.height),
                 .steps = @intCast(c.steps),
@@ -834,7 +834,7 @@ pub const Host = struct {
             for (wm.variants, 0..) |wv, i| {
                 if (i > 0) m.variants.append(gpa, .{}) catch break;
                 const v = &m.variants.items[m.variants.items.len - 1];
-                v.text.appendSlice(gpa, wv.text) catch {};
+                v.text.appendSlice(gpa, wv.text.reveal()) catch {};
                 v.thought_primed = wv.thought_primed;
                 // Already acted on: never re-dispatch a stored turn's tool calls.
                 v.images_scanned = true;
@@ -848,7 +848,7 @@ pub const Host = struct {
                     } else |_| {}
                 }
                 if (wv.gen_model.len > 0) v.gen_model = gpa.dupe(u8, wv.gen_model) catch "";
-                if (wv.gen_system) |g| v.gen_system = gpa.dupe(u8, g) catch null;
+                if (wv.gen_system) |g| v.gen_system = gpa.dupe(u8, g.reveal()) catch null;
                 v.images.appendSlice(gpa, wv.images) catch {};
             }
             m.cur = @min(wm.cur, m.variants.items.len - 1);
@@ -1058,7 +1058,7 @@ pub const Host = struct {
                 if (i >= self.tx_lens.items.len) continue;
                 const have = self.tx_lens.items[i];
                 if (v.text.items.len > have) {
-                    if (self.emitOk(.{ .delta = .{ .msg = @intCast(mi), .variant = @intCast(vi), .text = v.text.items[have..] } }))
+                    if (self.emitOk(.{ .delta = .{ .msg = @intCast(mi), .variant = @intCast(vi), .text = .of(v.text.items[have..]) } }))
                         self.tx_lens.items[i] = v.text.items.len;
                 }
                 if (!std.meta.eql(v.stats, self.tx_stats.items[i])) {
@@ -1087,12 +1087,12 @@ pub const Host = struct {
             const vs = a.alloc(wire.Variant, m.variants.items.len) catch return false;
             for (m.variants.items, vs) |*v, *wv| {
                 wv.* = .{
-                    .text = v.text.items,
+                    .text = .of(v.text.items),
                     .thought_primed = v.thought_primed,
                     .reason_open = v.reason_open,
                     .reason_close = v.reason_close,
                     .gen_model = v.gen_model,
-                    .gen_system = v.gen_system,
+                    .gen_system = .maybe(v.gen_system),
                     .stats = v.stats,
                     .images = v.images.items,
                 };
@@ -1109,7 +1109,7 @@ pub const Host = struct {
                 .attachments = att,
             };
         }
-        return self.emitOk(.{ .transcript = .{ .messages = out, .system = self.drv.convSystem() } });
+        return self.emitOk(.{ .transcript = .{ .messages = out, .system = .maybe(self.drv.convSystem()) } });
     }
 
     fn imageInfo(d: ?*diffuser.Diffuser, gi: *const diffuser.GenImage) wire.ImageInfo {
@@ -1127,8 +1127,8 @@ pub const Host = struct {
             .req_steps = @intCast(gi.req_steps),
             .req_cfg = gi.req_cfg,
             .req_seed = gi.req_seed,
-            .prompt = gi.prompt,
-            .negative = gi.req_negative,
+            .prompt = .of(gi.prompt),
+            .negative = .of(gi.req_negative),
             .params = gi.params orelse .{},
             .from_studio = gi.from_studio,
             .failure = if (gi.failure()) |e| @errorName(e) else "",
@@ -1393,22 +1393,19 @@ const TestHost = struct {
     }
 
     fn expectErr(h: *Host, req: wire.Request, code: wire.ErrCode, text: []const u8) !void {
-        const e = (try ask(h, req)) orelse {
-            std.debug.print("expected {t} '{s}', got no error\n", .{ code, text });
-            return error.TestExpectedError;
-        };
+        errdefer std.debug.print("expected {t} '{s}'\n", .{ code, text });
+        const e = (try ask(h, req)) orelse return error.TestExpectedError;
         defer h.gpa.free(e.text);
-        errdefer std.debug.print("expected {t} '{s}', got {t} '{s}'\n", .{ code, text, e.code, e.text });
+        errdefer std.debug.print("got {t} '{s}'\n", .{ e.code, e.text });
         try testing.expectEqual(code, e.code);
         try testing.expectEqualStrings(text, e.text);
     }
 
     fn expectOk(h: *Host, req: wire.Request) !void {
-        if (try ask(h, req)) |e| {
-            defer h.gpa.free(e.text);
-            std.debug.print("expected no error, got {t} '{s}'\n", .{ e.code, e.text });
-            return error.TestUnexpectedError;
-        }
+        const e = (try ask(h, req)) orelse return;
+        defer h.gpa.free(e.text);
+        errdefer std.debug.print("expected no error, got {t} '{s}'\n", .{ e.code, e.text });
+        return error.TestUnexpectedError;
     }
 
     fn pushSettings(h: *Host, cfg: *const config.Config) !void {
@@ -1434,16 +1431,54 @@ fn awaitCompletion(h: *Host, arena: std.mem.Allocator, ref: u64) !@FieldType(wir
     return error.TestNoCompletion;
 }
 
+test "the canary suite's strings reach no line the request handler logs" {
+    // `serve/privacy_test.zig` drives them through the protocol against a stub;
+    // this drives them through the real handler, short of a loaded model.
+    try TestHost.run(.{}, struct {
+        fn body(h: *Host) !void {
+            const taint = @import("serve").log.taint;
+            const c = taint.canary;
+            taint.watch(&taint.canaries);
+            defer taint.unwatch();
+            var arena = std.heap.ArenaAllocator.init(h.gpa);
+            defer arena.deinit();
+            h.postRequest(.{ .chat_set_system = .{ .prompt = .of(c ++ " be terse") } });
+            h.postRequest(.{ .chat_note = .{ .text = .of(c ++ " [image tool] done") } });
+            h.postRequest(.{ .chat_adopt = .{ .messages = &.{
+                .{ .role = .user, .variants = &.{.{ .text = .of(c ++ " draw a fox") }} },
+                .{ .role = .assistant, .variants = &.{.{ .text = .of(taint.reply_canary), .gen_system = .of(c) }} },
+            } } });
+            h.postRequest(.{ .chat_submit = .{ .text = .of(c ++ " again") } });
+            h.postRequest(.{ .img_enqueue = .{ .prompt = .of(c ++ " a fox"), .negative = .of(c ++ " blurry") } });
+            h.postRequest(.{ .img_enqueue = .{ .prompt = .of(c ++ " refused"), .steps = 0 } });
+            h.postRequest(.{ .llm_complete = .{ .ref = 3, .system = .of(c), .user = .of(c ++ " an idea") } });
+            _ = try awaitCompletion(h, arena.allocator(), 3);
+            h.postRequest(.snapshot);
+            h.runOnce();
+            // The events are where the text belongs; the log is not.
+            var saw = false;
+            for (try TestHost.events(h, arena.allocator())) |e| if (e == .transcript) {
+                saw = saw or std.mem.find(u8, e.transcript.messages[0].variants[0].text.reveal(), c) != null;
+            };
+            try testing.expect(saw);
+            try testing.expectEqual(@as(u32, 0), taint.hits());
+            // TEETH: this logger is the one the scan watches.
+            log.info("{f}", .{log.safe(c)});
+            try testing.expectEqual(@as(u32, 1), taint.hits());
+        }
+    }.body);
+}
+
 test "a completion with no LLM configured is answered at once, and a bad token cap is refused" {
     try TestHost.run(.{}, struct {
         fn body(h: *Host) !void {
             try TestHost.expectErr(h, .{ .llm_complete = .{ .ref = 1, .max_tokens = 0 } }, .bad_request, "max_tokens");
             var arena = std.heap.ArenaAllocator.init(h.gpa);
             defer arena.deinit();
-            h.postRequest(.{ .llm_complete = .{ .ref = 9, .system = "s", .user = "u" } });
+            h.postRequest(.{ .llm_complete = .{ .ref = 9, .system = .of("s"), .user = .of("u") } });
             const done = try awaitCompletion(h, arena.allocator(), 9);
             try testing.expectEqualStrings("NoModel", done.err);
-            try testing.expectEqualStrings("", done.text);
+            try testing.expectEqualStrings("", done.text.reveal());
             try testing.expectEqual(@as(usize, 0), h.drv.completionCount());
         }
     }.body);
@@ -1458,8 +1493,8 @@ test "completions queued for a model that fails to load each fail with the load'
             h.drv.llm_paused = true;
             var arena = std.heap.ArenaAllocator.init(h.gpa);
             defer arena.deinit();
-            h.postRequest(.{ .llm_complete = .{ .ref = 1, .user = "a" } });
-            h.postRequest(.{ .llm_complete = .{ .ref = 2, .user = "b" } });
+            h.postRequest(.{ .llm_complete = .{ .ref = 1, .user = .of("a") } });
+            h.postRequest(.{ .llm_complete = .{ .ref = 2, .user = .of("b") } });
             h.postRequest(.{ .llm_complete_cancel = .{ .ref = 2 } });
             const two = try awaitCompletion(h, arena.allocator(), 2);
             try testing.expectEqualStrings("Stopped", two.err);
@@ -1554,15 +1589,15 @@ test "a settings push out of range is refused by field and leaves the settings i
 test "a render request out of range is refused before the model is looked for" {
     try TestHost.run(.{}, struct {
         fn body(h: *Host) !void {
-            try TestHost.expectErr(h, .{ .img_enqueue = .{ .prompt = "x", .steps = 0 } }, .bad_request, "steps");
-            try TestHost.expectErr(h, .{ .img_enqueue = .{ .prompt = "x", .width = 1004 } }, .bad_request, "width");
-            try TestHost.expectErr(h, .{ .img_enqueue = .{ .prompt = "x", .height = 32 } }, .bad_request, "height");
-            try TestHost.expectErr(h, .{ .img_enqueue = .{ .prompt = "x", .width = 8192, .height = 8200 } }, .bad_request, "height");
-            try TestHost.expectErr(h, .{ .img_enqueue = .{ .prompt = "x", .cfg = std.math.nan(f32) } }, .bad_request, "cfg");
-            try TestHost.expectErr(h, .{ .img_enqueue = .{ .prompt = "x", .loras = &.{.{ .path = "" }} } }, .bad_request, "lora path");
-            try TestHost.expectErr(h, .{ .img_enqueue = .{ .prompt = "x", .loras = &.{.{ .path = "/l.safetensors", .strength = 50 }} } }, .bad_request, "lora strength");
+            try TestHost.expectErr(h, .{ .img_enqueue = .{ .prompt = .of("x"), .steps = 0 } }, .bad_request, "steps");
+            try TestHost.expectErr(h, .{ .img_enqueue = .{ .prompt = .of("x"), .width = 1004 } }, .bad_request, "width");
+            try TestHost.expectErr(h, .{ .img_enqueue = .{ .prompt = .of("x"), .height = 32 } }, .bad_request, "height");
+            try TestHost.expectErr(h, .{ .img_enqueue = .{ .prompt = .of("x"), .width = 8192, .height = 8200 } }, .bad_request, "height");
+            try TestHost.expectErr(h, .{ .img_enqueue = .{ .prompt = .of("x"), .cfg = std.math.nan(f32) } }, .bad_request, "cfg");
+            try TestHost.expectErr(h, .{ .img_enqueue = .{ .prompt = .of("x"), .loras = &.{.{ .path = "" }} } }, .bad_request, "lora path");
+            try TestHost.expectErr(h, .{ .img_enqueue = .{ .prompt = .of("x"), .loras = &.{.{ .path = "/l.safetensors", .strength = 50 }} } }, .bad_request, "lora strength");
             // The largest allowed canvas passes the bounds and meets the missing model.
-            try TestHost.expectErr(h, .{ .img_enqueue = .{ .prompt = "x", .width = 8192, .height = 8192, .steps = 500 } }, .no_model, "no image model");
+            try TestHost.expectErr(h, .{ .img_enqueue = .{ .prompt = .of("x"), .width = 8192, .height = 8192, .steps = 500 } }, .no_model, "no image model");
         }
     }.body);
 }
@@ -1570,7 +1605,7 @@ test "a render request out of range is refused before the model is looked for" {
 test "a remote host refuses a lora named by path" {
     try TestHost.run(.{ .folders = .{ .dirs = &.{}, .files = &.{} } }, struct {
         fn body(h: *Host) !void {
-            try TestHost.expectErr(h, .{ .img_enqueue = .{ .prompt = "x", .loras = &.{.{ .path = "/home/u/lora.safetensors" }} } }, .bad_request, "lora");
+            try TestHost.expectErr(h, .{ .img_enqueue = .{ .prompt = .of("x"), .loras = &.{.{ .path = "/home/u/lora.safetensors" }} } }, .bad_request, "lora");
         }
     }.body);
 }
@@ -1584,12 +1619,12 @@ test "a lora named by id resolves against the host's catalog, or is not found" {
             var id_buf: [catalog.id_text_len]u8 = undefined;
             const held = catalog.idText(scan.cat.find("/srv/models/lora.safetensors").?.id(), &id_buf);
             // Resolved: the request gets past the lora step to the missing model.
-            try TestHost.expectErr(h, .{ .img_enqueue = .{ .prompt = "x", .loras = &.{.{ .path = held }} } }, .no_model, "no image model");
+            try TestHost.expectErr(h, .{ .img_enqueue = .{ .prompt = .of("x"), .loras = &.{.{ .path = held }} } }, .no_model, "no image model");
             var other_buf: [catalog.id_text_len]u8 = undefined;
             const missing = catalog.idText(catalog.modelId("nope", 1, 0), &other_buf);
-            try TestHost.expectErr(h, .{ .img_enqueue = .{ .prompt = "x", .loras = &.{.{ .path = missing }} } }, .not_found, "lora");
+            try TestHost.expectErr(h, .{ .img_enqueue = .{ .prompt = .of("x"), .loras = &.{.{ .path = missing }} } }, .not_found, "lora");
             // A local host is the same disk: a plain path stands.
-            try TestHost.expectErr(h, .{ .img_enqueue = .{ .prompt = "x", .loras = &.{.{ .path = "/home/u/lora.safetensors" }} } }, .no_model, "no image model");
+            try TestHost.expectErr(h, .{ .img_enqueue = .{ .prompt = .of("x"), .loras = &.{.{ .path = "/home/u/lora.safetensors" }} } }, .no_model, "no image model");
         }
     }.body);
 }
@@ -1636,8 +1671,8 @@ test "an adopted transcript carries its attachment ids and sends them back" {
     try TestHost.run(.{}, struct {
         fn body(h: *Host) !void {
             try TestHost.expectOk(h, .{ .chat_adopt = .{ .messages = &.{
-                .{ .role = .user, .variants = &.{.{ .text = "look" }}, .attachments = &.{ 7, 8 } },
-                .{ .role = .assistant, .variants = &.{.{ .text = "ok" }} },
+                .{ .role = .user, .variants = &.{.{ .text = .of("look") }}, .attachments = &.{ 7, 8 } },
+                .{ .role = .assistant, .variants = &.{.{ .text = .of("ok") }} },
             } } });
             {
                 h.drv.carry_mu.lockUncancelable(h.io);
@@ -1673,10 +1708,10 @@ test "the image a tool call produced lands on the variant that asked, and a stal
     try TestHost.run(.{}, struct {
         fn body(h: *Host) !void {
             try TestHost.expectOk(h, .{ .chat_adopt = .{ .messages = &.{
-                .{ .role = .user, .variants = &.{.{ .text = "draw a fox" }} },
+                .{ .role = .user, .variants = &.{.{ .text = .of("draw a fox") }} },
                 .{ .role = .assistant, .cur = 1, .variants = &.{
-                    .{ .text = "how about this" },
-                    .{ .text = "<image>a red fox in snow</image>" },
+                    .{ .text = .of("how about this") },
+                    .{ .text = .of("<image>a red fox in snow</image>") },
                 } },
             } } });
             // Nothing the transcript has: no record, and no crash.
@@ -1723,8 +1758,8 @@ test "stamping a variant that was already sent sends the transcript again" {
     try TestHost.run(.{}, struct {
         fn body(h: *Host) !void {
             try TestHost.expectOk(h, .{ .chat_adopt = .{ .messages = &.{
-                .{ .role = .user, .variants = &.{.{ .text = "hi" }} },
-                .{ .role = .assistant, .variants = &.{.{ .text = "weighing it" }} },
+                .{ .role = .user, .variants = &.{.{ .text = .of("hi") }} },
+                .{ .role = .assistant, .variants = &.{.{ .text = .of("weighing it") }} },
             } } });
             var arena = std.heap.ArenaAllocator.init(h.gpa);
             defer arena.deinit();
@@ -1748,7 +1783,7 @@ test "stamping a variant that was already sent sends the transcript again" {
 test "a note for the model with nothing resident is dropped, not an error" {
     try TestHost.run(.{}, struct {
         fn body(h: *Host) !void {
-            try TestHost.expectOk(h, .{ .chat_note = .{ .text = "[image tool] failed: out of VRAM" } });
+            try TestHost.expectOk(h, .{ .chat_note = .{ .text = .of("[image tool] failed: out of VRAM") } });
             try TestHost.expectOk(h, .{ .chat_note = .{} });
             try testing.expect(h.drv.carry == null);
         }
@@ -1761,7 +1796,7 @@ test "a new chat or an adopt that arrives during a load lands when the load ends
             const d = &h.drv;
             d.loading.store(true, .release);
             try TestHost.expectOk(h, .{ .chat_adopt = .{ .messages = &.{
-                .{ .role = .user, .variants = &.{.{ .text = "hi" }} },
+                .{ .role = .user, .variants = &.{.{ .text = .of("hi") }} },
             } } });
             try testing.expect(d.carry == null);
             try testing.expect(d.pending_transcript != null and d.pending_transcript.? == .adopt);

@@ -192,6 +192,7 @@ fn freeInfo(gpa: std.mem.Allocator, i: *wire.ImageInfo) void {
 /// duplicated into `gpa`. A slice that cannot be copied comes back empty rather than
 /// borrowed. `freeDeep` releases the copy.
 fn dupeDeep(gpa: std.mem.Allocator, comptime T: type, v: T) T {
+    if (T == wire.Content) return .of(dupeDeep(gpa, []const u8, v.reveal()));
     switch (@typeInfo(T)) {
         .pointer => |p| {
             if (p.size != .slice) @compileError("dupeDeep: " ++ @typeName(T) ++ " is not a slice");
@@ -216,6 +217,7 @@ fn dupeDeep(gpa: std.mem.Allocator, comptime T: type, v: T) T {
 }
 
 fn freeDeep(gpa: std.mem.Allocator, comptime T: type, v: T) void {
+    if (T == wire.Content) return freeDeep(gpa, []const u8, v.reveal());
     switch (@typeInfo(T)) {
         .pointer => |p| {
             if (v.len == 0) return;
@@ -286,8 +288,8 @@ pub const Call = struct {
     req: wire.ImageRequest,
 
     pub fn deinit(self: *Call, gpa: std.mem.Allocator) void {
-        freeStr(gpa, self.req.prompt);
-        freeStr(gpa, self.req.negative);
+        freeStr(gpa, self.req.prompt.reveal());
+        freeStr(gpa, self.req.negative.reveal());
     }
 };
 
@@ -504,12 +506,12 @@ pub const Mirror = struct {
         for (self.messages.items, out) |*m, *wm| {
             const vs = try arena.alloc(wire.Variant, m.variants.items.len);
             for (m.variants.items, vs) |*v, *wv| wv.* = .{
-                .text = v.text.items,
+                .text = .of(v.text.items),
                 .thought_primed = v.thought_primed,
                 .reason_open = v.reason_open,
                 .reason_close = v.reason_close,
                 .gen_model = v.gen_model,
-                .gen_system = v.gen_system,
+                .gen_system = .maybe(v.gen_system),
                 .stats = v.stats,
                 .images = v.images.items,
             };
@@ -607,7 +609,7 @@ pub const Mirror = struct {
             .transcript => |t| {
                 for (self.messages.items) |*m| m.deinit(gpa);
                 self.messages.clearRetainingCapacity();
-                self.setConvSystem(t.system);
+                self.setConvSystem(if (t.system) |c| c.reveal() else null);
                 for (t.messages) |wm| {
                     var m: Message = .{ .role = wm.role, .synthetic = wm.synthetic, .cur = wm.cur };
                     for (wm.variants) |wv| {
@@ -615,11 +617,11 @@ pub const Mirror = struct {
                             .thought_primed = wv.thought_primed,
                             .stats = wv.stats,
                         };
-                        v.text.appendSlice(gpa, wv.text) catch {};
+                        v.text.appendSlice(gpa, wv.text.reveal()) catch {};
                         v.reason_open = @constCast(dupeStr(gpa, wv.reason_open));
                         v.reason_close = @constCast(dupeStr(gpa, wv.reason_close));
                         v.gen_model = @constCast(dupeStr(gpa, wv.gen_model));
-                        if (wv.gen_system) |g| v.gen_system = gpa.dupe(u8, g) catch null;
+                        if (wv.gen_system) |g| v.gen_system = gpa.dupe(u8, g.reveal()) catch null;
                         v.images.appendSlice(gpa, wv.images) catch {};
                         m.variants.append(gpa, v) catch {
                             v.deinit(gpa);
@@ -637,7 +639,7 @@ pub const Mirror = struct {
                 self.transcript_rev += 1;
             },
             .delta => |d| if (self.variantAt(d.msg, d.variant)) |v| {
-                v.text.appendSlice(gpa, d.text) catch {};
+                v.text.appendSlice(gpa, d.text.reveal()) catch {};
             },
             .stats => |s| if (self.variantAt(s.msg, s.variant)) |v| {
                 v.stats = s.stats;
@@ -693,8 +695,8 @@ pub const Mirror = struct {
             },
             .img_requested => |r| for (r.calls) |c| {
                 var owned = c.req;
-                owned.prompt = dupeStr(gpa, c.req.prompt);
-                owned.negative = dupeStr(gpa, c.req.negative);
+                owned.prompt = .of(dupeStr(gpa, c.req.prompt.reveal()));
+                owned.negative = .of(dupeStr(gpa, c.req.negative.reveal()));
                 // LoRAs are the rendering host's own defaults, not the model's.
                 owned.loras = &.{};
                 self.asked_for.append(gpa, .{ .msg = c.msg, .variant = c.variant, .index = c.index, .req = owned }) catch {
@@ -704,7 +706,7 @@ pub const Mirror = struct {
             },
             .llm_completion => |c| {
                 var done: Completed = .{ .ref = c.ref };
-                done.text = gpa.dupe(u8, c.text) catch return;
+                done.text = gpa.dupe(u8, c.text.reveal()) catch return;
                 done.err = gpa.dupe(u8, c.err) catch {
                     done.deinit(gpa);
                     return;
@@ -904,12 +906,12 @@ test "transcript, deltas and stats build the messages a view reads" {
     var m = Mirror.init(testing.allocator);
     defer m.deinit();
     try feed(&m, .{ .transcript = .{ .messages = &.{
-        .{ .role = .user, .variants = &.{.{ .text = "hi" }} },
-        .{ .role = .assistant, .variants = &.{ .{ .text = "a" }, .{ .text = "b", .reason_open = "<t>", .reason_close = "</t>" } }, .cur = 1 },
+        .{ .role = .user, .variants = &.{.{ .text = .of("hi") }} },
+        .{ .role = .assistant, .variants = &.{ .{ .text = .of("a") }, .{ .text = .of("b"), .reason_open = "<t>", .reason_close = "</t>" } }, .cur = 1 },
     } } });
     try testing.expectEqual(@as(usize, 2), m.messages.items.len);
-    try feed(&m, .{ .delta = .{ .msg = 1, .variant = 1, .text = "cd" } });
-    try feed(&m, .{ .delta = .{ .msg = 5, .variant = 0, .text = "ignored" } });
+    try feed(&m, .{ .delta = .{ .msg = 1, .variant = 1, .text = .of("cd") } });
+    try feed(&m, .{ .delta = .{ .msg = 5, .variant = 0, .text = .of("ignored") } });
     try feed(&m, .{ .stats = .{ .msg = 1, .variant = 1, .stats = .{ .gen_tokens = 4 } } });
     const v = m.messages.items[1].active();
     try testing.expectEqualStrings("bcd", v.text.items);
@@ -922,7 +924,7 @@ test "transcript, deltas and stats build the messages a view reads" {
 test "images upsert by id, keep fetched pixels across a queue merge, and pull previews by revision" {
     var m = Mirror.init(testing.allocator);
     defer m.deinit();
-    try feed(&m, .{ .img = .{ .id = 3, .status = .generating, .prompt = "p", .preview_rev = 2 } });
+    try feed(&m, .{ .img = .{ .id = 3, .status = .generating, .prompt = .of("p"), .preview_rev = 2 } });
     try feed(&m, .{ .img = .{ .id = 4, .status = .done, .pixels_rev = 1, .width = 2, .height = 1 } });
     try testing.expectEqual(@as(usize, 2), m.images.items.len);
 
@@ -959,7 +961,7 @@ test "images upsert by id, keep fetched pixels across a queue merge, and pull pr
     m.pollFetches(10_000_000_000, {}, Posted.post);
     try testing.expectEqual(@as(usize, 2), Posted.n);
     // A newer revision is fetched once the backoff passes.
-    try feed(&m, .{ .img = .{ .id = 3, .status = .generating, .prompt = "p", .preview_rev = 3 } });
+    try feed(&m, .{ .img = .{ .id = 3, .status = .generating, .prompt = .of("p"), .preview_rev = 3 } });
     m.pollFetches(10_000_000_000, {}, Posted.post);
     try testing.expectEqual(@as(usize, 3), Posted.n);
     try testing.expectEqual(@as(u32, 2), Posted.reqs[2].img_fetch.have_rev);
@@ -1004,7 +1006,7 @@ test "a dropped link keeps ids and fails what was running; the same host's next 
     var m = Mirror.init(testing.allocator);
     defer m.deinit();
     try feed(&m, .{ .img = .{ .id = 3, .status = .done, .pixels_rev = 1, .width = 1, .height = 1 } });
-    try feed(&m, .{ .img = .{ .id = 4, .client_ref = 77, .status = .generating, .preview_rev = 2, .prompt = "p" } });
+    try feed(&m, .{ .img = .{ .id = 4, .client_ref = 77, .status = .generating, .preview_rev = 2, .prompt = .of("p") } });
     try feed(&m, .{ .img = .{ .id = 6, .status = .generating } });
     try feed(&m, .{ .state = .{ .llm_busy = true } });
     m.linkDown();
@@ -1062,13 +1064,13 @@ test "a restarted host leaves finished pictures, fails the rest, and the transcr
     var m = Mirror.init(testing.allocator);
     defer m.deinit();
     try feed(&m, .{ .img = .{ .id = 3, .status = .done, .pixels_rev = 1, .width = 1, .height = 1 } });
-    try feed(&m, .{ .img = .{ .id = 4, .status = .generating, .preview_rev = 2, .prompt = "p" } });
+    try feed(&m, .{ .img = .{ .id = 4, .status = .generating, .preview_rev = 2, .prompt = .of("p") } });
     try feed(&m, .{ .img = .{ .id = 5, .status = .done, .pixels_rev = 1, .width = 1, .height = 1 } }); // pixels never fetched
     var px = [_]u8{ 1, 2, 3, 255 };
     m.apply(.{ .bin = .{ .hdr = .{ .kind = .image_rgba, .id = 3, .rev = 1, .w = 1, .h = 1, .len = 4 }, .payload = &px } });
     try feed(&m, .{ .transcript = .{ .messages = &.{
-        .{ .role = .user, .variants = &.{.{ .text = "draw" }}, .attachments = &.{5} },
-        .{ .role = .assistant, .variants = &.{.{ .text = "here", .images = &.{ 3, 4 } }} },
+        .{ .role = .user, .variants = &.{.{ .text = .of("draw") }}, .attachments = &.{5} },
+        .{ .role = .assistant, .variants = &.{.{ .text = .of("here"), .images = &.{ 3, 4 } }} },
     } } });
     try feed(&m, .{ .state = .{ .llm_busy = true, .diff_family = "krea2" } });
 
@@ -1082,7 +1084,7 @@ test "a restarted host leaves finished pictures, fails the rest, and the transcr
     const lost = m.byId(a.*[1]).?;
     try testing.expectEqual(wire.ImageStatus.failed, lost.status());
     try testing.expectEqualStrings("HostLost", lost.info.failure);
-    try testing.expectEqualStrings("p", lost.info.prompt);
+    try testing.expectEqualStrings("p", lost.info.prompt.reveal());
     const unfetched = m.byId(m.messages.items[0].attachments.items[0]).?;
     try testing.expectEqual(wire.ImageStatus.failed, unfetched.status());
     try testing.expect(!m.state.llm_busy);
@@ -1093,7 +1095,7 @@ test "a restarted host leaves finished pictures, fails the rest, and the transcr
     defer arena.deinit();
     const w = try m.toWire(arena.allocator());
     try testing.expectEqual(@as(usize, 2), w.len);
-    try testing.expectEqualStrings("here", w[1].variants[0].text);
+    try testing.expectEqualStrings("here", w[1].variants[0].text.reveal());
     try testing.expectEqual(kept.info.id, w[1].variants[0].images[0]);
     try testing.expectEqual(unfetched.info.id, w[0].attachments[0]);
     // And it encodes: the same bytes a client's adopt would carry.
@@ -1250,7 +1252,7 @@ test "an image's every string and LoRA record outlives the frame it came in" {
     const info: wire.ImageInfo = .{
         .id = 7,
         .status = .done,
-        .prompt = "a lighthouse",
+        .prompt = .of("a lighthouse"),
         .family = "sdxl",
         .clip1_stem = "clip_l",
         .clip2_stem = "clip_g",
@@ -1268,7 +1270,7 @@ test "an image's every string and LoRA record outlives the frame it came in" {
         for ([_][2][]const u8{
             .{ got.clip1_stem, "clip_l" },  .{ got.clip2_stem, "clip_g" },     .{ got.vae_stem, "sdxl_vae" },
             .{ got.model_hash, "abcdef0123" }, .{ got.vae_hash, "3210fedcba" }, .{ got.weight_dtype, "f16" },
-            .{ got.act_dtype, "VAE f16" },  .{ got.prompt, "a lighthouse" },
+            .{ got.act_dtype, "VAE f16" },  .{ got.prompt.reveal(), "a lighthouse" },
         }) |pair| try testing.expectEqualStrings(pair[1], pair[0]);
         try testing.expectEqual(@as(usize, 2), got.loras.len);
         for (loras, got.loras) |want, l| {

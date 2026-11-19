@@ -96,7 +96,10 @@ Probes, for seeing what the code does without a debugger. Each prints its own us
 and `src/serve_main.zig`'s module doc lists every path tp-serve may open for writing; diff
 it against `serve-probe` under `strace -ff -e trace=openat,creat,rename,unlinkat` after
 touching anything that writes. Paths that print a prompt or reply are compiled out under
-`-Dprivacy` (default on). A flag is a promise; a missing code path is a fact.
+`-Dprivacy` (default on). A flag is a promise; a missing code path is a fact. User text
+crosses the protocol as `wire.Content`, which formats as its length (`.reveal()` is the
+one way to the bytes), and tp-serve's own code logs through `serve/log.zig`, which refuses
+raw byte strings at compile time under `-Dprivacy-audit` (default on).
 
 ## Testing and validation
 

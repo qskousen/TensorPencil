@@ -754,11 +754,26 @@ probes do. Only a `pos`-tracking writer is affected: `std.debug.print` is stream
 module. For `addTest` that root is the test runner, so declaring
 `pub const std_options` in the module being tested binds nothing and the
 capture stays empty, silently. There is no runtime hook to install one either.
-A test that needs to assert on log output has to get it from a subprocess's
-stderr instead; `serve/privacy_test.zig` walks files and leaves the log check
-to a real daemon run. Related: `std.Thread.Mutex` is gone, and `Io.Mutex` needs
-an `Io` that a `logFn` is never handed, so such a capture needs an atomic
-spin lock.
+A test that needs to assert on log output either reads a subprocess's stderr or
+owns the call sites: tp-serve's code logs through `serve/log.zig`, which checks
+each line itself before handing it to `std.options.logFn`. Related:
+`std.Thread.Mutex` is gone, and `Io.Mutex` needs an `Io` that a `logFn` is
+never handed, so such a capture needs an atomic spin lock.
+
+## `{any}` prints a slice's bytes, and skips a `format` method
+
+`{any}` on a struct ignores its `format` and prints every field, a `[]const u8`
+field as decimal bytes (`{ 83, 69, 67 }`): a "redacting" `format` does not
+redact under `{any}`. A many-pointer field prints as an address
+(`u8@7ffd...`), which is why `wire.Content` holds `ptr` and `len` rather than
+a slice. `{}` on a type with a `format` method is a compile error; `{f}` calls it.
+
+## `Options.addOptionPathUntracked(b.path(...))` can come out relative
+
+Run from the repo root, `addOptionPathUntracked("src_dir", b.path("src"))`
+generated `src_dir = "src"`: the build root joined with the sub path, not an
+absolute path. A test that opens it sets its run's cwd to the build root
+(`run.setCwd(b.path("."))`).
 
 ## `testing.tmpDir(.{})` cannot be walked
 

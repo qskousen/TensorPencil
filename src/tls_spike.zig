@@ -207,7 +207,7 @@ pub fn main(init: std.process.Init) !void {
         log.info("hello over TLS with the right token: gen {d}", .{ev.hello.gen});
     }
     {
-        const body = try wire.encodeAlloc(gpa, wire.Request{ .chat_submit = .{ .text = "hi" } });
+        const body = try wire.encodeAlloc(gpa, wire.Request{ .chat_submit = .{ .text = .of("hi") } });
         defer gpa.free(body);
         const r = try httpc.request(gpa, control, "POST", "/v1/req", "application/json", body, 1 << 16);
         defer gpa.free(r.body);

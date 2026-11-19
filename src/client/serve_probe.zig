@@ -151,8 +151,8 @@ pub fn main(init: std.process.Init) !void {
         fn f(r: *Remote, ref: u64, text: []const u8, thk: bool) void {
             r.postRequest(.{ .llm_complete = .{
                 .ref = ref,
-                .system = "You write prompts for an image model. Expand the idea you are given into one vivid image prompt of two or three sentences. Reply with the prompt only.",
-                .user = text,
+                .system = .of("You write prompts for an image model. Expand the idea you are given into one vivid image prompt of two or three sentences. Reply with the prompt only."),
+                .user = .of(text),
                 .think = thk,
                 .seed = 7,
                 .max_tokens = if (thk) 1536 else 256,
@@ -165,12 +165,12 @@ pub fn main(init: std.process.Init) !void {
     // Behind a completion, the message waits for it to start (see the module doc).
     var hold_message = idea != null and message != null;
     var cancel_pending = cancel;
-    if (message) |m| if (!hold_message) remote.postRequest(.{ .chat_submit = .{ .text = m } });
+    if (message) |m| if (!hold_message) remote.postRequest(.{ .chat_submit = .{ .text = .of(m) } });
     const enqueue = struct {
         fn f(r: *Remote, c: *const config.Config, p: []const u8) void {
             r.postRequest(.{ .img_enqueue = .{
                 .client_ref = 1,
-                .prompt = p,
+                .prompt = .of(p),
                 .width = @intCast(c.width),
                 .height = @intCast(c.height),
                 .steps = @intCast(c.steps),
@@ -227,7 +227,7 @@ pub fn main(init: std.process.Init) !void {
             remote.postRequest(.{ .settings = .{ .json = settings_json } });
             remote.postRequest(.{ .chat_adopt = .{ .messages = try mirror.toWire(ar.allocator()) } });
             remote.postRequest(.snapshot);
-            remote.postRequest(.{ .chat_submit = .{ .text = message.? } });
+            remote.postRequest(.{ .chat_submit = .{ .text = .of(message.?) } });
             continue;
         }
         remote.take(&frames);
@@ -256,7 +256,7 @@ pub fn main(init: std.process.Init) !void {
                             if (hold_message) {
                                 hold_message = false;
                                 try out.writeAll("{\"probe\":\"message sent while completing\"}\n");
-                                remote.postRequest(.{ .chat_submit = .{ .text = message.? } });
+                                remote.postRequest(.{ .chat_submit = .{ .text = .of(message.?) } });
                             }
                         },
                         .llm_completion => |c| if (c.ref == again_ref) {

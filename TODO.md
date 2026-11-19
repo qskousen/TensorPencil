@@ -273,10 +273,19 @@
     arm went from 131 to 67 us a linear at 8 k a pass. Unmeasured for fp8.
   - `act_rot_direct` (17 us a call on the 3090, 12% of a Vulkan int8 decode) could compute
     four outputs a thread from one read of x.
-- serve: the privacy hardening the canary suite does NOT cover: a `Content` type whose
-  formatters print a length (so logging a prompt is a compile error rather than a review
-  question), a `-Dprivacy-audit` build refusing `{any}` under `serve/`, and a runtime
-  taint check on emitted log lines
+- serve privacy, what `wire.Content`, `serve/log.zig` and its taint scan leave uncovered:
+  - the engine's other files (`chat.zig`, `diffuser.zig` and its `gen:` progress forwarder,
+    `driver.zig`, `scan.zig`) still log through `std.log` with `{s}`, outside the audit, the
+    source scan and the taint check; moving them onto `serve/log.zig` means vouching for or
+    rewriting about 60 `{s}` sites
+  - engine-internal user text (`chat.Message`, `diffuser.GenImage.prompt/req_negative`,
+    `Driver.pending_submit`/`conv_system`) is still plain `[]u8`
+  - `wire.SteerSpec.text` (a fixed `[96]u8` a user types) and the `RenderParams` holding it
+    still print under `{any}`
+  - nothing catches a `format` method that prints user text, or `log.safe` around user
+    text, off the paths the canary suites drive
+  - `act_derive` is not in the host canary test: its failure path logs at `err`, which
+    fails any test
 - hosts: the scheduler places at enqueue and never moves a job afterwards, so a host that
   dies with pending work fails it rather than re-placing it. `chat_contention` and the
   cold-start step cost are assumed figures with no measurement behind them

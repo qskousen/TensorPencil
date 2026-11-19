@@ -21,7 +21,7 @@ const ws = @import("ws.zig");
 const Link = link_mod.Link;
 const Frame = queue.Frame;
 
-const log = std.log.scoped(.serve);
+const log = @import("log.zig").scoped(.serve);
 
 /// What the routing needs from whoever owns the engine. Every callback may run
 /// on a connection thread; the backend queues, it does not touch the engine.
@@ -691,7 +691,7 @@ test "hello, a request, an upload and two event frames cross a loopback link" {
         try testing.expectEqual(@as(wire.HostGen, 77), ev.hello.gen);
     }
     {
-        const body = try wire.encodeAlloc(gpa, wire.Request{ .chat_submit = .{ .text = "hi" } });
+        const body = try wire.encodeAlloc(gpa, wire.Request{ .chat_submit = .{ .text = .of("hi") } });
         defer gpa.free(body);
         const r = try httpc.request(gpa, control, "POST", "/v1/req", "application/json", body, 1 << 16);
         defer gpa.free(r.body);

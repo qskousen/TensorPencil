@@ -293,7 +293,7 @@ pub fn main(init: std.process.Init) !void {
     // The image must wait for B's `state` (diff_present) or the router falls
     // back to the chat host; the chat can go at once. A remote B first has to
     // send its catalog, from which the image model is picked.
-    h.post(&cfg, .{ .chat_submit = .{ .text = msg } });
+    h.post(&cfg, .{ .chat_submit = .{ .text = .of(msg) } });
     var image_posted = false;
     var picked = !remote_b;
     var catalog_checked = false;
@@ -407,7 +407,7 @@ pub fn main(init: std.process.Init) !void {
             }
             image_host.?.post(.{ .img_enqueue = .{
                 .client_ref = 1,
-                .prompt = prompt,
+                .prompt = .of(prompt),
                 .width = @intCast(cfg.width),
                 .height = @intCast(cfg.height),
                 .steps = @intCast(cfg.steps),
@@ -452,7 +452,7 @@ pub fn main(init: std.process.Init) !void {
             im_status = im.status();
             im_failure = im.info.failure;
             im_step = im.info.step;
-            im_prompt = im.info.prompt;
+            im_prompt = im.info.prompt.reveal();
             im_host = s.name;
         };
         if (kill_b and !killed and im_status == .generating and im_step >= 2) {

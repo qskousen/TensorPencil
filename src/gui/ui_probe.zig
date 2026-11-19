@@ -1005,7 +1005,7 @@ fn cannedStudio(gpa: std.mem.Allocator) !void {
         rgba[i + 3] = 255;
     };
     _ = probe_mirror.addLocal(.{
-        .prompt = "a lighthouse in heavy fog",
+        .prompt = .of("a lighthouse in heavy fog"),
         .status = .done,
         .req_width = w,
         .req_height = h,
@@ -1019,7 +1019,7 @@ fn cannedStudio(gpa: std.mem.Allocator) !void {
 
     // One still queued, so the rail has a row and the composer shows its count.
     _ = probe_mirror.addLocal(.{
-        .prompt = "a lighthouse, taller crop",
+        .prompt = .of("a lighthouse, taller crop"),
         .status = .pending,
         .req_width = 832,
         .req_height = 1216,
@@ -1049,7 +1049,7 @@ fn cannedLive(
     with_preview: bool,
 ) !void {
     const id = probe_mirror.addLocal(.{
-        .prompt = prompt,
+        .prompt = .of(prompt),
         .status = status,
         .req_width = w,
         .req_height = h,
