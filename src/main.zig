@@ -14727,14 +14727,21 @@ fn minimaxH3VaeVkTest(arena: std.mem.Allocator, io: Io, stdout: *Io.Writer) !voi
 
     try h3vae.decodeVolume(dec, io, arena, want, z, t, h, w);
 
-    var sess = try h3vae_gpu.Session.init(ctx, arena, dec, t, h, w);
+    // Two windows in one pass, each its own latent, so a mixed-up window shows.
+    const z2 = try arena.alloc(f32, z.len);
+    for (z2, z) |*o, v| o.* = -0.5 * v;
+    const want2 = try arena.alloc(f32, n);
+    try h3vae.decodeVolume(dec, io, arena, want2, z2, t, h, w);
+    const got2 = try arena.alloc(f32, n);
+    var sess = try h3vae_gpu.Session.init(ctx, arena, dec, t, h, w, 2);
     defer sess.deinit(ctx);
     var all_ok = true;
     for ([_]TensorPencil.gpu.context.Dt{ .f32, .f16, .bf16 }) |act| {
-        var ws = try h3vae_gpu.Workspace.init(ctx, arena, dec, sess.seq, sess.grid, act);
+        var ws = try h3vae_gpu.Workspace.init(ctx, arena, dec, sess.seq, sess.grid, act, 2);
         defer ws.deinit(ctx);
-        try h3vae_gpu.decodeVolume(dec, ctx, &sess, &ws, io, arena, got, z, t, h, w);
+        try h3vae_gpu.decodeVolumes(dec, ctx, &sess, &ws, io, arena, &.{ got, got2 }, &.{ @constCast(z), z2 }, t, h, w);
         if (!try h3VaeReport(stdout, act, want, got)) all_ok = false;
+        if (!try h3VaeReport(stdout, act, want2, got2)) all_ok = false;
     }
     try stdout.flush();
     if (!all_ok) return error.DeviceMismatch;
@@ -15017,14 +15024,21 @@ fn minimaxH3VaeCudaTest(arena: std.mem.Allocator, io: Io, stdout: *Io.Writer, li
     // exactly the disagreement this is looking for.
     try h3vae.decodeVolume(dec, io, arena, want, z, t, h, w);
 
-    var sess = try h3vae_cuda.Session.init(be, arena, dec, t, h, w);
+    // Two windows in one pass, each its own latent, so a mixed-up window shows.
+    const z2 = try arena.alloc(f32, z.len);
+    for (z2, z) |*o, v| o.* = -0.5 * v;
+    const want2 = try arena.alloc(f32, n);
+    try h3vae.decodeVolume(dec, io, arena, want2, z2, t, h, w);
+    const got2 = try arena.alloc(f32, n);
+    var sess = try h3vae_cuda.Session.init(be, arena, dec, t, h, w, 2);
     defer sess.deinit(be);
     var all_ok = true;
     for ([_]TensorPencil.gpu.context.Dt{ .f32, .f16, .bf16 }) |act| {
-        var ws = try h3vae_cuda.Workspace.init(be, dec, sess.seq, sess.grid, act);
+        var ws = try h3vae_cuda.Workspace.init(be, dec, sess.seq, sess.grid, act, 2);
         defer ws.deinit(be);
-        try h3vae_cuda.decodeVolume(dec, be, &sess, &ws, io, arena, got, z, t, h, w);
+        try h3vae_cuda.decodeVolumes(dec, be, &sess, &ws, io, arena, &.{ got, got2 }, &.{ @constCast(z), z2 }, t, h, w);
         if (!try h3VaeReport(stdout, act, want, got)) all_ok = false;
+        if (!try h3VaeReport(stdout, act, want2, got2)) all_ok = false;
     }
     try stdout.flush();
     if (!all_ok) return error.DeviceMismatch;

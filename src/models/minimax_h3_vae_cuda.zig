@@ -53,23 +53,28 @@ pub const Session = struct {
     seq: usize,
     grid: usize,
     pairs: usize,
+    /// Windows a pass can take; the rope table repeats this many times.
+    windows: usize,
     freqs_d: Buf = .{},
     /// A unit vector for the WEIGHTLESS q/k norms.
     ones_d: Buf = .{},
 
-    pub fn init(be: *Backend, gpa: std.mem.Allocator, dec: *const vae.VideoDecoder, t: usize, h: usize, w: usize) !Session {
+    pub fn init(be: *Backend, gpa: std.mem.Allocator, dec: *const vae.VideoDecoder, t: usize, h: usize, w: usize, windows: usize) !Session {
         const cfg = dec.cfg;
         const grid = t * h * w;
         const n_suffix = cfg.n_register + 1;
-        var s: Session = .{ .seq = grid + n_suffix, .grid = grid, .pairs = cfg.ropePairs() };
+        var s: Session = .{ .seq = grid + n_suffix, .grid = grid, .pairs = cfg.ropePairs(), .windows = windows };
         errdefer s.deinit(be);
 
         var freqs = try vae.ropeFreqs(gpa, cfg, t, h, w, n_suffix);
         defer freqs.deinit(gpa);
-        const host = try gpa.alloc(f32, 2 * s.seq * s.pairs);
+        const one = s.seq * s.pairs;
+        const host = try gpa.alloc(f32, 2 * windows * one);
         defer gpa.free(host);
-        @memcpy(host[0 .. s.seq * s.pairs], freqs.cos);
-        @memcpy(host[s.seq * s.pairs ..], freqs.sin);
+        for (0..windows) |k| {
+            @memcpy(host[k * one ..][0..one], freqs.cos);
+            @memcpy(host[(windows + k) * one ..][0..one], freqs.sin);
+        }
         s.freqs_d = try be.tensorCreate(host.len * 4);
         try be.tensorUpload(s.freqs_d, std.mem.sliceAsBytes(host));
 
@@ -82,7 +87,7 @@ pub const Session = struct {
     }
 
     pub fn sinOff(self: Session) usize {
-        return self.seq * self.pairs;
+        return self.windows * self.seq * self.pairs;
     }
 
     pub fn deinit(self: *Session, be: *Backend) void {
@@ -113,24 +118,26 @@ pub const Workspace = struct {
     vp_d: Buf = .{},
     op_d: Buf = .{},
 
-    /// `act` is the dial's width for the buffers `minimax_h3_vae_dev` names.
-    pub fn init(be: *Backend, dec: *const vae.VideoDecoder, seq: usize, grid: usize, act: cuda.backend.Dt) !Workspace {
+    /// `act` is the dial's width for the buffers `minimax_h3_vae_dev` names. Sized for
+    /// `windows` windows of `seq` rows; the head-padded attention operands for one.
+    pub fn init(be: *Backend, dec: *const vae.VideoDecoder, seq: usize, grid: usize, act: cuda.backend.Dt, windows: usize) !Workspace {
         const cfg = dec.cfg;
         var ws: Workspace = .{};
         errdefer ws.deinit(be);
         const ab = act.bytes();
+        const rows = windows * seq;
         inline for (.{ .{ "x_d", cfg.dim }, .{ "hn_d", cfg.dim }, .{ "proj_d", cfg.dim }, .{ "gate_d", cfg.ff }, .{ "up_d", cfg.ff } }) |f| {
-            @field(ws, f[0]) = try be.tensorCreate(seq * f[1] * ab);
+            @field(ws, f[0]) = try be.tensorCreate(rows * f[1] * ab);
             @field(ws, f[0]).dt = act;
         }
-        ws.ao_d = try be.tensorCreate(seq * cfg.dim * 4);
-        ws.qkv_d = try be.tensorCreate(seq * cfg.dim * 3 * 4);
-        ws.q_d = try be.tensorCreate(seq * cfg.dim * 4);
-        ws.k_d = try be.tensorCreate(seq * cfg.dim * 4);
-        ws.v_d = try be.tensorCreate(seq * cfg.dim * 4);
-        // Both LayerScale vectors of every block, uploaded once per window.
+        ws.ao_d = try be.tensorCreate(rows * cfg.dim * 4);
+        ws.qkv_d = try be.tensorCreate(rows * cfg.dim * 3 * 4);
+        ws.q_d = try be.tensorCreate(rows * cfg.dim * 4);
+        ws.k_d = try be.tensorCreate(rows * cfg.dim * 4);
+        ws.v_d = try be.tensorCreate(rows * cfg.dim * 4);
+        // Both LayerScale vectors of every block, uploaded once per pass.
         ws.scale_d = try be.tensorCreate(dec.blocks.len * 2 * cfg.dim * 4);
-        ws.patch_d = try be.tensorCreate(grid * cfg.patchDim() * 4);
+        ws.patch_d = try be.tensorCreate(minimax_h3_vae_dev.projRows(seq, grid, windows) * cfg.patchDim() * 4);
         const hp = be.attnWidth(cfg.head_dim);
         if (hp != cfg.head_dim) {
             const n = seq * cfg.heads * hp * 4;
@@ -168,20 +175,20 @@ fn maxAbs(be: *Backend, a: std.mem.Allocator, b: Buf, n: usize) !f32 {
     return mx;
 }
 
-/// Attention, padding the head width when the backend needs it. The padding is
-/// exact: the extra columns are zero on both sides, so they contribute nothing to
-/// the scores and `opHeadUnpad` drops them again.
-fn attentionAt(be: *Backend, ws: *Workspace, seq: usize, heads: usize, hd: usize, scale: f32) !void {
+/// One window's attention, `q`/`k`/`v` into `ao`, padding the head width when the
+/// backend needs it. The padding is exact: the extra columns are zero on both sides,
+/// so they contribute nothing to the scores and `opHeadUnpad` drops them again.
+fn attentionAt(be: *Backend, ws: *Workspace, q: Buf, k: Buf, v: Buf, ao: Buf, seq: usize, heads: usize, hd: usize, scale: f32) !void {
     if (force_naive_attn) {
-        return be.attn(ws.q_d, ws.k_d, ws.v_d, ws.ao_d, seq, seq, heads, heads, hd, scale, false);
+        return be.attn(q, k, v, ao, seq, seq, heads, heads, hd, scale, false);
     }
     const hp = be.attnWidth(hd);
-    if (hp == hd) return be.opAttnTC(ws.q_d, ws.k_d, ws.v_d, ws.ao_d, seq, heads, heads, hd, scale);
-    inline for (.{ .{ "q_d", "qp_d" }, .{ "k_d", "kp_d" }, .{ "v_d", "vp_d" } }) |pair| {
-        try be.opHeadPad(@field(ws, pair[1]), @field(ws, pair[0]), seq, heads, hp, hd, heads * hd, 0);
+    if (hp == hd) return be.opAttnTC(q, k, v, ao, seq, heads, heads, hd, scale);
+    inline for (.{ .{ q, "qp_d" }, .{ k, "kp_d" }, .{ v, "vp_d" } }) |pair| {
+        try be.opHeadPad(@field(ws, pair[1]), pair[0], seq, heads, hp, hd, heads * hd, 0);
     }
     try be.opAttnTC(ws.qp_d, ws.kp_d, ws.vp_d, ws.op_d, seq, heads, heads, hp, scale);
-    try be.opHeadUnpad(ws.op_d, ws.ao_d, seq, heads, hd, hp);
+    try be.opHeadUnpad(ws.op_d, ao, seq, heads, hd, hp);
 }
 
 fn normBuf(be: *Backend, w: []const f32) !Buf {
@@ -204,15 +211,35 @@ pub fn decodeVolume(
     h: usize,
     w: usize,
 ) !void {
+    return decodeVolumes(dec, be, sess, ws, io, gpa, &.{out}, &.{@constCast(z)}, t, h, w);
+}
+
+/// `decodeVolume` for up to `sess.windows` windows of one shape in one pass:
+/// `outs[k]` from `zs[k]`.
+pub fn decodeVolumes(
+    dec: *const vae.VideoDecoder,
+    be: *Backend,
+    sess: *const Session,
+    ws: *Workspace,
+    io: std.Io,
+    gpa: std.mem.Allocator,
+    outs: []const []f32,
+    zs: []const []f32,
+    t: usize,
+    h: usize,
+    w: usize,
+) !void {
     const cfg = dec.cfg;
     const grid = t * h * w;
     const seq = grid + cfg.n_register + 1;
-    std.debug.assert(sess.seq == seq and sess.grid == grid);
+    const n = outs.len;
+    std.debug.assert(sess.seq == seq and sess.grid == grid and n == zs.len and n >= 1 and n <= sess.windows);
 
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     const a = arena.allocator();
-    const emb = try vae.embedWindow(a, io, gpa, dec, z, grid);
+    const emb = try a.alloc(f32, n * seq * cfg.dim);
+    for (zs, 0..) |z, k| @memcpy(emb[k * seq * cfg.dim ..][0 .. seq * cfg.dim], try vae.embedWindow(a, io, gpa, dec, z, grid));
     const scales = try vae.layerScales(a, dec);
 
     try be.beginBatch();
@@ -222,14 +249,15 @@ pub fn decodeVolume(
         try be.tensorUpload(ws.x_d, std.mem.sliceAsBytes(emb));
     } else {
         try be.tensorUpload(ws.ao_d, std.mem.sliceAsBytes(emb));
-        try be.opCast(ws.ao_d, ws.x_d, seq * cfg.dim, 0);
+        try be.opCast(ws.ao_d, ws.x_d, emb.len, 0);
     }
-    try minimax_h3_vae_dev.body(Dev{ .be = be, .sess = sess, .ws = ws, .cfg = cfg, .a = a }, dec, seq, grid);
+    try minimax_h3_vae_dev.body(Dev{ .be = be, .sess = sess, .ws = ws, .cfg = cfg, .a = a }, dec, seq, grid, n);
     try be.endBatch();
 
-    const patches = try a.alloc(f32, grid * cfg.patchDim());
-    try be.tensorDownload(ws.patch_d, std.mem.sliceAsBytes(patches));
-    vae.unpatchify(cfg, out, patches, t, h, w);
+    const pd = cfg.patchDim();
+    const patches = try a.alloc(f32, minimax_h3_vae_dev.projRows(seq, grid, n) * pd);
+    try be.tensorDownload(ws.patch_d.slice(0, patches.len * 4), std.mem.sliceAsBytes(patches));
+    for (outs, 0..) |out, k| vae.unpatchify(cfg, out, patches[k * seq * pd ..][0 .. grid * pd], t, h, w);
 }
 
 /// The `minimax_h3_vae_dev` adapter.
@@ -259,8 +287,13 @@ const Dev = struct {
         try d.be.opDeinterleave3(d.ws.qkv_d, d.ws.q_d, d.ws.k_d, d.ws.v_d, seq * d.cfg.dim, d.cfg.head_dim);
     }
 
-    pub fn attention(d: Dev, seq: usize) !void {
-        try attentionAt(d.be, d.ws, seq, d.cfg.heads, d.cfg.head_dim, 1.0 / @sqrt(@as(f32, @floatFromInt(d.cfg.head_dim))));
+    /// Within each of `windows` windows of `seq` rows.
+    pub fn attention(d: Dev, seq: usize, windows: usize) !void {
+        const ws = d.ws;
+        const bytes = seq * d.cfg.dim * 4;
+        for (0..windows) |k| {
+            try attentionAt(d.be, ws, ws.q_d.slice(k * bytes, bytes), ws.k_d.slice(k * bytes, bytes), ws.v_d.slice(k * bytes, bytes), ws.ao_d.slice(k * bytes, bytes), seq, d.cfg.heads, d.cfg.head_dim, 1.0 / @sqrt(@as(f32, @floatFromInt(d.cfg.head_dim))));
+        }
     }
 
     pub fn layerScale(d: Dev, x: Buf, y: Buf, total: usize, off: usize) !void {

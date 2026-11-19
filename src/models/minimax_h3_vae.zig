@@ -994,10 +994,31 @@ pub fn blendAxis(
     }
 }
 
+/// Windows of `seq` rows a pass takes for `tiles` tiles: all of them while the
+/// per-row buffers stay under `pass_bytes`, at least one. `act_bytes` is the dial's
+/// width; the attention planes are f32.
+pub fn windowsFitting(cfg: Config, seq: usize, act_bytes: usize, tiles: usize) usize {
+    const row = (3 * cfg.dim + 2 * cfg.ff) * act_bytes + 7 * cfg.dim * 4 + cfg.patchDim() * 4;
+    return @max(1, @min(tiles, pass_bytes / (seq * row)));
+}
+
+/// The cap `windowsFitting` holds a pass's per-row buffers under.
+pub const pass_bytes: usize = 512 << 20;
+
+/// How many spatial tiles `decodeTiled` cuts an `h` x `w` latent into.
+pub fn tileCount(sp: Spatial, gpa: std.mem.Allocator, cfg: Config, h: usize, w: usize) !usize {
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const ys = try sp.splitTiles(arena.allocator(), h * cfg.patch);
+    const xs = try sp.splitTiles(arena.allocator(), w * cfg.patch);
+    return ys.starts.len * xs.starts.len;
+}
+
 /// Decode one temporal window in overlapping spatial tiles.
 ///
 /// `out` is the whole window at `[out_channels][frames][h*patch][w*patch]`;
-/// `vol` decodes ONE tile.
+/// `vol` decodes a tile, or with `many` a run of up to `batch` tiles of one shape.
+/// Every tile is decoded before any is blended, so those runs can share a pass.
 ///
 /// ⚠️ **A tile blends against its neighbours AS ALREADY BLENDED**: vertically
 /// against the previous tile row's composited bottom strip (full width, so the
@@ -1034,12 +1055,38 @@ pub fn decodeTiled(
         return callVolume(dec, vol, io, gpa, out, z, t, h, w);
     }
 
+    // Every tile's latent slice, planar [c][t][zl][zw], decoded up front.
+    const n_tiles = ys.starts.len * xs.starts.len;
+    const subs = try a.alloc([]f32, n_tiles);
+    const tiles = try a.alloc([]f32, n_tiles);
+    const shapes = try a.alloc([2]usize, n_tiles);
+    for (ys.starts, ys.lens, 0..) |ipos, ilen, i| for (xs.starts, xs.lens, 0..) |jpos, jlen, j| {
+        const k = i * xs.starts.len + j;
+        const zi = ipos / cfg.patch;
+        const zl = ilen / cfg.patch;
+        const zj = jpos / cfg.patch;
+        const zw = jlen / cfg.patch;
+        const sub = try a.alloc(f32, cfg.in_channels * t * zl * zw);
+        for (0..cfg.in_channels) |c| {
+            for (0..t) |tt| {
+                for (0..zl) |r| {
+                    const src = ((c * t + tt) * h + (zi + r)) * w + zj;
+                    const dst = ((c * t + tt) * zl + r) * zw;
+                    @memcpy(sub[dst..][0..zw], z[src..][0..zw]);
+                }
+            }
+        }
+        subs[k] = sub;
+        shapes[k] = .{ zl, zw };
+        tiles[k] = try a.alloc(f32, planes * zl * cfg.patch * zw * cfg.patch);
+    };
+    try decodeTiles(dec, vol, io, gpa, tiles, subs, shapes, t);
+
     // The previous tile row's composited bottom overlap, `[planes][ov][width]`.
     var strip: []f32 = &.{};
     var strip_h: usize = 0;
     var out_y: usize = 0;
-    for (ys.starts, ys.lens, 0..) |ipos, ilen, i| {
-        const zi = ipos / cfg.patch;
+    for (ys.lens, 0..) |ilen, i| {
         const zl = ilen / cfg.patch;
         const last_row = i + 1 == ys.starts.len;
         const new_h: usize = if (last_row) 0 else ys.overlaps[i];
@@ -1049,25 +1096,11 @@ pub fn decodeTiled(
         var out_x: usize = 0;
         var last_h: usize = 0;
         for (xs.starts, xs.lens, 0..) |jpos, jlen, j| {
-            const zj = jpos / cfg.patch;
             const zw = jlen / cfg.patch;
             const last_col = j + 1 == xs.starts.len;
-
-            // The tile's latent slice, planar [c][t][zl][zw].
-            const sub = try a.alloc(f32, cfg.in_channels * t * zl * zw);
-            for (0..cfg.in_channels) |c| {
-                for (0..t) |tt| {
-                    for (0..zl) |r| {
-                        const src = ((c * t + tt) * h + (zi + r)) * w + zj;
-                        const dst = ((c * t + tt) * zl + r) * zw;
-                        @memcpy(sub[dst..][0..zw], z[src..][0..zw]);
-                    }
-                }
-            }
             const th = zl * cfg.patch;
             const tw = zw * cfg.patch;
-            const tile = try a.alloc(f32, planes * th * tw);
-            try callVolume(dec, vol, io, gpa, tile, sub, t, zl, zw);
+            const tile = tiles[i * xs.starts.len + j];
 
             if (i > 0) {
                 // the composited strip over this tile's columns
@@ -1110,6 +1143,25 @@ pub fn decodeTiled(
         out_y += last_h;
     }
     std.debug.assert(out_y == height);
+}
+
+/// Decode `tiles[k]` from `subs[k]` at `shapes[k]`, each run of consecutive same-shape
+/// tiles through `vol.many` in passes of up to `vol.batch`.
+fn decodeTiles(dec: *const VideoDecoder, vol: ?Volume, io: std.Io, gpa: std.mem.Allocator, tiles: []const []f32, subs: []const []f32, shapes: []const [2]usize, t: usize) !void {
+    var k: usize = 0;
+    while (k < tiles.len) {
+        const v = vol orelse {
+            try decodeVolume(dec, io, gpa, tiles[k], subs[k], t, shapes[k][0], shapes[k][1]);
+            k += 1;
+            continue;
+        };
+        var end = k + 1;
+        while (end < tiles.len and end - k < v.batch and std.mem.eql(usize, &shapes[end], &shapes[k])) end += 1;
+        if (v.many != null and end - k > 1) {
+            try v.many.?(v.ctx, io, gpa, tiles[k..end], subs[k..end], t, shapes[k][0], shapes[k][1]);
+        } else for (k..end) |q| try v.call(v.ctx, io, gpa, tiles[q], subs[q], t, shapes[q][0], shapes[q][1]);
+        k = end;
+    }
 }
 
 fn callVolume(
@@ -1266,7 +1318,25 @@ pub const VolumeFn = *const fn (
     w: usize,
 ) anyerror!void;
 
-pub const Volume = struct { ctx: *anyopaque, call: VolumeFn };
+/// `VolumeFn` over several tiles of one shape in one pass: `outs[k]` from `zs[k]`.
+pub const VolumeManyFn = *const fn (
+    ctx: *anyopaque,
+    io: std.Io,
+    gpa: std.mem.Allocator,
+    outs: []const []f32,
+    zs: []const []f32,
+    t: usize,
+    h: usize,
+    w: usize,
+) anyerror!void;
+
+pub const Volume = struct {
+    ctx: *anyopaque,
+    call: VolumeFn,
+    /// Set where a pass can take several tiles, at most `batch` of them.
+    many: ?VolumeManyFn = null,
+    batch: usize = 1,
+};
 
 /// Where finished frames go as each window completes.
 ///

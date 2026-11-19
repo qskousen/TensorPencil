@@ -136,13 +136,18 @@
   text q/k/v copies. The codec is not where to look: its warm decode ties ComfyUI's
   (49 ms at 1024x1024)
 - VAE decode on Vulkan trails CUDA on every family (warm, 1024x1024, `generate
-  --decode-bench`): H3-Image 1306 vs 286 ms, Z-Image 321 vs 260, SDXL 482 vs 370, SD1.5
+  --decode-bench`): Z-Image 321 vs 260, SDXL 482 vs 370, SD1.5
   327 vs 261, Mage-VAE 104 vs 49, Qwen-Image 2.1 830 vs 645, krea2 268 vs 145 (Z-Image,
   SDXL and SD1.5 measured after the implicit-GEMM conv and the tensor-core mid-block
-  attention; the rest predate both). On Z-Image the 3x3 convs are now ~75% of the Vulkan
+  attention; the rest predate both; H3-Image has its own item below). On Z-Image the 3x3 convs are now ~75% of the Vulkan
   decode, ~200 ms against CUDA's 156. SDXL's VAE runs f32 activations, which the
-  implicit-GEMM conv does not take (`--conv-path gather` A/Bs it). H3's 4.6x is
-  unprofiled
+  implicit-GEMM conv does not take (`--conv-path gather` A/Bs it).
+- H3-Image VAE decode at 1024x1024: Vulkan 306 ms, CUDA 205 (they were 1278 and 280
+  before its attention batched heads and its spatial tiles batched into one pass,
+  `minimax_h3_vae.windowsFitting`). A smaller f16 coop tile for small-m GEMMs was
+  measured and is not built: 32x32 won 25% while every window was its own GEMM (m=261),
+  and lost 15% once they batched; Z-Image's encoder sends 9 ops through that GEMM. Worth
+  revisiting only with a workload whose GEMMs stay small
 - mageflow: the edit path has never run against Mage-Flow-EDIT (`mage_flow_edit_bf16` /
   `mage_flow_edit_int8_convrot`), which is not on this box
 - mageflow: the VAE ENCODE side is still host-only (`mage_vae.encode`), which costs

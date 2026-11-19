@@ -9580,10 +9580,13 @@ pub const Session = struct {
         sess: minimax_h3_vae_gpu.Session,
         ws: minimax_h3_vae_gpu.Workspace,
 
-        fn init(gc: *gpu_mod.Context, gpa: std.mem.Allocator, dec: *const minimax_h3_vae.VideoDecoder, t: usize, h: usize, w: usize, act: Act) !VkVolume {
-            var sess = try minimax_h3_vae_gpu.Session.init(gc, gpa, dec, t, h, w);
+        /// `tiles` is how many tiles of this shape a decode has, to batch into a pass.
+        fn init(gc: *gpu_mod.Context, gpa: std.mem.Allocator, dec: *const minimax_h3_vae.VideoDecoder, t: usize, h: usize, w: usize, act: Act, tiles: usize) !VkVolume {
+            const seq = t * h * w + dec.cfg.n_register + 1;
+            const windows = minimax_h3_vae.windowsFitting(dec.cfg, seq, act.bytes(), tiles);
+            var sess = try minimax_h3_vae_gpu.Session.init(gc, gpa, dec, t, h, w, windows);
             errdefer sess.deinit(gc);
-            const ws = try minimax_h3_vae_gpu.Workspace.init(gc, gpa, dec, sess.seq, sess.grid, act);
+            const ws = try minimax_h3_vae_gpu.Workspace.init(gc, gpa, dec, sess.seq, sess.grid, act, windows);
             return .{ .gc = gc, .dec = dec, .sess = sess, .ws = ws };
         }
 
@@ -9593,7 +9596,17 @@ pub const Session = struct {
         }
 
         fn volume(self: *VkVolume) minimax_h3_vae.Volume {
-            return .{ .ctx = self, .call = call };
+            return .{ .ctx = self, .call = call, .many = many, .batch = self.sess.windows };
+        }
+
+        fn many(ctx: *anyopaque, io: std.Io, gpa: std.mem.Allocator, outs: []const []f32, zs: []const []f32, t: usize, h: usize, w: usize) anyerror!void {
+            const self: *VkVolume = @ptrCast(@alignCast(ctx));
+            if (t * h * w + self.dec.cfg.n_register + 1 != self.sess.seq) {
+                for (outs, zs) |o, z| try call(ctx, io, gpa, o, z, t, h, w);
+                return;
+            }
+            try minimax_h3_vae_gpu.decodeVolumes(self.dec, self.gc, &self.sess, &self.ws, io, gpa, outs, zs, t, h, w);
+            for (outs) |o| if (!precision.allFinite(o)) return error.GpuDecodeNonFinite;
         }
 
         fn call(ctx: *anyopaque, io: std.Io, gpa: std.mem.Allocator, out: []f32, z: []const f32, t: usize, h: usize, w: usize) anyerror!void {
@@ -9612,10 +9625,13 @@ pub const Session = struct {
         sess: minimax_h3_vae_cuda.Session,
         ws: minimax_h3_vae_cuda.Workspace,
 
-        fn init(be: *cuda.Backend, gpa: std.mem.Allocator, dec: *const minimax_h3_vae.VideoDecoder, t: usize, h: usize, w: usize, act: Act) !DeviceVolume {
-            var sess = try minimax_h3_vae_cuda.Session.init(be, gpa, dec, t, h, w);
+        /// `tiles` is how many tiles of this shape a decode has, to batch into a pass.
+        fn init(be: *cuda.Backend, gpa: std.mem.Allocator, dec: *const minimax_h3_vae.VideoDecoder, t: usize, h: usize, w: usize, act: Act, tiles: usize) !DeviceVolume {
+            const seq = t * h * w + dec.cfg.n_register + 1;
+            const windows = minimax_h3_vae.windowsFitting(dec.cfg, seq, act.bytes(), tiles);
+            var sess = try minimax_h3_vae_cuda.Session.init(be, gpa, dec, t, h, w, windows);
             errdefer sess.deinit(be);
-            const ws = try minimax_h3_vae_cuda.Workspace.init(be, dec, sess.seq, sess.grid, act);
+            const ws = try minimax_h3_vae_cuda.Workspace.init(be, dec, sess.seq, sess.grid, act, windows);
             return .{ .be = be, .dec = dec, .sess = sess, .ws = ws };
         }
 
@@ -9625,7 +9641,17 @@ pub const Session = struct {
         }
 
         fn volume(self: *DeviceVolume) minimax_h3_vae.Volume {
-            return .{ .ctx = self, .call = call };
+            return .{ .ctx = self, .call = call, .many = many, .batch = self.sess.windows };
+        }
+
+        fn many(ctx: *anyopaque, io: std.Io, gpa: std.mem.Allocator, outs: []const []f32, zs: []const []f32, t: usize, h: usize, w: usize) anyerror!void {
+            const self: *DeviceVolume = @ptrCast(@alignCast(ctx));
+            if (t * h * w + self.dec.cfg.n_register + 1 != self.sess.seq) {
+                for (outs, zs) |o, z| try call(ctx, io, gpa, o, z, t, h, w);
+                return;
+            }
+            try minimax_h3_vae_cuda.decodeVolumes(self.dec, self.be, &self.sess, &self.ws, io, gpa, outs, zs, t, h, w);
+            for (outs) |o| if (!precision.allFinite(o)) return error.GpuDecodeNonFinite;
         }
 
         fn call(ctx: *anyopaque, io: std.Io, gpa: std.mem.Allocator, out: []f32, z: []const f32, t: usize, h: usize, w: usize) anyerror!void {
@@ -10990,10 +11016,11 @@ pub const Session = struct {
         defer if (dev) |*d| d.deinit();
         var vdev: ?VkVolume = null;
         defer if (vdev) |*d| d.deinit();
+        const tiles = try minimax_h3_vae.tileCount(sp, gpa, vcfg, lat_h, lat_w);
         if (self.cu_be) |b| {
-            if (minimax_h3_vae_cuda.supported(&m.vae)) dev = try DeviceVolume.init(b, gpa, &m.vae, 1, @min(lat_h, cells), @min(lat_w, cells), act);
+            if (minimax_h3_vae_cuda.supported(&m.vae)) dev = try DeviceVolume.init(b, gpa, &m.vae, 1, @min(lat_h, cells), @min(lat_w, cells), act, tiles);
         } else if (self.gpu_ctx) |gc| {
-            if (minimax_h3_vae_gpu.supported(&m.vae)) vdev = try VkVolume.init(gc, gpa, &m.vae, 1, @min(lat_h, cells), @min(lat_w, cells), act);
+            if (minimax_h3_vae_gpu.supported(&m.vae)) vdev = try VkVolume.init(gc, gpa, &m.vae, 1, @min(lat_h, cells), @min(lat_w, cells), act, tiles);
         }
 
         const s = minimax_h3_vae.outputShape(vcfg, 1, lat_h, lat_w);
@@ -11057,7 +11084,7 @@ pub const Session = struct {
                 const sp: minimax_h3_vae.Spatial = .{ .ratio = vcfg.patch };
                 const cells = sp.tile / sp.ratio;
                 const win = @min(tp.chunkSize() + tp.tokenOverlap(), shape.t + tp.plan(shape.t).pad_tokens);
-                dev = try DeviceVolume.init(b, gpa, &m.vae, win, @min(shape.h, cells), @min(shape.w, cells), act);
+                dev = try DeviceVolume.init(b, gpa, &m.vae, win, @min(shape.h, cells), @min(shape.w, cells), act, try minimax_h3_vae.tileCount(sp, gpa, vcfg, shape.h, shape.w));
             }
         }
         var vdev: ?VkVolume = null;
@@ -11069,7 +11096,7 @@ pub const Session = struct {
                     const sp: minimax_h3_vae.Spatial = .{ .ratio = vcfg.patch };
                     const cells = sp.tile / sp.ratio;
                     const win = @min(tp.chunkSize() + tp.tokenOverlap(), shape.t + tp.plan(shape.t).pad_tokens);
-                    vdev = try VkVolume.init(gc, gpa, &m.vae, win, @min(shape.h, cells), @min(shape.w, cells), act);
+                    vdev = try VkVolume.init(gc, gpa, &m.vae, win, @min(shape.h, cells), @min(shape.w, cells), act, try minimax_h3_vae.tileCount(sp, gpa, vcfg, shape.h, shape.w));
                 }
             }
         }

@@ -681,20 +681,15 @@ test "an NVFP4 layer of each real checkpoint decodes to comfy_kitchen's weight" 
 
     var checked: usize = 0;
     for (parsed.value.layers) |L| {
-        // The repo reaches checkpoints through the `models/` symlinks; only some
-        // directories have one, so a family whose file is not reachable skips rather
-        // than failing. `checked` below keeps that from passing green as a whole.
+        // A family whose checkpoint is not under the model root skips; `checked` below
+        // keeps that from passing green as a whole.
         var pbuf: [512]u8 = undefined;
         const path = blk: {
-            // The repo's `models/` symlink set, one per checkpoint directory. `models/`
-            // is gitignored, so these are a local convenience, a family without one
-            // skips rather than failing.
-            for ([_][]const u8{ "models/diffusion_model/", "models/anima/", "models/zit/", "models/" }) |root| {
-                const p = std.mem.print(&pbuf, "{s}{s}", .{ root, L.checkpoint }) catch continue;
+            for ([_][]const u8{ "/checkpoints/zit/", "/checkpoints/anima/", "/checkpoints/", "/diffusion_models/" }) |sub| {
+                const p = std.mem.print(&pbuf, "{s}{s}{s}", .{ @import("build_options").model_root, sub, L.checkpoint }) catch continue;
                 std.Io.Dir.cwd().access(io, p, .{}) catch continue;
                 break :blk p;
             }
-            std.debug.print("nvfp4: {s} not reachable under models/, skipping {s}\n", .{ L.checkpoint, L.family });
             break :blk null;
         } orelse continue;
 

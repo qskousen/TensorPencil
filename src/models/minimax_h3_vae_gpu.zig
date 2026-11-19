@@ -53,23 +53,28 @@ pub const Session = struct {
     seq: usize,
     grid: usize,
     pairs: usize,
+    /// Windows a pass can take; the rope table repeats this many times.
+    windows: usize,
     freqs_d: Buf = nullBuf,
     /// A unit vector for the WEIGHTLESS q/k norms.
     ones_d: Buf = nullBuf,
 
-    pub fn init(ctx: *Context, gpa: std.mem.Allocator, dec: *const vae.VideoDecoder, t: usize, h: usize, w: usize) !Session {
+    pub fn init(ctx: *Context, gpa: std.mem.Allocator, dec: *const vae.VideoDecoder, t: usize, h: usize, w: usize, windows: usize) !Session {
         const cfg = dec.cfg;
         const grid = t * h * w;
         const n_suffix = cfg.n_register + 1;
-        var s: Session = .{ .seq = grid + n_suffix, .grid = grid, .pairs = cfg.ropePairs() };
+        var s: Session = .{ .seq = grid + n_suffix, .grid = grid, .pairs = cfg.ropePairs(), .windows = windows };
         errdefer s.deinit(ctx);
 
         var freqs = try vae.ropeFreqs(gpa, cfg, t, h, w, n_suffix);
         defer freqs.deinit(gpa);
-        const host = try gpa.alloc(f32, 2 * s.seq * s.pairs);
+        const one = s.seq * s.pairs;
+        const host = try gpa.alloc(f32, 2 * windows * one);
         defer gpa.free(host);
-        @memcpy(host[0 .. s.seq * s.pairs], freqs.cos);
-        @memcpy(host[s.seq * s.pairs ..], freqs.sin);
+        for (0..windows) |k| {
+            @memcpy(host[k * one ..][0..one], freqs.cos);
+            @memcpy(host[(windows + k) * one ..][0..one], freqs.sin);
+        }
         s.freqs_d = try ctx.tensorCreate(host.len * 4);
         try ctx.tensorUpload(s.freqs_d, std.mem.sliceAsBytes(host));
 
@@ -82,7 +87,7 @@ pub const Session = struct {
     }
 
     pub fn sinOff(self: Session) usize {
-        return self.seq * self.pairs;
+        return self.windows * self.seq * self.pairs;
     }
 
     pub fn deinit(self: *Session, ctx: *Context) void {
@@ -127,24 +132,29 @@ pub const Workspace = struct {
     md_d: Buf = nullBuf,
 
     pub const nchunks: usize = 8;
+    /// The scores planes' cap, below `attn_gpu`'s: the card is shared with the rest
+    /// of the render.
+    const s_bytes_cap: usize = 256 << 20;
 
-    /// `act` is the dial's width for the buffers `minimax_h3_vae_dev` names.
-    pub fn init(ctx: *Context, gpa: std.mem.Allocator, dec: *const vae.VideoDecoder, seq: usize, grid: usize, act: gpu.Dt) !Workspace {
+    /// `act` is the dial's width for the buffers `minimax_h3_vae_dev` names. Sized for
+    /// `windows` windows of `seq` rows; the attention scratch for one window.
+    pub fn init(ctx: *Context, gpa: std.mem.Allocator, dec: *const vae.VideoDecoder, seq: usize, grid: usize, act: gpu.Dt, windows: usize) !Workspace {
         const cfg = dec.cfg;
         var ws: Workspace = .{ .lin = try lin_gpu.Lin.init(gpa, ctx, @max(3 * cfg.dim, cfg.ff, cfg.patchDim()), 0, 0) };
         errdefer ws.deinit(ctx);
         const ab = act.bytes();
+        const rows = windows * seq;
         inline for (.{ .{ "x_d", cfg.dim }, .{ "hn_d", cfg.dim }, .{ "proj_d", cfg.dim }, .{ "gate_d", cfg.ff }, .{ "up_d", cfg.ff } }) |f| {
-            @field(ws, f[0]) = try ctx.tensorCreate(seq * f[1] * ab);
+            @field(ws, f[0]) = try ctx.tensorCreate(rows * f[1] * ab);
             @field(ws, f[0]).dt = act;
         }
-        ws.ao_d = try ctx.tensorCreate(seq * cfg.dim * 4);
-        ws.qkv_d = try ctx.tensorCreate(seq * cfg.dim * 3 * 4);
-        ws.q_d = try ctx.tensorCreate(seq * cfg.dim * 4);
-        ws.k_d = try ctx.tensorCreate(seq * cfg.dim * 4);
-        ws.v_d = try ctx.tensorCreate(seq * cfg.dim * 4);
+        ws.ao_d = try ctx.tensorCreate(rows * cfg.dim * 4);
+        ws.qkv_d = try ctx.tensorCreate(rows * cfg.dim * 3 * 4);
+        ws.q_d = try ctx.tensorCreate(rows * cfg.dim * 4);
+        ws.k_d = try ctx.tensorCreate(rows * cfg.dim * 4);
+        ws.v_d = try ctx.tensorCreate(rows * cfg.dim * 4);
         ws.scale_d = try ctx.tensorCreate(dec.blocks.len * 2 * cfg.dim * 4);
-        ws.patch_d = try ctx.tensorCreate(grid * cfg.patchDim() * 4);
+        ws.patch_d = try ctx.tensorCreate(minimax_h3_vae_dev.projRows(seq, grid, windows) * cfg.patchDim() * 4);
 
         const hp = attnHd(cfg.head_dim);
         // ROWS_PAD, not seq: the scores pipeline tiles 128 rows and `attn_out`
@@ -161,11 +171,13 @@ pub const Workspace = struct {
         ws.qh_d = try ctx.tensorCreate(rows_pad * cfg.heads * hp * 2);
         ws.kh_d = try ctx.tensorCreate(rows_pad * cfg.heads * hp * 2);
         ws.v16_d = try ctx.tensorCreate(rows_pad * cfg.heads * hp * 2);
-        // One head at a time: this VAE's sequence is thousands of tokens, so a
-        // whole-plane batch is hundreds of MB and the card is shared.
-        ws.s_d = try ctx.tensorCreate(rows_pad * rows_pad * 2);
-        ws.part_d = try ctx.tensorCreate(seq * nchunks * 2 * 4);
-        ws.md_d = try ctx.tensorCreate(rows_pad * 2 * 4);
+        // As many heads per batch as `s_bytes_cap` holds: an image window is 261 tokens,
+        // so all 32 heads' planes take 9.4 MB, and one head per batch spent a decode on
+        // dispatches.
+        const hb = attn_gpu.headsFitting(cfg.heads, rows_pad, rows_pad, attn_gpu.scoresCap(s_bytes_cap, ctx.budget_override));
+        ws.s_d = try ctx.tensorCreate(hb * rows_pad * rows_pad * 2);
+        ws.part_d = try ctx.tensorCreate(hb * seq * nchunks * 2 * 4);
+        ws.md_d = try ctx.tensorCreate(hb * rows_pad * 2 * 4);
         return ws;
     }
 
@@ -193,10 +205,10 @@ fn normBuf(ctx: *Context, w: []const f32) !Buf {
     return .{ .buf = try ctx.smallBuffer(std.mem.sliceAsBytes(w)), .mem = .null_handle, .size = w.len * 4 };
 }
 
-/// Attention at the padded head width, result into `ao_d`.
-fn attentionAt(ctx: *Context, ws: *Workspace, seq: usize, heads: usize, hd: usize, scale: f32) !void {
+/// One window's attention at the padded head width, `q`/`k`/`v` into `ao`.
+fn attentionAt(ctx: *Context, ws: *Workspace, q: Buf, k: Buf, v: Buf, ao: Buf, seq: usize, heads: usize, hd: usize, scale: f32) !void {
     if (force_naive_attn or ctx.pipe_scores == .null_handle) {
-        return ctx.opElt(.attn_full, ws.q_d, ws.k_d, ws.v_d, ws.ao_d, .{
+        return ctx.opElt(.attn_full, q, k, v, ao, .{
             .u0 = @intCast(seq),
             .u1 = @intCast(heads),
             .u2 = @intCast(heads),
@@ -205,8 +217,8 @@ fn attentionAt(ctx: *Context, ws: *Workspace, seq: usize, heads: usize, hd: usiz
         }, seq * heads, 1, 1);
     }
     const hp = attnHd(hd);
-    inline for (.{ .{ "q_d", "qp_d" }, .{ "k_d", "kp_d" }, .{ "v_d", "vp_d" } }) |pair| {
-        try ctx.opElt(.head_pad, @field(ws, pair[0]), @field(ws, pair[1]), null, null, .{
+    inline for (.{ .{ q, "qp_d" }, .{ k, "kp_d" }, .{ v, "vp_d" } }) |pair| {
+        try ctx.opElt(.head_pad, pair[0], @field(ws, pair[1]), null, null, .{
             .u0 = @intCast(seq * heads * hp),
             .u1 = @intCast(hp),
             .u2 = @intCast(hd),
@@ -217,7 +229,7 @@ fn attentionAt(ctx: *Context, ws: *Workspace, seq: usize, heads: usize, hd: usiz
     }
     try tcAttention(ctx, ws, seq, heads, hp, scale);
     // `head_unpad` takes the head count in u4, where `head_pad` takes it in u5.
-    try ctx.opElt(.head_unpad, ws.op_d, ws.ao_d, null, null, .{
+    try ctx.opElt(.head_unpad, ws.op_d, ao, null, null, .{
         .u0 = @intCast(seq * heads * hd),
         .u1 = @intCast(hd),
         .u2 = @intCast(hp),
@@ -234,7 +246,6 @@ fn tcAttention(ctx: *Context, ws: *Workspace, seq: usize, heads: usize, hp: usiz
         .heads = heads,
         .kv_heads = heads,
         .hd = hp,
-        .max_hb = 1,
         .nchunks = Workspace.nchunks,
     }, null);
 }
@@ -254,15 +265,35 @@ pub fn decodeVolume(
     h: usize,
     w: usize,
 ) !void {
+    return decodeVolumes(dec, ctx, sess, ws, io, gpa, &.{out}, &.{@constCast(z)}, t, h, w);
+}
+
+/// `decodeVolume` for up to `sess.windows` windows of one shape in one pass:
+/// `outs[k]` from `zs[k]`.
+pub fn decodeVolumes(
+    dec: *const vae.VideoDecoder,
+    ctx: *Context,
+    sess: *const Session,
+    ws: *Workspace,
+    io: std.Io,
+    gpa: std.mem.Allocator,
+    outs: []const []f32,
+    zs: []const []f32,
+    t: usize,
+    h: usize,
+    w: usize,
+) !void {
     const cfg = dec.cfg;
     const grid = t * h * w;
     const seq = grid + cfg.n_register + 1;
-    std.debug.assert(sess.seq == seq and sess.grid == grid);
+    const n = outs.len;
+    std.debug.assert(sess.seq == seq and sess.grid == grid and n == zs.len and n >= 1 and n <= sess.windows);
 
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     const a = arena.allocator();
-    const emb = try vae.embedWindow(a, io, gpa, dec, z, grid);
+    const emb = try a.alloc(f32, n * seq * cfg.dim);
+    for (zs, 0..) |z, k| @memcpy(emb[k * seq * cfg.dim ..][0 .. seq * cfg.dim], try vae.embedWindow(a, io, gpa, dec, z, grid));
     const scales = try vae.layerScales(a, dec);
 
     try ctx.beginBatch();
@@ -272,15 +303,15 @@ pub fn decodeVolume(
         try ctx.tensorUpload(ws.x_d, std.mem.sliceAsBytes(emb));
     } else {
         try ctx.tensorUpload(ws.ao_d, std.mem.sliceAsBytes(emb));
-        const n = seq * cfg.dim;
-        try ctx.opElt(gpu.eltCopy(.f32, ws.x_d.dt), ws.ao_d, ws.x_d, null, null, .{ .u0 = @intCast(n) }, n, 1, 1);
+        try ctx.opElt(gpu.eltCopy(.f32, ws.x_d.dt), ws.ao_d, ws.x_d, null, null, .{ .u0 = @intCast(emb.len) }, emb.len, 1, 1);
     }
-    try minimax_h3_vae_dev.body(Dev{ .ctx = ctx, .sess = sess, .ws = ws, .cfg = cfg }, dec, seq, grid);
+    try minimax_h3_vae_dev.body(Dev{ .ctx = ctx, .sess = sess, .ws = ws, .cfg = cfg }, dec, seq, grid, n);
     try ctx.endBatch();
 
-    const patches = try a.alloc(f32, grid * cfg.patchDim());
+    const pd = cfg.patchDim();
+    const patches = try a.alloc(f32, minimax_h3_vae_dev.projRows(seq, grid, n) * pd);
     try ctx.tensorDownload(ws.patch_d, std.mem.sliceAsBytes(patches));
-    vae.unpatchify(cfg, out, patches, t, h, w);
+    for (outs, 0..) |out, k| vae.unpatchify(cfg, out, patches[k * seq * pd ..][0 .. grid * pd], t, h, w);
 }
 
 /// The `minimax_h3_vae_dev` adapter.
@@ -311,8 +342,17 @@ const Dev = struct {
         }, n, 1, 1);
     }
 
-    pub fn attention(d: Dev, seq: usize) !void {
-        try attentionAt(d.ctx, d.ws, seq, d.cfg.heads, d.cfg.head_dim, 1.0 / @sqrt(@as(f32, @floatFromInt(d.cfg.head_dim))));
+    /// Within each of `windows` windows of `seq` rows.
+    pub fn attention(d: Dev, seq: usize, windows: usize) !void {
+        const ws = d.ws;
+        const bytes = seq * d.cfg.dim * 4;
+        for (0..windows) |k| {
+            const q = try d.ctx.view(ws.q_d, k * bytes, bytes);
+            const kk = try d.ctx.view(ws.k_d, k * bytes, bytes);
+            const v = try d.ctx.view(ws.v_d, k * bytes, bytes);
+            const ao = try d.ctx.view(ws.ao_d, k * bytes, bytes);
+            try attentionAt(d.ctx, ws, q, kk, v, ao, seq, d.cfg.heads, d.cfg.head_dim, 1.0 / @sqrt(@as(f32, @floatFromInt(d.cfg.head_dim))));
+        }
     }
 
     pub fn layerScale(d: Dev, x: Buf, y: Buf, total: usize, off: usize) !void {
