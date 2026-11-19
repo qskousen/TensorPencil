@@ -2361,7 +2361,8 @@ pub const subgroup_lanes: u32 = 32;
 /// Pushes `EltPush`: u0 = co | n_pad << 16 (the weight's row stride), u1 = k_pad,
 /// u2 = ci | src w << 16, u3 = grid h | grid w << 16 (where the taps pad: the output
 /// grid when upsampling), u4 = out w, u5 = first position, u6 = flags (1 fused
-/// nearest-2x upsample, 2 stride 2, 4 relu). Requires ci % 8 == 0.
+/// nearest-2x upsample, 2 stride 2, 4 relu, 8 dense: a plain `[m][ci]` GEMM, see
+/// `flag_dense`). Requires ci % 8 == 0.
 pub const ConvGemm = struct {
     /// The output is f32 rather than the operand's 16-bit type.
     out_f32: bool,
@@ -2373,6 +2374,9 @@ pub const ConvGemm = struct {
     pub const flag_up: u32 = 1;
     pub const flag_stride2: u32 = 2;
     pub const flag_relu: u32 = 4;
+    /// A dense GEMM rather than a conv: row p reads `[p][ci]` of the source as it is,
+    /// K is `ci`, and the spatial words go unread.
+    pub const flag_dense: u32 = 8;
 };
 
 /// One output fragment of the conv epilogue: `acc` (times `act_div` for an f32 source)
@@ -2793,6 +2797,10 @@ pub fn buildGemmShared(
         try em.line("%t{d} = OpINotEqual %bool %t{d} %c_u0", .{ rlb, rl });
         try em.line("%pfloor = OpSelect %f32 %t{d} %c_f32_0 %c_f32_ninf", .{rlb});
         try em.line("%pk9 = OpIMul %u32 %pci %{s}", .{try kp.get(9)});
+        const dn = em.id();
+        try em.line("%t{d} = OpBitwiseAnd %u32 %pflags %c_u8", .{dn});
+        try em.line("%pdense = OpINotEqual %bool %t{d} %c_u0", .{dn});
+        try em.line("%pkb = OpSelect %u32 %pdense %pci %pk9", .{});
         if (cv_src32) {
             try em.line("%pdiv = OpBitcast %f32 %pw6", .{});
             try em.line("%pinvdiv = OpFDiv %f32 %c_f32_1 %pdiv", .{});
@@ -2847,6 +2855,7 @@ pub fn buildGemmShared(
     // origin (`oy * stride - 1`, `ox * stride - 1`, valid below the grid, unsigned)
     // and the quad's first channel, `im2col_sd`'s tap math.
     var a_inv_t: [4]u32 = undefined;
+    var apos_t: [4]u32 = undefined;
     var ay1_t: [4]u32 = undefined;
     var ax1_t: [4]u32 = undefined;
     var asb0_t: [4]u32 = undefined;
@@ -2867,6 +2876,7 @@ pub fn buildGemmShared(
         if (conv != null) {
             const pos = em.id();
             try em.line("%t{d} = OpIAdd %u32 %t{d} %pfirst", .{ pos, grow });
+            apos_t[i] = pos;
             const oy = em.id();
             try em.line("%t{d} = OpUDiv %u32 %t{d} %poutw", .{ oy, pos });
             const oyw = em.id();
@@ -3062,6 +3072,7 @@ pub fn buildGemmShared(
         a_inv: [4]u32,
         conv: bool,
         src_f32: bool,
+        pos: [4]u32,
         y1: [4]u32,
         x1: [4]u32,
 
@@ -3106,7 +3117,7 @@ pub fn buildGemmShared(
                 const dx = e.id();
                 try e.line("%t{d} = OpISub %u32 %t{d} %t{d}", .{ dx, tap, dy3 });
                 const kin = e.id();
-                try e.line("%t{d} = OpULessThan %bool %t{d} %pk9", .{ kin, kq });
+                try e.line("%t{d} = OpULessThan %bool %t{d} %pkb", .{ kin, kq });
                 const ty = e.id();
                 try e.line("%t{d} = OpIAdd %u32 %t{d} %t{d}", .{ ty, st.y1[i], dy });
                 const tx = e.id();
@@ -3117,16 +3128,20 @@ pub fn buildGemmShared(
                 try e.line("%t{d} = OpULessThan %bool %t{d} %pgw", .{ vx, tx });
                 const vyx = e.id();
                 try e.line("%t{d} = OpLogicalAnd %bool %t{d} %t{d}", .{ vyx, vy, vx });
+                const ok_tap = e.id();
+                try e.line("%t{d} = OpLogicalAnd %bool %t{d} %t{d}", .{ ok_tap, vyx, kin });
                 const ok = e.id();
-                try e.line("%t{d} = OpLogicalAnd %bool %t{d} %t{d}", .{ ok, vyx, kin });
+                try e.line("%t{d} = OpSelect %bool %pdense %t{d} %t{d}", .{ ok, kin, ok_tap });
                 const sy = e.id();
                 try e.line("%t{d} = OpShiftRightLogical %u32 %t{d} %pup", .{ sy, ty });
                 const sx = e.id();
                 try e.line("%t{d} = OpShiftRightLogical %u32 %t{d} %pup", .{ sx, tx });
                 const row = e.id();
                 try e.line("%t{d} = OpIMul %u32 %t{d} %psrcw", .{ row, sy });
+                const pix_tap = e.id();
+                try e.line("%t{d} = OpIAdd %u32 %t{d} %t{d}", .{ pix_tap, row, sx });
                 const pix = e.id();
-                try e.line("%t{d} = OpIAdd %u32 %t{d} %t{d}", .{ pix, row, sx });
+                try e.line("%t{d} = OpSelect %u32 %pdense %t{d} %t{d}", .{ pix, st.pos[i], pix_tap });
                 const pc = e.id();
                 try e.line("%t{d} = OpIMul %u32 %t{d} %pci", .{ pc, pix });
                 const el = e.id();
@@ -3215,6 +3230,7 @@ pub fn buildGemmShared(
         .a_inv = a_inv_t,
         .conv = conv != null,
         .src_f32 = cv_src32,
+        .pos = apos_t,
         .y1 = ay1_t,
         .x1 = ax1_t,
     };

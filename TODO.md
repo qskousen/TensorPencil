@@ -137,7 +137,8 @@
   (49 ms at 1024x1024)
 - VAE decode on Vulkan against CUDA (warm, 1024x1024, `generate --decode-bench`): SDXL 378
   vs 370 ms, SD1.5 327 vs 261, Z-Image 321 vs 260, krea2 182 vs 134, Qwen-Image 2.1 670
-  vs 547, Mage-VAE 95 vs 47. Mage is the widest ratio and is unprofiled. On CUDA the
+  vs 547, Mage-VAE 78 vs 47. Mage's Vulkan GEMMs are ~24 ms a decode against CUDA's ~9,
+  many of them small-m, with ~37 ms of wall outside the GPU against CUDA's ~16. On CUDA the
   implicit-GEMM conv still takes only a 16-bit source with `ci % 32` and `co % 64`
   (Vulkan's takes f32 sources, `ci % 8` and any `co`), so the f32-chain VAEs (SDXL,
   Qwen-Image 2.1) and the 144/288-wide Wan 2.2 levels gather a patch there: about 80 ms

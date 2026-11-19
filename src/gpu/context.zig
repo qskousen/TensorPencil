@@ -6103,6 +6103,36 @@ pub const Context = struct {
         // x and y are read and written at their own `dt`; the GEMM between is f16 (or
         // bf16) operands into an f32 accumulator whatever they are.
         std.debug.assert(x.dt != .f16 or act_div == 1.0);
+        // The whole row tiles on the implicit-GEMM conv's dense mode, which reads `x` as
+        // it is and fuses the bias and the store; the rest of the rows below.
+        const done = if (out_scale == 1.0 and bias_off == 0 and !disable_dense_fused)
+            try self.denseCoopFused(y, y_off, x, m, w_buf, rows, cols, bias_buf, bf16_ab, act_div)
+        else
+            0;
+        if (done == m) return;
+        const xv = if (done == 0) x else try self.view(x, done * cols * x.dt.bytes(), (m - done) * cols * x.dt.bytes());
+        return self.coopF16WDispatchRows(y, y_off + done * rows, xv, m - done, w_buf, rows, cols, bias_buf, bias_off, bf16_ab, act_div, out_scale);
+    }
+
+    /// Sends every GEMM `denseCoopFused` would take down the pad + GEMM + compact path,
+    /// for A/B measurement and isolation.
+    pub var disable_dense_fused = false;
+
+    fn coopF16WDispatchRows(
+        self: *Context,
+        y: DeviceBuffer,
+        y_off: usize,
+        x: DeviceBuffer,
+        m: usize,
+        w_buf: vk.Buffer,
+        rows: usize,
+        cols: usize,
+        bias_buf: vk.Buffer,
+        bias_off: usize,
+        bf16_ab: bool,
+        act_div: f32,
+        out_scale: f32,
+    ) Error!void {
         const n_pad = try self.coopGemmPad(x, m, w_buf, rows, cols, bf16_ab, act_div);
         const bias_db: DeviceBuffer = .{ .buf = bias_buf, .mem = .null_handle, .size = 0 };
         try self.opElt(eltAt("bias_compact", y.dt), self.y_pad, bias_db, null, y, .{
@@ -6253,36 +6283,66 @@ pub const Context = struct {
     /// type or f32. False when the device has no pipeline for it; nothing ran then.
     pub fn opConvCoopFused(self: *Context, y: DeviceBuffer, src: DeviceBuffer, m: usize, cv: ops.conv.Conv2d, taps: dual_table.ConvTaps, bias_buf: vk.Buffer, relu: bool, act_div: f32) Error!bool {
         const bf = try self.coopOperandBf16(src, y);
-        const op: Dt = if (bf) .bf16 else .f16;
-        const src32 = src.dt == .f32;
-        std.debug.assert((src.dt == op or (src32 and !bf)) and (y.dt == op or y.dt == .f32));
-        std.debug.assert(src32 or act_div == 1.0);
-        std.debug.assert(m % self.coop_wg_m == 0 and cv.ci % 8 == 0);
-        const n_pad = self.coopNPad(cv.co);
-        // A `co` that is not whole column tiles runs over the weight's zero-padded
-        // width into `y_pad`, in bands, and `bias_compact` adds the bias and compacts it.
-        const padded = cv.co % conv_coop_wgn_min != 0;
-        std.debug.assert(!(padded and relu));
-        const width = if (padded) n_pad else cv.co;
-        const wgn = convCoopWgn(width);
-        const out32 = padded or y.dt == .f32;
-        const pipe = (try self.convCoopPipe(bf, out32, wgn, src32)) orelse return false;
-        const w_buf = try self.convWeight16(cv, bf);
+        std.debug.assert(cv.ci % 8 == 0);
         const up = taps.mode == 1;
         const C = coopmat.ConvGemm;
-        const flags: u32 = (if (up) C.flag_up else 0) | (if (taps.mode == 2) C.flag_stride2 else 0) | (if (relu) C.flag_relu else 0);
-        var push: EltPush = .{
-            .u0 = @intCast(width | n_pad << 16),
-            .u1 = @intCast(std.mem.alignForward(usize, 9 * cv.ci, 64)),
+        const push: EltPush = .{
             .u2 = @intCast(cv.ci | taps.src_w << 16),
             .u3 = @intCast(taps.extent_h | (if (up) taps.out_w else taps.src_w) << 16),
             .u4 = @intCast(taps.out_w),
             .u5 = @intCast(taps.first),
-            .u6 = flags,
-            .f0 = act_div,
+            .u6 = (if (up) C.flag_up else 0) | (if (taps.mode == 2) C.flag_stride2 else 0) | (if (relu) C.flag_relu else 0),
         };
+        return self.coopFusedRun(y, 0, src, m, try self.convWeight16(cv, bf), cv.co, 9 * cv.ci, push, bias_buf, relu, act_div, bf);
+    }
+
+    /// `y[y_off..][m][rows]` = `x[m][cols]` @ Wᵀ + bias on the implicit-GEMM conv in its
+    /// dense mode, for `coopF16WDispatchOut`: `w_buf` its k-major coop weight, `x` at
+    /// the operand type or f32, `y` at it or f32. Takes the whole `coop_wg_m` tiles of
+    /// `m` and returns how many rows it wrote, 0 when it takes none.
+    fn denseCoopFused(self: *Context, y: DeviceBuffer, y_off: usize, x: DeviceBuffer, m: usize, w_buf: vk.Buffer, rows: usize, cols: usize, bias_buf: vk.Buffer, bf: bool, act_div: f32) Error!usize {
+        const op: Dt = if (bf) .bf16 else .f16;
+        if (!(x.dt == op or (x.dt == .f32 and !bf)) or !(y.dt == op or y.dt == .f32)) return 0;
+        // Only a cast needs the divisor, which the fused kernel applies to an f32 source.
+        if (x.dt != .f32 and act_div != 1.0) return 0;
+        if (cols % 8 != 0 or cols > 0xffff or self.coopNPad(rows) > 0xffff) return 0;
+        const m_whole = m / self.coop_wg_m * self.coop_wg_m;
+        if (m_whole == 0) return 0;
+        const push: EltPush = .{ .u2 = @intCast(cols), .u4 = 1, .u6 = coopmat.ConvGemm.flag_dense };
+        if (!try self.coopFusedRun(y, y_off, x, m_whole, w_buf, rows, cols, push, bias_buf, false, act_div, bf)) return 0;
+        return m_whole;
+    }
+
+    /// The implicit-GEMM conv over `m` rows (whole `coop_wg_m` tiles) of K `k`, into
+    /// `y` from element `y_off`: `push` carries the spatial words and flags. A `co`
+    /// that is not whole column tiles runs over the weight's zero-padded width into
+    /// `y_pad`, in bands, and `bias_compact` adds the bias and compacts it. False when
+    /// the device has no pipeline for it, or `y_off` is not a bindable offset; nothing
+    /// ran then.
+    fn coopFusedRun(self: *Context, y: DeviceBuffer, y_off: usize, src: DeviceBuffer, m: usize, w_buf: vk.Buffer, co: usize, k: usize, push_in: EltPush, bias_buf: vk.Buffer, relu: bool, act_div: f32, bf: bool) Error!bool {
+        const op: Dt = if (bf) .bf16 else .f16;
+        const src32 = src.dt == .f32;
+        std.debug.assert((src.dt == op or (src32 and !bf)) and (y.dt == op or y.dt == .f32));
+        std.debug.assert(src32 or act_div == 1.0);
+        std.debug.assert(m % self.coop_wg_m == 0);
+        const n_pad = self.coopNPad(co);
+        // A bf16 result goes through `bias_compact` too: `OpFConvert`'s rounding is the
+        // driver's choice, and NVIDIA's f32 to bf16 is not round-to-nearest-even.
+        const padded = co % conv_coop_wgn_min != 0 or y.dt == .bf16;
+        std.debug.assert(!(padded and relu));
+        const width = if (padded) n_pad else co;
+        const wgn = convCoopWgn(width);
+        const yv = if (padded or y_off == 0) y else self.view(y, y_off * y.dt.bytes(), m * co * y.dt.bytes()) catch |err| switch (err) {
+            error.UnalignedView => return false,
+            else => return err,
+        };
+        const pipe = (try self.convCoopPipe(bf, padded or y.dt == .f32, wgn, src32)) orelse return false;
+        var push = push_in;
+        push.u0 = @intCast(width | n_pad << 16);
+        push.u1 = @intCast(std.mem.alignForward(usize, k, 64));
+        push.f0 = act_div;
         if (!padded) {
-            try self.convCoopDispatch(pipe, src, raw(bias_buf), y, w_buf, push, width / wgn, m / self.coop_wg_m);
+            try self.convCoopDispatch(pipe, src, raw(bias_buf), yv, w_buf, push, width / wgn, m / self.coop_wg_m);
             return true;
         }
         std.debug.assert(n_pad <= conv_zero_bias.len);
@@ -6292,16 +6352,16 @@ pub const Context = struct {
         var r0: usize = 0;
         while (r0 < m) : (r0 += band) {
             const rows = @min(band, m - r0);
-            push.u5 = @intCast(taps.first + r0);
+            push.u5 = push_in.u5 + @as(u32, @intCast(r0));
             try self.convCoopDispatch(pipe, src, raw(zeros), self.y_pad, w_buf, push, width / wgn, rows / self.coop_wg_m);
             try self.opElt(eltAt("bias_compact", y.dt), self.y_pad, raw(bias_buf), null, y, .{
-                .u0 = @intCast(rows * cv.co),
-                .u1 = @intCast(cv.co),
+                .u0 = @intCast(rows * co),
+                .u1 = @intCast(co),
                 .u2 = @intCast(n_pad),
-                .u3 = @intCast(r0 * cv.co),
+                .u3 = @intCast(y_off + r0 * co),
                 .u4 = 0,
                 .f0 = 1.0,
-            }, rows * cv.co, 1, 1);
+            }, rows * co, 1, 1);
         }
         return true;
     }
@@ -9178,7 +9238,7 @@ test "gpu matmul matches cpu reference" {
     std.Io.Dir.cwd().access(std.testing.io, "testdata/gpu-tests", .{}) catch return error.SkipZigTest;
     var ctx = Context.init(gpa, std.testing.io) catch return error.SkipZigTest;
     defer ctx.deinit();
-    std.debug.print("gpu device: {s}\n", .{ctx.deviceName()});
+    errdefer std.debug.print("gpu device: {s}\n", .{ctx.deviceName()});
 
     const m = 33;
     const rows = 70;

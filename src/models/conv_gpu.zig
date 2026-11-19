@@ -50,8 +50,9 @@ pub fn conv2dEpi(ctx: *Context, patch: *DeviceBuffer, dst: *DeviceBuffer, src: *
         .stride2 => [2]usize{ (h + 1) / 2, (w + 1) / 2 },
     };
     const n_out = oh * ow;
-    // The relu fuses only into whole column tiles (`Context.opConvCoopFused`).
-    const fuse_relu = epi.res == null and epi.relu and cv.co % Context.conv_coop_wgn_min == 0;
+    // The relu fuses only where the kernel stores the result itself: whole column
+    // tiles, and not bf16 (`Context.coopFusedRun`).
+    const fuse_relu = epi.res == null and epi.relu and cv.co % Context.conv_coop_wgn_min == 0 and dst.dt != .bf16;
     const fused = try convFused(ctx, dst, src, h, w, cv, mode, oh, ow, fuse_relu, act_div);
     const relu_done = fused == n_out and epi.res == null and (fuse_relu or !epi.relu);
     if (fused == 0) {
@@ -84,6 +85,8 @@ fn convFused(ctx: *Context, dst: *DeviceBuffer, src: *const DeviceBuffer, h: usi
     const bf = try ctx.coopOperandBf16(src.*, dst.*);
     const op: gpu_context.Dt = if (bf) .bf16 else .f16;
     if (!(src.dt == op or (src.dt == .f32 and !bf)) or !(dst.dt == op or dst.dt == .f32)) return 0;
+    // Only a cast needs the divisor, which the fused kernel applies to an f32 source.
+    if (src.dt != .f32 and act_div != 1.0) return 0;
     const cb = cv.b orelse return error.MissingConvBias;
     const n_whole = oh * ow / ctx.coop_wg_m * ctx.coop_wg_m;
     if (n_whole == 0) return 0;

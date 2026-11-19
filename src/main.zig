@@ -1004,8 +1004,9 @@ fn runCommand(arena: std.mem.Allocator, io: Io, args: []const [:0]const u8, gpa:
             \\                         tensor cores with an f32 scores band (default),
             \\                         or `f32` for the f32 kernels, to A/B the two
             \\      --conv-path implicit  3x3 convs as the implicit GEMM where they
-            \\                         fit (default), or `gather` for the patch
-            \\                         gather + GEMM, to A/B the two
+            \\                         fit (default), and Vulkan's dense f16 GEMMs
+            \\                         on its dense mode, or `gather` for the patch
+            \\                         gather + GEMM and pad + GEMM + compact
             \\      --shift 1.15       flow-matching sigma shift
             \\      --sampler euler    sampler, each ComfyUI's of that name:
             \\                         euler | euler_ancestral | heun | dpm_2
@@ -9574,7 +9575,10 @@ fn generate(arena: std.mem.Allocator, io: Io, stdout: *Io.Writer, args: []const 
                 return error.InvalidArgs;
             }
         } else if (std.mem.eql(u8, flag, "--conv-path")) {
-            if (std.mem.eql(u8, val, "gather")) conv_cuda.disable_conv_pipe = true else if (!std.mem.eql(u8, val, "implicit")) {
+            if (std.mem.eql(u8, val, "gather")) {
+                conv_cuda.disable_conv_pipe = true;
+                TensorPencil.gpu.Context.disable_dense_fused = true;
+            } else if (!std.mem.eql(u8, val, "implicit")) {
                 std.log.err("--conv-path: expected implicit|gather (got '{s}')", .{val});
                 return error.InvalidArgs;
             }
