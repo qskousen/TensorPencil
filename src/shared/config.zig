@@ -241,6 +241,13 @@ pub const Sampler = enum(u8) {
     er_sde,
     uni_pc,
     uni_pc_bh2,
+    exp_heun_2_x0,
+    ddpm,
+    lcm,
+    gradient_estimation,
+    seeds_2,
+    seeds_3,
+    sa_solver,
 
     pub fn label(self: Sampler) []const u8 {
         return switch (self) {
@@ -266,6 +273,13 @@ pub const Sampler = enum(u8) {
             .er_sde => "ER-SDE",
             .uni_pc => "UniPC",
             .uni_pc_bh2 => "UniPC bh2",
+            .exp_heun_2_x0 => "Exp Heun 2 x0 (2 evals/step)",
+            .ddpm => "DDPM",
+            .lcm => "LCM",
+            .gradient_estimation => "Gradient estimation",
+            .seeds_2 => "SEEDS-2 (2 evals/step)",
+            .seeds_3 => "SEEDS-3 (3 evals/step)",
+            .sa_solver => "SA-Solver",
         };
     }
 

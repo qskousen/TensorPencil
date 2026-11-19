@@ -29,10 +29,14 @@ COMFY = "/home/qt/genai/comfyui"
 # Resolved BEFORE the chdir below, so a relative --out lands where the caller ran
 # from and not inside ComfyUI's tree.
 _OUT_BASE = os.getcwd()
-OUR = [a for a in sys.argv[1:] if a != "--gpu"]
+OUR = [a for a in sys.argv[1:] if a not in ("--gpu", "--force-fp32")]
 # ⚠️ CPU by default so the reference cannot depend on a GPU reduction order; `--gpu` is
 # for when the card is free, which for an SD checkpoint is the usual case (2 GB).
 _dev = ["--cpu"] if "--gpu" not in sys.argv[1:] else []
+# The reference's own precision control: its fp16 UNet against fp32, for samplers that
+# amplify any difference (gradient_estimation on `normal`, lcm on a non-LCM model).
+if "--force-fp32" in sys.argv[1:]:
+    _dev.append("--force-fp32")
 sys.argv = [sys.argv[0]] + _dev + ["--disable-smart-memory",
             "--disable-xformers", "--use-pytorch-cross-attention"]
 sys.path.insert(0, COMFY)

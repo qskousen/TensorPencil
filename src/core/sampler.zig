@@ -4,8 +4,10 @@
 //! two families' sigma tables); this file owns what happens between two of them, and
 //! re-exports the schedule names a sampler caller also needs.
 //!
-//! `Kind` selects the sampler and `Stepper` is the per-render state it needs. Eleven
-//! of ComfyUI's, which fall into four machines rather than eleven:
+//! `Kind` selects the sampler and `Stepper` is the per-render state it needs. The
+//! first eleven here fall into four machines; the rest live in the sibling files
+//! (`sampler_linear`, `sampler_exp`, `sampler_unipc`, `sampler_seeds`, `sampler_sa`,
+//! `sampler_step`), each with its own module doc:
 //!
 //!  - Euler alone: one evaluation, first order, no state, no noise. For krea2 the
 //!    model predicts a velocity (`CONST`), for the SD family it predicts eps; either
@@ -37,6 +39,9 @@ const schedule = @import("schedule.zig");
 const linear = @import("sampler_linear.zig");
 const exp_samplers = @import("sampler_exp.zig");
 const unipc = @import("sampler_unipc.zig");
+const seeds = @import("sampler_seeds.zig");
+const sa_solver = @import("sampler_sa.zig");
+const step_samplers = @import("sampler_step.zig");
 
 // Re-exported from `schedule.zig`, which now owns them. Kept here because
 // `pipeline`, `main` and ggufy's measurement ladder reach for `sampler.<name>`.
@@ -109,6 +114,13 @@ pub const Kind = enum {
     er_sde,
     uni_pc,
     uni_pc_bh2,
+    exp_heun_2_x0,
+    ddpm,
+    lcm,
+    gradient_estimation,
+    seeds_2,
+    seeds_3,
+    sa_solver,
 
     /// The `--sampler` spelling, and the GUI config value.
     pub fn parse(s: []const u8) ?Kind {
@@ -138,10 +150,12 @@ pub const Kind = enum {
             .ddim => "DDIM",
             .lms => "LMS",
             .uni_pc => "UniPC",
+            .lcm => "LCM",
             // No A1111 name. ComfyUI's own, as SaveImageWithMetaDataUniversal writes
             // an unmapped one. Its "Heun" / "UniPC" aliases for heunpp2 and
             // uni_pc_bh2 would re-render as a different sampler.
             .ipndm, .ipndm_v, .deis, .heunpp2, .res_multistep, .res_multistep_ancestral, .er_sde, .uni_pc_bh2 => @tagName(self),
+            .exp_heun_2_x0, .ddpm, .gradient_estimation, .seeds_2, .seeds_3, .sa_solver => @tagName(self),
         };
     }
 
@@ -150,7 +164,7 @@ pub const Kind = enum {
     /// latent alone.
     pub fn isStochastic(self: Kind) bool {
         return switch (self) {
-            .euler, .heun, .dpm_2, .dpmpp_2m, .ddim, .lms, .ipndm, .ipndm_v, .deis, .heunpp2, .res_multistep, .uni_pc, .uni_pc_bh2 => false,
+            .euler, .heun, .dpm_2, .dpmpp_2m, .ddim, .lms, .ipndm, .ipndm_v, .deis, .heunpp2, .res_multistep, .uni_pc, .uni_pc_bh2, .exp_heun_2_x0, .gradient_estimation => false,
             .euler_ancestral,
             .dpm_2_ancestral,
             .dpmpp_2s_ancestral,
@@ -160,6 +174,11 @@ pub const Kind = enum {
             .dpmpp_3m_sde,
             .res_multistep_ancestral,
             .er_sde,
+            .ddpm,
+            .lcm,
+            .seeds_2,
+            .seeds_3,
+            .sa_solver,
             => true,
         };
     }
@@ -171,9 +190,11 @@ pub const Kind = enum {
         return switch (self) {
             .euler, .euler_ancestral, .dpmpp_2m, .dpmpp_2m_sde, .dpmpp_2m_sde_heun, .dpmpp_3m_sde => 1,
             .ddim, .lms, .ipndm, .ipndm_v, .deis, .res_multistep, .res_multistep_ancestral, .er_sde, .uni_pc, .uni_pc_bh2 => 1,
-            .heun, .dpm_2, .dpm_2_ancestral, .dpmpp_2s_ancestral, .dpmpp_sde => 2,
+            .ddpm, .lcm, .gradient_estimation, .sa_solver => 1,
+            .heun, .dpm_2, .dpm_2_ancestral, .dpmpp_2s_ancestral, .dpmpp_sde, .exp_heun_2_x0, .seeds_2 => 2,
             // Two probes on every step but the last two.
             .heunpp2 => 3,
+            .seeds_3 => 3,
         };
     }
 
@@ -221,6 +242,7 @@ test "dropPenultimate keeps the ends and loses the second-to-last" {
 pub fn stepNoiseSource(kind: Kind, latent_src: noise.Source) noise.Source {
     return switch (kind) {
         .euler_ancestral, .dpm_2_ancestral, .dpmpp_2s_ancestral, .res_multistep_ancestral, .er_sde => .nv_philox,
+        .exp_heun_2_x0, .ddpm, .lcm, .seeds_2, .seeds_3, .sa_solver => .nv_philox,
         else => latent_src,
     };
 }
@@ -261,7 +283,7 @@ pub const Parameterization = enum {
 
     /// `halfLogSnr` inverted, which the samplers that place a probe in lambda need to
     /// get back to a sigma the model can be evaluated at.
-    fn sigmaFor(self: Parameterization, lambda: f64) f64 {
+    pub fn sigmaFor(self: Parameterization, lambda: f64) f64 {
         return switch (self) {
             .flow => 1.0 / (1.0 + @exp(lambda)),
             .eps => @exp(-lambda),
@@ -307,6 +329,10 @@ pub const Stepper = union(enum) {
     res: exp_samplers.ResStepper,
     er_sde: exp_samplers.ErSdeStepper,
     unipc: unipc.UniPcStepper,
+    seeds: seeds.SeedsStepper,
+    sa: sa_solver.SaSolverStepper,
+    gradient: step_samplers.GradientStepper,
+    noise_step: step_samplers.NoiseStepper,
 
     pub const Options = struct {
         /// Noise level. 0 makes a stochastic sampler deterministic; ComfyUI's default
@@ -358,6 +384,28 @@ pub const Stepper = union(enum) {
                 .noise_src = src,
             }, table) },
             .uni_pc, .uni_pc_bh2 => .{ .unipc = try .init(gpa, if (kind == .uni_pc) .bh1 else .bh2, sigmas, n) },
+            .seeds_2, .seeds_3, .exp_heun_2_x0 => .{ .seeds = try .init(gpa, switch (kind) {
+                .seeds_2 => .seeds_2,
+                .seeds_3 => .seeds_3,
+                else => .exp_heun_2_x0,
+            }, sigmas, n, param, .{
+                .eta = opts.eta,
+                .s_noise = opts.s_noise,
+                .seed = opts.seed,
+                .noise_src = src,
+            }, table) },
+            .sa_solver => .{ .sa = try .init(gpa, sigmas, n, param, .{
+                .eta = opts.eta,
+                .s_noise = opts.s_noise,
+                .seed = opts.seed,
+                .noise_src = src,
+            }, table) },
+            .gradient_estimation => .{ .gradient = try .init(gpa, sigmas, n) },
+            .lcm, .ddpm => .{ .noise_step = try .init(gpa, if (kind == .lcm) .lcm else .ddpm, sigmas, n, param, .{
+                .s_noise = opts.s_noise,
+                .seed = opts.seed,
+                .noise_src = src,
+            }) },
             .euler_ancestral, .dpm_2_ancestral, .dpmpp_2s_ancestral => .{ .ancestral = try .init(gpa, kind, sigmas, n, param, .{
                 .eta = opts.eta,
                 .s_noise = opts.s_noise,
@@ -405,8 +453,8 @@ pub const Stepper = union(enum) {
             .ancestral => |*s| try s.step(x, v, i, model),
             .multistep => |*s| s.step(x, v, i),
             .sde => |*s| try s.step(x, v, i),
-            .sde_2s => |*s| try s.step(x, v, i, model),
-            inline .linear, .res, .er_sde, .unipc => |*s| s.step(x, v, i),
+            inline .sde_2s, .seeds => |*s| try s.step(x, v, i, model),
+            inline .linear, .res, .er_sde, .unipc, .sa, .gradient, .noise_step => |*s| s.step(x, v, i),
         }
     }
 
@@ -421,9 +469,9 @@ pub const Stepper = union(enum) {
         };
     }
 
-    /// The most latent-sized buffers a sampler carries across a step: UniPC's
-    /// point, its pending update's start and three model values.
-    pub const max_history = 5;
+    /// The most latent-sized buffers a sampler carries across a step: SA-Solver's
+    /// corrected state, its carried noise and four estimates.
+    pub const max_history = 2 + sa_solver.max_order;
 
     /// What a multistep sampler has to be handed back to resume bit-identically: its
     /// buffers, in the order its `history` arm lists them, and the SDE stepper's
@@ -438,7 +486,7 @@ pub const Stepper = union(enum) {
             return self.bufs[0..self.n];
         }
 
-        fn push(self: *History, b: []const f32) void {
+        pub fn push(self: *History, b: []const f32) void {
             self.bufs[self.n] = b;
             self.n += 1;
         }
@@ -468,7 +516,9 @@ pub const Stepper = union(enum) {
                 h.push(s.x_prev);
                 for (s.models[0..s.n_models]) |m| h.push(m);
             },
-            .euler, .two_stage, .ancestral, .sde_2s => {},
+            .sa => |*s| s.history(&h),
+            .gradient => |*s| if (s.have_old) h.push(s.old_d),
+            .euler, .two_stage, .ancestral, .sde_2s, .seeds, .noise_step => {},
         }
         return if (h.n == 0) null else h;
     }
@@ -501,6 +551,12 @@ pub const Stepper = union(enum) {
             },
             // Without its state UniPC restarts at first order from the resumed point.
             .unipc => |*s| if (hist) |h| if (h.n >= 2) s.restore(h.slice()),
+            inline .seeds, .noise_step => |*s| s.fastForward(start_step),
+            .sa => |*s| {
+                s.fastForward(start_step);
+                if (hist) |h| s.restore(start_step, h.slice());
+            },
+            .gradient => |*s| if (hist) |h| s.restore(h.bufs[0]),
         }
     }
 };
@@ -509,6 +565,9 @@ test {
     _ = linear;
     _ = exp_samplers;
     _ = unipc;
+    _ = seeds;
+    _ = sa_solver;
+    _ = step_samplers;
 }
 
 test "euler and cfg math" {
@@ -1336,6 +1395,14 @@ fn checkTrajectory(gpa: std.mem.Allocator, obj: std.json.ObjectMap, kind: Kind, 
     defer gpa.free(want);
 
     const param: Parameterization = if (std.mem.eql(u8, obj.get("family").?.string, "const")) .flow else .eps;
+    const ladder = try sdSigmasFull(gpa);
+    defer gpa.free(ladder);
+    const table: SigmaTable = if (param == .eps)
+        .{ .discrete = ladder }
+    else if (std.mem.startsWith(u8, name, "zimage"))
+        .{ .discrete_flow = 3.0 }
+    else
+        .{ .flux = default_shift };
     var st = try Stepper.init(gpa, kind, sigmas, x.len, param, .{
         .eta = obj.get("eta").?.float,
         .s_noise = obj.get("s_noise").?.float,
@@ -1344,7 +1411,7 @@ fn checkTrajectory(gpa: std.mem.Allocator, obj: std.json.ObjectMap, kind: Kind, 
         // ancestral samplers and leaves it alone for the tree ones, which is exactly
         // the split the fixtures were generated under.
         .latent_noise_src = .torch_cpu,
-    }, if (std.mem.startsWith(u8, name, "zimage")) .{ .discrete_flow = 3.0 } else .{ .flux = default_shift });
+    }, table);
     defer st.deinit();
 
     var toy: ToyModel = .{ .c = c };
@@ -1492,11 +1559,11 @@ test "the deterministic samplers match ComfyUI, including the two-evaluation one
     }
 }
 
-
 test "the remaining ComfyUI samplers match ComfyUI on both families" {
-    // lms, ipndm(_v), deis, heunpp2, res_multistep(_ancestral), er_sde and UniPC,
-    // each over krea2 and SD schedules and short ones that reach their last-step
-    // branches. `sampler` is ComfyUI's name, which is also `Kind`'s.
+    // lms, ipndm(_v), deis, heunpp2, res_multistep(_ancestral), er_sde, UniPC and the
+    // ones ComfyUI added since, each over krea2 and SD schedules and short ones that
+    // reach their last-step branches. `sampler` is ComfyUI's name, which is also
+    // `Kind`'s.
     const gpa = std.testing.allocator;
     const parsed = try openFixtures(gpa);
     defer parsed.deinit();
@@ -1506,7 +1573,58 @@ test "the remaining ComfyUI samplers match ComfyUI on both families" {
         seen.insert(kind);
         try checkTrajectory(gpa, t.object, kind, traj_tol);
     }
-    try std.testing.expectEqual(@as(usize, 10), seen.count());
+    try std.testing.expectEqual(@as(usize, 17), seen.count());
+}
+
+test "the newer samplers resume bit-identically through history and resumeFrom" {
+    const gpa = std.testing.allocator;
+    const n = 16;
+    const steps = 8;
+    const ladder = try sdSigmasFull(gpa);
+    defer gpa.free(ladder);
+
+    const Run = struct {
+        fn go(a: std.mem.Allocator, kind: Kind, lad: []const f32, x: *[n]f32, from: usize, to: usize, hist_in: ?Stepper.History, hist_out: *[Stepper.max_history][n]f32) !usize {
+            const sigmas = try sdSchedule(a, steps);
+            defer a.free(sigmas);
+            var st = try Stepper.init(a, kind, sigmas, n, .eps, .{ .seed = 4 }, .{ .discrete = lad });
+            defer st.deinit();
+            if (from > 0) st.resumeFrom(from, hist_in);
+            var lin: LinearModel = .{ .a = 0.07, .b = 0.2 };
+            var v: [n]f32 = undefined;
+            for (from..to) |i| {
+                try lin.model().predict(&v, x, sigmas[i]);
+                try st.step(x, &v, sigmas, i, lin.model());
+            }
+            const h = st.history() orelse return 0;
+            for (h.slice(), hist_out[0..h.n]) |b, *o| @memcpy(o, b);
+            return h.n;
+        }
+    };
+
+    for ([_]Kind{ .exp_heun_2_x0, .ddpm, .lcm, .gradient_estimation, .seeds_2, .seeds_3, .sa_solver }) |kind| {
+        errdefer std.debug.print("{s}\n", .{kind.label()});
+        var straight: [n]f32 = undefined;
+        for (&straight, 0..) |*xi, j| xi.* = @as(f32, @floatFromInt(j % 5)) - 2;
+        var split = straight;
+        var dropped = straight;
+        var scratch: [Stepper.max_history][n]f32 = undefined;
+        _ = try Run.go(gpa, kind, ladder, &straight, 0, steps, null, &scratch);
+
+        var carry: [Stepper.max_history][n]f32 = undefined;
+        const nh = try Run.go(gpa, kind, ladder, &split, 0, 5, null, &carry);
+        dropped = split;
+        var hist: Stepper.History = .{};
+        for (carry[0..nh]) |*b| hist.push(b);
+        _ = try Run.go(gpa, kind, ladder, &split, 5, steps, if (nh > 0) hist else null, &scratch);
+        try std.testing.expectEqualSlices(f32, &straight, &split);
+
+        // A sampler that keeps history must need it.
+        if (nh > 0) {
+            _ = try Run.go(gpa, kind, ladder, &dropped, 5, steps, null, &scratch);
+            try std.testing.expect(!std.mem.eql(f32, &straight, &dropped));
+        }
+    }
 }
 
 test "ddim is euler" {

@@ -405,13 +405,13 @@
   copy that reports it
 - sampler: ComfyUI's samplers not yet in `core/sampler.zig`: the `_cfg_pp` family, which
   needs the UNCONDITIONAL prediction as well as the guided one (a second output from the
-  denoiser, not a second call), and the ones ComfyUI has added since (`seeds_2`,
-  `seeds_3`, `sa_solver`, `exp_heun_2_x0`, `gradient_estimation`, `lcm`, `ddpm`).
-  `dpm_fast` / `dpm_adaptive` pick their own step count and do not fit. A new one is a
-  `Kind`, a stepper arm and a fixture in `tools/gen_sampler_fixtures.py`, then a whole
-  render against `tools/render_sd_ref.py`: the toy fixtures cannot see a schedule-side
-  difference (`dropPenultimate`) or a weight a real model is sensitive to below their
-  bound (deis). ComfyUI ships a separate `_RF` body for several and dispatches on `CONST`
+  denoiser, not a second call); `exp_heun_2_x0_sde` and `sa_solver_pece` (a few lines over
+  the seeds and SA bodies; `use_pece` adds an evaluation per step). `dpm_fast` /
+  `dpm_adaptive` pick their own step count and do not fit. A new one is a `Kind`, a stepper
+  arm and a fixture in `tools/gen_sampler_fixtures.py`, then a whole render against
+  `tools/render_sd_ref.py`, read against the reference's own `--force-fp32` render as well
+  as our f32 self-floor (gradient_estimation and lcm sit far below our floor, and ComfyUI's
+  fp16-vs-fp32 shows the same gap). `lcm`'s A1111 name "LCM" is unverified
 - tp-gui fonts: the faces embed uncompressed, 21.5 MB. Measured on the 10 MB CJK
   face in ReleaseFast: std zstd inflates at 22 MB/s (0.77 ratio, ~1 s for the set,
   8 s in Debug), std xz at 27 MB/s (0.70), std flate at 190 MB/s but only 0.86, so

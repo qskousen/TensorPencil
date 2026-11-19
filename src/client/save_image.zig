@@ -628,6 +628,8 @@ test "buildA1111Params records the sampler actually used" {
         .{ .k = .dpmpp_2m_sde, .want = "Sampler: DPM++ 2M SDE," },
         .{ .k = .dpmpp_3m_sde, .want = "Sampler: DPM++ 3M SDE," },
         .{ .k = .dpmpp_2m_sde_heun, .want = "Sampler: DPM++ 2M SDE Heun," },
+        .{ .k = .lcm, .want = "Sampler: LCM," },
+        .{ .k = .seeds_3, .want = "Sampler: seeds_3," },
     }) |c| {
         const s = try tp.pipeline.buildA1111Params(gpa, "p", "", 20, 7.5, 1, 512, 512, "m", .sdxl, c.k, null, .comfy, .original, .comfy, .{});
         defer gpa.free(s);

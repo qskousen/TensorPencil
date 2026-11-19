@@ -199,8 +199,9 @@ pub const SigmaTable = union(enum) {
         };
     }
 
-    /// `model_sampling.percent_to_sigma(percent)`, which ComfyUI offsets a flow
-    /// schedule's first sigma with. Null for SD's, which is never offset.
+    /// `model_sampling.percent_to_sigma(percent)`: the first-sigma offset of a flow
+    /// schedule, and SA-Solver's noise interval. Null where ComfyUI's model sampling
+    /// has no such method.
     pub fn percentToSigma(self: SigmaTable, percent: f64) ?f64 {
         const t = 1.0 - percent;
         return switch (self) {
@@ -208,7 +209,7 @@ pub const SigmaTable = union(enum) {
             // `time_snr_shift` on Python floats, not the table's f32 `discreteFlowSigma`.
             .discrete_flow => |shift| if (shift == 1.0) t else @as(f64, shift) * t / (1 + (@as(f64, shift) - 1) * t),
             .pdd_grid => |g| gridSigma(g, @floatCast(t * pdd_multiplier)),
-            .discrete => null,
+            .discrete => |l| discretePercentToSigma(l, percent),
         };
     }
 
@@ -271,6 +272,19 @@ pub fn gridSigma(grid: []const f32, timestep: f32) f32 {
     const pos = std.math.clamp(timestep / pdd_multiplier, 0, 1) * @as(f32, @floatFromInt(n));
     const i: usize = @min(@as(usize, @intFromFloat(@floor(pos))), n - 1);
     return torchLerp(grid[i], grid[i + 1], pos - @as(f32, @floatFromInt(i)));
+}
+
+/// `ModelSamplingDiscrete.percent_to_sigma`: the ladder's log-sigma lerped at index
+/// `(1 - percent) * 999`, in f32 as torch computes it.
+fn discretePercentToSigma(ladder: []const f32, percent: f64) f64 {
+    if (percent <= 0) return 999999999.9;
+    if (percent >= 1) return 0;
+    const last: f32 = @floatFromInt(ladder.len - 1);
+    const t = std.math.clamp(@as(f32, @floatCast((1 - percent) * 999.0)), 0, last);
+    const lo: usize = @intFromFloat(@floor(t));
+    const hi: usize = @intFromFloat(@ceil(t));
+    const w = t - @floor(t);
+    return @exp((1 - w) * @log(ladder[lo]) + w * @log(ladder[hi]));
 }
 
 /// Whether any of `sigmas` falls between two points of the ascending `grid` rather

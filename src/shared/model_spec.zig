@@ -715,7 +715,7 @@ pub fn traits(fam: Family) Traits {
             .cfg = 5.0,
         },
         // ComfyUI's `image_moss_image_t2i` template: 1024x1024, 25 steps, cfg 2.5,
-        // `simple` (with `er_sde`, which this tree does not have yet).
+        // `simple` with `er_sde`.
         .moss_image => .{
             .label = "MOSS-Image (single-stream DiT)",
             .short = "MOSS-Image",

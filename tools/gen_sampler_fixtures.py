@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Reference fixtures for every sampler in `core/sampler.zig`, the schedulers and
 the Brownian tree, driven through ComfyUI's own code. The stochastic samplers each
-pin their own noise source; `extra` covers the multistep and UniPC samplers, and
-`deis_coeffs` pins DEIS's weights on their own.
+pin their own noise source; `extra` covers the multistep and UniPC samplers and the
+ones ComfyUI added since (seeds, exp_heun_2_x0, sa_solver, gradient_estimation, lcm,
+ddpm), and `deis_coeffs` pins DEIS's weights on their own.
 
 Needs a CUDA device: the ancestral samplers draw on the latent's own device, so a
 CPU-only run would pin the wrong generator (see the `2b` section).
@@ -252,6 +253,39 @@ def cuda_randn_seq(draws=4):
                        for _ in range(draws)])
 
 
+def check_added_corpus(added, const_ms, eps_ms):
+    """The newer samplers' entries must distinguish the settings they pin, or a port
+    that ignored one would still pass."""
+    from comfy.k_diffusion import sa_solver as sas
+    by = {t["name"]: t for t in added}
+
+    def differ(a, b, what):
+        d = max(abs(x - y) for x, y in zip(by[a]["x_out"], by[b]["x_out"]))
+        assert d > 1e-3, f"{a} vs {b} ({what}) differ by only {d}"
+
+    for s in {t["sampler"] for t in added}:
+        fams = {t["family"] for t in added if t["sampler"] == s}
+        assert fams == {"eps", "const"}, f"{s}: families {fams}"
+    for t in added:
+        if t["family"] == "const":
+            assert t["sigmas"][0] == 1.0, f"{t['name']} does not exercise the first-sigma offset"
+    for s in ("seeds_2", "seeds_3"):
+        differ(f"sd_{s}_10", f"sd_{s}_10_v1", "eta / s_noise")
+        differ(f"sd_{s}_10", f"sd_{s}_10_v2", "noise on / off")
+        differ(f"krea2_{s}_8", f"krea2_{s}_8_v2", "noise on / off, flow")
+    for s in ("sa_solver", "lcm"):
+        differ(f"sd_{s}_10", f"sd_{s}_10_v1", "s_noise")
+        differ(f"krea2_{s}_8", f"krea2_{s}_8_v1", "s_noise, flow")
+    # exp_heun_2_x0 is seeds_2's body at r = 1 with phi_2; at eta 0 the two must differ.
+    differ("sd_exp_heun_2_x0_10", "sd_seeds_2_10_v2", "r and solver_type")
+    # SA-Solver's noise is on only inside its percent_to_sigma interval: each
+    # family's schedule must take steps both inside and outside it.
+    for ms, name in ((eps_ms, "sd_sa_solver_10"), (const_ms, "krea2_sa_solver_8")):
+        tau = sas.get_tau_interval_func(ms.percent_to_sigma(0.2), ms.percent_to_sigma(0.8))
+        taus = {tau(s) for s in by[name]["sigmas"][1:-1]}
+        assert taus == {0.0, 1.0}, f"{name}: tau only takes {taus}"
+
+
 def const_sampling(shift=1.15):
     """krea2 / flux: `ModelSamplingFlux` + `CONST`, exactly what `model_sampling()`
     composes for `ModelType.FLUX`."""
@@ -496,6 +530,52 @@ def main():
     ):
         t["sampler"] = "er_sde"
         extra.append(t)
+
+    # The samplers ComfyUI added since. The deterministic ones on the CPU, the ones
+    # drawing from `default_noise_sampler` on CUDA. exp_heun_2_x0 runs seeds_2's body
+    # with r = 1 and phi_2; seeds_*, exp_heun and sa_solver offset a flow schedule's
+    # first sigma, which the krea2 and Z-Image entries (sigmas[0] == 1) exercise.
+    zimg8 = comfy.samplers.calculate_sigmas(zimg_ms, "simple", 8).tolist()
+    added = []
+    for sname, fn in (
+        ("exp_heun_2_x0", kds.sample_exp_heun_2_x0),
+        ("gradient_estimation", kds.sample_gradient_estimation),
+    ):
+        for t in (
+            plain_trajectory(f"krea2_{sname}_8", fn, const_ms, simple_schedule(8)),
+            plain_trajectory(f"zimage_{sname}_8", fn, zimg_ms, zimg8),
+            plain_trajectory(f"sd_{sname}_10", fn, eps_ms, sd_sigmas(10)),
+            plain_trajectory(f"sd_{sname}_2", fn, eps_ms, sd_sigmas(2)),
+        ):
+            t["sampler"] = sname
+            added.append(t)
+    for sname, fn, kws in (
+        ("seeds_2", kds.sample_seeds_2, (dict(eta=1.0, s_noise=1.0), dict(eta=0.5, s_noise=0.9), dict(eta=0.0, s_noise=1.0))),
+        ("seeds_3", kds.sample_seeds_3, (dict(eta=1.0, s_noise=1.0), dict(eta=0.5, s_noise=0.9), dict(eta=0.0, s_noise=1.0))),
+        ("sa_solver", kds.sample_sa_solver, (dict(s_noise=1.0), dict(s_noise=0.9))),
+        ("lcm", kds.sample_lcm, (dict(s_noise=1.0), dict(s_noise=0.9))),
+        ("ddpm", kds.sample_ddpm, (dict(),)),
+    ):
+        for k, kw in enumerate(kws):
+            sfx = "" if k == 0 else f"_v{k}"
+            runs = [
+                noisy_trajectory(f"sd_{sname}_10{sfx}", fn, eps_ms, sd_sigmas(10), **kw),
+                noisy_trajectory(f"krea2_{sname}_8{sfx}", fn, const_ms, simple_schedule(8), **kw),
+            ]
+            if k == 0:
+                runs += [
+                    noisy_trajectory(f"zimage_{sname}_8", fn, zimg_ms, zimg8, **kw),
+                    noisy_trajectory(f"sd_{sname}_20", fn, eps_ms, sd_sigmas(20), **kw),
+                    noisy_trajectory(f"sd_{sname}_2", fn, eps_ms, sd_sigmas(2), **kw),
+                ]
+            for t in runs:
+                t["sampler"] = sname
+                # `noisy_trajectory` records eta only when passed; ddpm, lcm and
+                # sa_solver take none, and sa_solver's tau is eta 1.
+                t["eta"] = kw.get("eta", 1.0)
+                added.append(t)
+    check_added_corpus(added, const_ms, eps_ms)
+    extra += added
 
     # DEIS's weights on their own: a real model is sensitive to them far below what a
     # trajectory bound can see (an f64 port moves ComfyUI's render 30 dB).
