@@ -14,3 +14,5 @@ __pycache__/
 /testdata/gpu-tests
 # Comparison builds for an interleaved A/B (`zig build -p zig-out-<tag>`).
 /zig-out-*/
+# The todo loop's per-item log (`todo-log/INDEX.md`).
+/todo-log/
