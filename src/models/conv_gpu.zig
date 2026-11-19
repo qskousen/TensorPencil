@@ -74,7 +74,7 @@ pub fn conv2dEpi(ctx: *Context, patch: *DeviceBuffer, dst: *DeviceBuffer, src: *
 /// the relu fused when `relu`; returns how many output positions it wrote, 0 when the
 /// conv does not fit it.
 fn convFused(ctx: *Context, dst: *DeviceBuffer, src: *const DeviceBuffer, h: usize, w: usize, cv: Conv2d, mode: SampleMode, oh: usize, ow: usize, relu: bool) !usize {
-    if (cv.k != 3 or cv.co % Context.conv_coop_wgn != 0 or cv.ci % 32 != 0) return 0;
+    if (cv.k != 3 or cv.co % Context.conv_coop_wgn_min != 0 or cv.ci % 32 != 0) return 0;
     if (ops.matmul.probe != null or dual_table.force_conv_patch or conv_cuda.disable_conv_pipe) return 0;
     if (src.dt == .f32 or (dst.dt != src.dt and dst.dt != .f32)) return 0;
     if (try ctx.coopOperandBf16(src.*, dst.*) != (src.dt == .bf16)) return 0;

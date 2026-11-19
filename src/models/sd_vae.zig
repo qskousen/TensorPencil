@@ -363,6 +363,17 @@ pub fn scoresBand(n: usize) usize {
     return qb;
 }
 
+/// Query rows per band of the Vulkan tensor-core attention (`sd_vae_gpu.Dev.attnBand`),
+/// which holds an f32 scores band and its f16 probabilities, 6 bytes an entry over
+/// `seq_pad` keys: whole `tile`s of rows, within `scoresBand`'s 256 MB.
+pub fn coopScoresBand(seq_pad: usize, tile: usize) usize {
+    const cap: usize = (256 << 20) / 6;
+    return @min(seq_pad, @max(tile, cap / seq_pad / tile * tile));
+}
+
+/// The widest tile `coopScoresBand` is asked for, which pads the most.
+pub const coop_band_tile_max: usize = 256;
+
 pub const ActWidths = struct { wide: u64, out: u64 };
 
 pub fn activationElems(cfg: Config, zh: usize, zw: usize) ActWidths {
@@ -631,11 +642,14 @@ pub const Decoder = struct {
         // it here is what would make the ladder attempt a whole-image decode that cannot
         // fit and discover it as an allocation failure.
         // `scores_resident` is the Vulkan arm, which materializes ONE QUERY BAND
-        // of the plane (`sd_vae_gpu.scoresBand`), not the whole `seq²`. Both GPU
+        // of the plane (`scoresBand`), not the whole `seq²`. Both GPU
         // arms also keep a k-major f32 copy of Q and K.
-        const band: u64 = scoresBand(@intCast(seq));
+        // Whichever of its two paths holds more: the f32 band, or the tensor-core path's
+        // f32 band plus f16 probabilities over padded keys.
+        const pad = std.mem.alignForward(u64, seq, coop_band_tile_max);
+        const band_bytes = @max(@as(u64, scoresBand(@intCast(seq))) * seq * 4, @as(u64, coopScoresBand(@intCast(pad), coop_band_tile_max)) * pad * 6);
         const attn = 4 * seq * self.cfg.innermost() * 4 +
-            if (scores_resident) 2 * seq * self.cfg.innermost() * 4 + band * seq * 4 else 0;
+            if (scores_resident) 2 * seq * self.cfg.innermost() * 4 + band_bytes else 0;
         // The activation buffers narrow with a 16-bit chain; the attention scratch does
         // not (q/k/v/out stay f32, they are at latent resolution, and both GPU
         // attention paths take f32 buffers).

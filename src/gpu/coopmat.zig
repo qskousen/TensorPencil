@@ -5064,7 +5064,9 @@ test "the implicit-GEMM conv assembles at every operand, output and fragment sha
     const ta = std.testing.allocator;
     for ([_]bool{ false, true }) |bf| for ([_]bool{ false, true }) |out_f32| for ([_][2]u32{ .{ 16, 16 }, .{ 8, 8 } }) |fr| {
         errdefer std.debug.print("conv coop bf16={} out_f32={} frag={any}\n", .{ bf, out_f32, fr });
-        const code = try buildGemmShared(ta, true, false, false, false, bf, fr[0], fr[1], 64, 32, .{ .out_f32 = out_f32 });
-        ta.free(code);
+        for ([_]u32{ 32, 64 }) |wn| {
+            const code = try buildGemmShared(ta, true, false, false, false, bf, fr[0], fr[1], 64, wn, .{ .out_f32 = out_f32 });
+            ta.free(code);
+        }
     };
 }

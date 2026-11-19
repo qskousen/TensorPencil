@@ -775,7 +775,7 @@ Gates: `zig build test` (SenseNova's layout offsets pinned against
 | **GEMM / linear** | `ops/matmul.zig` | `opMatmul`/`opMatmulCoop*` | hand hgemm/igemm/i4gemm | cuBLASLt | see §7 |
 | **Conv2d** (patch gather + GEMM, fused 2× upsample) | ✅ f32 | ✅ f16-TC (co≥96) / f32 | ✅ | ✅ (cuDNN NHWC conv for stride-1 3×3; gather for stride-2 and upsample) | f32 weights; f16 TC wide-co; f16 or bf16 activation storage either side |
 | **Attention** (DiT GQA 48/12, hd128) | f32 | f16 two-pass TC (+flash), `models/attn_gpu.zig` | `opAttnTC`: fused `flash_attn` (`kernels.buildFlashAttn`) at hd 64/128, f32 scores in registers | cuDNN SDPA | f16/bf16 operands |
-| **VAE mid-block attn** | f32 | f32 scores plane, query-banded | TC flash, f32 scores band | cuDNN SDPA | see below |
+| **VAE mid-block attn** | f32 | SD/Flux: the f16 coop GEMM around an f32 scores band and f16 probabilities (`attnBand`); f32 kernels without a coop GEMM. Wan: f16 scores (`attnCoop`) | TC flash, f32 scores band | cuDNN SDPA | see below |
 | **ComfyUI int8 attention** (a checkpoint's `comfy_attention.config`; hd 128, more than 1024 keys) | `ops/sage_attn.zig` | ✗ (ordinary attention) | `opSageAttn` (`gpu/cuda/sage.zig`): byte-identical to comfy-kitchen's kernels | ↤ | Q/K/V f32, f16 or bf16 |
 | RMSNorm + AdaLN modulate | ✅ | `rms_apply_mod`/`modulate` or `rms_mod` (dual) | `rms_mod` (dual) | ↤ | f32 (+h16) |
 | Weighted RMSNorm (sandwich, hidden) | ✅ | `rmsnorm` via `opRmsNorm` (dual, subgroup per row) | `rmsnorm` (dual); hand `qk_rmsnorm_par` for <64 rows at ≥1024 wide | ↤ | f32/f16 |
@@ -789,7 +789,7 @@ Gates: `zig build test` (SenseNova's layout offsets pinned against
 | GroupNorm (Welford) | ✅ | `gn_stats`/`gn_combine`/`gn_apply` | ↤ same names | ↤ | f32/h16 |
 | im2col | ✅ | `im2col`, `im2col_sd` | ↤ | ↤ | f32/h16 |
 | 3x3 patch into 16-bit operand | | `im2col_h16`/`im2col_bf16` (`opConvCoop`) | `opConvGemm16` | ↤ | f16/bf16 |
-| 3x3 conv as an implicit GEMM (no patch; stride 1, 2 and the fused upsample) | | `coopmat.ConvGemm` (`opConvCoopFused`): whole 128-row tiles, bias and relu in the epilogue, the rest of the rows through `opConvCoop` | `hconv_pipe`/`bconv_pipe` (`opConvPipe`): bias, residual and relu in the epilogue | ↤ | a 16-bit source at the operand type, `ci % 32 == 0`, `co % 64 == 0`; out at it or f32 |
+| 3x3 conv as an implicit GEMM (no patch; stride 1, 2 and the fused upsample) | | `coopmat.ConvGemm` (`opConvCoopFused`): whole 128-row tiles, 128 columns where `co` allows (64 else), bias and relu in the epilogue, the rest of the rows through `opConvCoop` | `hconv_pipe`/`bconv_pipe` (`opConvPipe`): bias, residual and relu in the epilogue | ↤ | a 16-bit source at the operand type, `ci % 32 == 0`, `co % 64 == 0`; out at it or f32 |
 | 3x3 conv with `co <= 4` | | `conv3_narrow` (dual) | ↤ | ↤ | any source, f32 repacked weight |
 | f32 [0,1] to RGB8 bytes | ✅ | `rgb8_pack` (dual) | ↤ | ↤ | the approx VAEs' last step |
 | nearest-2× upsample | explicit | fused into im2col | fused into im2col | ↤ | — |
@@ -800,8 +800,9 @@ Gates: `zig build test` (SenseNova's layout offsets pinned against
 differ).
 
 Every diffusion family's Vulkan tensor-core attention is `models/attn_gpu.zig` (`core`,
-`stage`, `run` / `attn_full`); the SD VAE's single wide head (`opAttnScoresVae`) is its own
-kernel. A dense weight on the f16 plan (`h16_*`) reads and writes a 16-bit activation as is
+`stage`, `run` / `attn_full`); the Wan VAE's 384-wide head (`opAttnScoresVae`) is its own
+kernel, and the SD/Flux VAE's 512-wide one runs the f16 coop GEMM around an f32 scores band
+(`sd_vae_gpu.Dev.attnBand`). A dense weight on the f16 plan (`h16_*`) reads and writes a 16-bit activation as is
 on every arm (`opGemm16`, `opMatmulCoopF16W`); below `h16_min_co` output rows only an
 all-f32 linear takes the f32 GEMM, and only the int8 preps widen a 16-bit activation off the
 vendor arm. A device buffer carries its dtype (`DeviceBuffer.dt`), and conv, GroupNorm, add,
@@ -819,7 +820,8 @@ Vulkan and both CUDA arms):
 - Norms are subgroup/warp per row, never thread per row. ⚠️ The row sum is a tree, so it is
   not bit-identical to a serial norm.
 - The SD/Flux VAE mid-block logits exceed f16's range, so its scores stay f32 on every arm.
-  ⚠️ `sd_vae.scoresBand` is shared by the decoder and `estimatePeakBytes`; keep it one constant.
+  ⚠️ `sd_vae.scoresBand` and `coopScoresBand` are shared by the decoders and
+  `estimatePeakBytes`; keep each one function.
 - ⚠️ `attn_out` runs its OWN online softmax; a softmax pass between it and `attn_scores`
   exponentiates twice and renders plausible and wrong.
 - ⚠️ `opMatmul`'s `y_off` / `x_off` are BYTES on Vulkan and elements on CUDA.

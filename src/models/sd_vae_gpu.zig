@@ -39,13 +39,8 @@ const Config = sd_vae.Config;
 const none: DeviceBuffer = .{ .buf = .null_handle, .mem = .null_handle, .size = 0 };
 
 /// The head width the mid-block attends at: LDM's `AttnBlock` uses one head over
-/// every channel, and the innermost level is 512 wide in both SD1.5 and SDXL. This
-/// decoder keeps its scores in f32, so no f16 coop scores kernel is built for it.
+/// every channel, and the innermost level is 512 wide in both SD1.5 and SDXL.
 const attn_hd: usize = 512;
-
-/// Scores-plane budget before the query dimension is tiled.
-
-/// Interleaved chunks per row in the two-pass softmax.
 
 const Bufs = struct {
     /// Running activation, plus two scratches (`u` carries both of a resnet's
@@ -65,7 +60,8 @@ const Bufs = struct {
     /// Mid-block attention. `aq`/`ak`/`av` are the f32 projections, `ao` the f32
     /// output, `s` one query band of the scores plane. `qh`/`kh` are k-major f32
     /// copies of Q and K on the f32 path, and f16 Q and k-major K on the tensor-core
-    /// one, which also keeps f16 V in `vh` and the softmax table in `pt`/`md`.
+    /// ones, which also keep f16 V in `vh`, the softmax table in `pt`/`md`, and
+    /// (`Dev.attnBand`) the band's f16 probabilities in `pp`.
     aq: DeviceBuffer = none,
     ak: DeviceBuffer = none,
     av: DeviceBuffer = none,
@@ -75,6 +71,7 @@ const Bufs = struct {
     s: DeviceBuffer = none,
     pt: DeviceBuffer = none,
     md: DeviceBuffer = none,
+    pp: DeviceBuffer = none,
     ao: DeviceBuffer = none,
 
     fn deinit(self: *Bufs, ctx: *Context) void {
@@ -119,9 +116,9 @@ pub fn decode(
     // TWO widths, not one. `u` only ever receives a convolution's OUTPUT, so it
     // peaks one level narrower than `x`/`t`, see `sd_vae.activationElems`.
     const widths = sd_vae.activationElems(cfg, lat_h, lat_w);
-    // The attention pads its rows to 128, so `x`/`t` must clear that too.
+    // The attention pads its rows to its tile, so `x`/`t` must clear that too.
     const max_elems = @max(
-        std.mem.alignForward(usize, lat_h * lat_w, 128) * cfg.innermost(),
+        std.mem.alignForward(usize, lat_h * lat_w, sd_vae.coop_band_tile_max) * cfg.innermost(),
         @as(usize, @intCast(widths.wide)),
     );
 
@@ -142,14 +139,15 @@ pub fn decode(
 
     // f32 scores (the Flux VAE's logits reach 9.95e6, 152x past f16), one query band
     // of them: the whole `seq²` at a 1056x1584 render is 2.73 GB.
-    try sizeAttn(ctx, &bufs, lat_h * lat_w, attn_hd);
+    const band_attn = !force_f32_attn and bandPad(ctx) != null;
+    if (band_attn) try sizeBandAttn(ctx, &bufs, lat_h * lat_w, attn_hd) else try sizeAttn(ctx, &bufs, lat_h * lat_w, attn_hd);
     // The widest patch row is 9 x the innermost width.
     const patch_len = 9 * cfg.innermost();
     try ctx.ensureDeviceBuffer(&bufs.patch, conv_gpu.convBand(max_elems, patch_len) * patch_len * 4);
 
     try ctx.beginBatch();
     errdefer if (ctx.batching) ctx.endBatch() catch {};
-    const ext = try dev.body(Dev{ .ctx = ctx, .gpa = gpa, .bufs = &bufs, .cats = &cats, .groups = cfg.norm_groups, .eps = cfg.norm_eps }, dec, lat_h, lat_w, cancel);
+    const ext = try dev.body(Dev{ .ctx = ctx, .gpa = gpa, .bufs = &bufs, .cats = &cats, .groups = cfg.norm_groups, .eps = cfg.norm_eps, .band_attn = band_attn }, dec, lat_h, lat_w, cancel);
     try ctx.endBatch();
 
     const rgb = try gpa.alloc(f32, ext[0] * ext[1] * 3);
@@ -221,6 +219,36 @@ fn sizeAttn(ctx: *Context, bufs: *Bufs, n: usize, c: usize) !void {
     try ctx.ensureDeviceBuffer(&bufs.s, sd_vae.scoresBand(n) * n * 4);
 }
 
+/// Sends the SD/Flux mid-block attention down the f32 kernels instead of `Dev.attnBand`,
+/// to A/B the two.
+pub var force_f32_attn = false;
+
+/// The row padding `Dev.attnBand` runs at, a whole number of the coop GEMM's tiles both
+/// ways, or null where the device has no f16 coop GEMM or a tile `sd_vae`'s estimate
+/// does not cover.
+fn bandPad(ctx: *const Context) ?usize {
+    if (ctx.pipe_coop_f16w == .null_handle) return null;
+    const pad: usize = @max(128, ctx.coop_wg_m, ctx.coop_wg_n);
+    if (pad > sd_vae.coop_band_tile_max or attn_hd % ctx.coop_wg_n != 0) return null;
+    return pad;
+}
+
+/// `Dev.attnBand`'s scratch for `n` positions of a `c`-wide head: f32 projections, f16
+/// Q, k-major K and V over padded rows, the f32 output over them too, and one query
+/// band of f32 scores and f16 probabilities (`sd_vae.coopScoresBand`).
+fn sizeBandAttn(ctx: *Context, bufs: *Bufs, n: usize, c: usize) !void {
+    const pad = bandPad(ctx).?;
+    const seq_pad = std.mem.alignForward(usize, n, pad);
+    const qb = sd_vae.coopScoresBand(seq_pad, pad);
+    inline for (.{ "aq", "ak", "av" }) |f| try ctx.ensureDeviceBuffer(&@field(bufs, f), n * c * 4);
+    try ctx.ensureDeviceBuffer(&bufs.ao, seq_pad * c * 4);
+    inline for (.{ "qh", "kh", "vh" }) |f| try ctx.ensureDeviceBuffer(&@field(bufs, f), seq_pad * c * 2);
+    try ctx.ensureDeviceBuffer(&bufs.s, qb * seq_pad * 4);
+    try ctx.ensureDeviceBuffer(&bufs.pp, qb * seq_pad * 2);
+    try ctx.ensureDeviceBuffer(&bufs.pt, qb * coop_chunks * 2 * 4);
+    try ctx.ensureDeviceBuffer(&bufs.md, qb * 2 * 4);
+}
+
 /// Query rows per band of the tensor-core path's f16 scores plane, a multiple of 128.
 fn coopBand(n: usize) usize {
     const seq_pad = std.mem.alignForward(usize, n, 128);
@@ -255,6 +283,8 @@ const Dev = struct {
     eps: f32 = 0,
     /// The mid-block attention on tensor cores with f16 scores (`attnCoop`).
     coop_attn: bool = false,
+    /// The mid-block attention on tensor cores with an f32 scores band (`attnBand`).
+    band_attn: bool = false,
 
     pub fn conv(d: Dev, dst: *DeviceBuffer, src: *const DeviceBuffer, h: usize, w: usize, cv: Conv2d, mode: conv_gpu.SampleMode, act_div: f32) !void {
         const oh = if (mode == .upsample2x) 2 * h else h;
@@ -310,6 +340,7 @@ const Dev = struct {
     /// `attn_scores`: one exponentiates twice, finite, plausible, and wrong by rel L2 0.26.
     pub fn attnCore(d: Dev, n: usize, ch: usize) !void {
         if (d.coop_attn) return d.attnCoop(n, ch);
+        if (d.band_attn) return d.attnBand(n, ch);
         const b = d.bufs;
         std.debug.assert(ch % 8 == 0);
         // Per-head k-major (one head here), so the scores kernel loads contiguously.
@@ -428,13 +459,68 @@ const Dev = struct {
         }
     }
 
+    /// `attnCore` on tensor cores for logits f16 cannot hold: f16 Q (the softmax scale
+    /// prefolded), k-major K and V, then per query band the scores into an f32 band,
+    /// the softmax table over its `n` real keys, the probabilities as f16, and P@V into
+    /// that band's rows of `ao`, both products on the f16 coop GEMM with f32
+    /// accumulators. Only the scores are f32; P is a probability, which f16 holds.
+    fn attnBand(d: Dev, n: usize, c: usize) !void {
+        const b = d.bufs;
+        const ctx = d.ctx;
+        const pad = bandPad(ctx).?;
+        const seq_pad = std.mem.alignForward(usize, n, pad);
+        const scale = 1.0 / @sqrt(@as(f32, @floatFromInt(c)));
+        ctx.independent(3);
+        try ctx.opElt(.f32_to_h16, b.aq, null, null, b.qh, .{ .u0 = @intCast(seq_pad * c / 2), .u1 = @intCast(n * c), .f0 = scale }, seq_pad * c / 2, 1, 1);
+        try ctx.opElt(.gather_kmajor_h16, b.ak, null, null, b.kh, .{
+            .u0 = @intCast(c * seq_pad / 2),
+            .u1 = @intCast(c),
+            .u2 = @intCast(seq_pad),
+            .u3 = @intCast(n),
+            .u4 = 1,
+        }, c * seq_pad / 2, 1, 1);
+        try ctx.opElt(.f32_to_h16, b.av, null, null, b.vh, .{ .u0 = @intCast(seq_pad * c / 2), .u1 = @intCast(n * c), .f0 = 1.0 }, seq_pad * c / 2, 1, 1);
+
+        const qb = sd_vae.coopScoresBand(seq_pad, pad);
+        var q0: usize = 0;
+        while (q0 < seq_pad) : (q0 += qb) {
+            const rows = @min(qb, seq_pad - q0);
+            const valid = @min(rows, n -| q0);
+            const qv = try ctx.view(b.qh, q0 * c * 2, rows * c * 2);
+            const ov = try ctx.view(b.ao, q0 * c * 4, rows * c * 4);
+            if (!try ctx.opCoopGemmF16(b.s, qv, b.kh, rows, seq_pad, c)) return error.NoSuitableDevice;
+            if (valid > 0) {
+                try ctx.opElt(.softmax_partial_f32, b.s, null, null, b.pt, .{
+                    .u0 = @intCast(valid * coop_chunks),
+                    .u1 = @intCast(coop_chunks),
+                    .u2 = @intCast(n),
+                    .u3 = @intCast(seq_pad),
+                    .u5 = 0,
+                }, valid * coop_chunks, 1, 1);
+                try ctx.opElt(.softmax_combine, b.pt, null, null, b.md, .{
+                    .u0 = @intCast(valid),
+                    .u1 = @intCast(coop_chunks),
+                    .u2 = @intCast(n),
+                    .u3 = @intCast(seq_pad),
+                }, valid, 1, 1);
+            }
+            try ctx.opElt(.attn_p16, b.s, b.md, null, b.pp, .{
+                .u0 = @intCast(rows * seq_pad / 2),
+                .u1 = @intCast(seq_pad),
+                .u2 = @intCast(n),
+                .u3 = @intCast(valid),
+            }, rows * seq_pad / 2, 1, 1);
+            if (!try ctx.opCoopGemmF16(ov, b.pp, b.vh, rows, c, seq_pad)) return error.NoSuitableDevice;
+        }
+    }
+
     /// The attention scratch, above all the O(seq²) scores plane, sits at the START
     /// (the mid-block runs at latent resolution) and would otherwise stay resident
     /// through the whole 8x upsampling. `endBatch` waits, so no recorded dispatch
     /// still references these buffers when they are destroyed.
     pub fn midDone(d: Dev) !void {
         try d.ctx.endBatch();
-        inline for (.{ "aq", "ak", "av", "qh", "kh", "vh", "s", "pt", "md", "ao" }) |f| d.ctx.tensorDestroy(&@field(d.bufs, f));
+        inline for (.{ "aq", "ak", "av", "qh", "kh", "vh", "s", "pt", "md", "pp", "ao" }) |f| d.ctx.tensorDestroy(&@field(d.bufs, f));
         try d.ctx.beginBatch();
     }
 };

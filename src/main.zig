@@ -1000,6 +1000,12 @@ fn runCommand(arena: std.mem.Allocator, io: Io, args: []const [:0]const u8, gpa:
             \\      --decode-bench N   skip sampling; decode one random latent of
             \\                         --width x --height N times through the
             \\                         session and print each decode's time
+            \\      --vae-attn tc      the SD/Flux VAE's mid-block attention on Vulkan:
+            \\                         tensor cores with an f32 scores band (default),
+            \\                         or `f32` for the f32 kernels, to A/B the two
+            \\      --conv-path implicit  3x3 convs as the implicit GEMM where they
+            \\                         fit (default), or `gather` for the patch
+            \\                         gather + GEMM, to A/B the two
             \\      --shift 1.15       flow-matching sigma shift
             \\      --sampler euler    sampler, each ComfyUI's of that name:
             \\                         euler | euler_ancestral | heun | dpm_2
@@ -9562,6 +9568,16 @@ fn generate(arena: std.mem.Allocator, io: Io, stdout: *Io.Writer, args: []const 
             repeat = try std.fmt.parseInt(usize, val, 10);
         } else if (std.mem.eql(u8, flag, "--decode-bench")) {
             decode_bench = try std.fmt.parseInt(usize, val, 10);
+        } else if (std.mem.eql(u8, flag, "--vae-attn")) {
+            if (std.mem.eql(u8, val, "f32")) TensorPencil.models.sd_vae_gpu.force_f32_attn = true else if (!std.mem.eql(u8, val, "tc")) {
+                std.log.err("--vae-attn: expected tc|f32 (got '{s}')", .{val});
+                return error.InvalidArgs;
+            }
+        } else if (std.mem.eql(u8, flag, "--conv-path")) {
+            if (std.mem.eql(u8, val, "gather")) conv_cuda.disable_conv_pipe = true else if (!std.mem.eql(u8, val, "implicit")) {
+                std.log.err("--conv-path: expected implicit|gather (got '{s}')", .{val});
+                return error.InvalidArgs;
+            }
         } else if (std.mem.eql(u8, flag, "--negative")) {
             opts.negative = val;
         } else if (std.mem.eql(u8, flag, "--ref-image")) {

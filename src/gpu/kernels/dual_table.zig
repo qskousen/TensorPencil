@@ -578,6 +578,8 @@ pub const entries = [_]Entry{
     .{ .name = "add_relu_f16", .wg = elem_wg },
     .{ .name = "add_relu_bf16", .wg = elem_wg },
     .{ .name = "rgb8_pack", .wg = elem_wg },
+    .{ .name = "softmax_partial_f32", .wg = elem_wg },
+    .{ .name = "attn_p16", .wg = elem_wg },
     .{ .name = "conv3_narrow_f32_f32", .wg = elem_wg },
     .{ .name = "conv3_narrow_f32_f16", .wg = elem_wg },
     .{ .name = "conv3_narrow_f32_bf16", .wg = elem_wg },

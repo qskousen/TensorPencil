@@ -1055,6 +1055,8 @@ const bodies = .{
     .{ "add_relu_f16", At(elt.addRelu, .f16).run },
     .{ "add_relu_bf16", At(elt.addRelu, .bf16).run },
     .{ "rgb8_pack", elt.rgb8Pack },
+    .{ "softmax_partial_f32", elt.softmaxPartialF32 },
+    .{ "attn_p16", elt.attnP16 },
     .{ "conv3_narrow_f32_f32", At2(elt.conv3Narrow, .f32, .f32).run },
     .{ "conv3_narrow_f32_f16", At2(elt.conv3Narrow, .f32, .f16).run },
     .{ "conv3_narrow_f32_bf16", At2(elt.conv3Narrow, .f32, .bf16).run },

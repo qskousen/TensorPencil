@@ -1806,6 +1806,50 @@ pub inline fn softmaxPartial(e: Env) void {
     e.st(.d, i * 2 + 1, dsum);
 }
 
+/// `softmaxPartial` over an f32 scores row, for logits f16 cannot hold. a = S (f32),
+/// the rest as `softmaxPartial`.
+pub inline fn softmaxPartialF32(e: Env) void {
+    const i = k.elem(e) orelse return;
+    const nch = e.u(1);
+    const chunk = i % nch;
+    const qz = i / nch;
+    const rows = if (e.u(4) != 0) e.u(4) else e.u(2);
+    const q = qz % rows;
+    const z = qz / rows;
+    const base = z * e.u(5) + q * e.u(3);
+    var m: f32 = -3.4e38;
+    var dsum: f32 = 0;
+    var j = chunk;
+    while (j < e.u(2)) : (j += nch) {
+        const sc = e.ld(.a, base + j);
+        const mn = @max(m, sc);
+        dsum = dsum * k.exp(m - mn) + k.exp(sc - mn);
+        m = mn;
+    }
+    e.st(.d, i * 2, m);
+    e.st(.d, i * 2 + 1, dsum);
+}
+
+/// The probabilities of an f32 scores band as f16 pairs: d[q][j] = exp(a[q][j] - m[q]) *
+/// (1/d)[q] for q below u3 and j below u2, zero elsewhere, so a P@V GEMM over the padded
+/// band reads no padding. a = S (f32), b = md [rows] x {m, 1/d}. u0 = words, u1 = row
+/// stride (even), u2 = valid cols, u3 = valid rows.
+pub inline fn attnP16(e: Env) void {
+    const i = k.elem(e) orelse return;
+    const q = (2 * i) / e.u(1);
+    const j0 = (2 * i) % e.u(1);
+    var p: [2]f32 = .{ 0, 0 };
+    if (q < e.u(3)) {
+        const m = e.ld(.b, 2 * q);
+        const inv = e.ld(.b, 2 * q + 1);
+        inline for (0..2) |h| {
+            const j = j0 + @as(u32, h);
+            if (j < e.u(2)) p[h] = k.exp(e.ld(.a, 2 * i + @as(u32, h)) - m) * inv;
+        }
+    }
+    e.stW(.d, i, k.packH16(p[0], p[1]));
+}
+
 /// Fold the chunk partials of one (z, q) into the row max and reciprocal sum.
 /// a = partials, d = md [z][rows_pad] x {m, 1/d}. u0 = z*rows, u1 = nchunks,
 /// u2 = rows, u3 = rows_pad.
