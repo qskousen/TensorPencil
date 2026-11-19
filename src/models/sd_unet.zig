@@ -1797,3 +1797,170 @@ test "a config mismatch on the y conditioning is refused, not absorbed" {
         forward(&u, io, gpa, &ws, out, x, lat, lat, 250, ctx, ctx_seq, null),
     );
 }
+
+// --- scratch use -------------------------------------------------------------
+
+/// Two levels, attention at the outer one, and convolutions at least 64 wide so they
+/// stay in checkpoint order the way a real file's do (`quant_weight.convWeights`).
+const toy: Config = .{
+    .channels = 4,
+    .model_channels = 64,
+    .channel_mult = &.{ 1, 2 },
+    .layers_per_block = 1,
+    .attn_levels = &.{ true, false },
+    .transformer_depth = &.{ 1, 1 },
+    .heads = .{ .count = 2 },
+    .context_dim = 32,
+    .linear_proj = false,
+    .adm_channels = null,
+    .time_embed_dim = 128,
+    .norm_groups = 32,
+    .norm_eps = 1e-5,
+};
+
+/// A safetensors file of f16 noise under every name `UNet.load` reads for `cfg`
+/// (SD1.5-style: conv projections, no `y`).
+const ToyCheckpoint = struct {
+    gpa: std.mem.Allocator,
+    rng: std.Random,
+    header: std.ArrayList(u8) = .empty,
+    data: std.ArrayList(u8) = .empty,
+
+    fn deinit(t: *ToyCheckpoint) void {
+        t.header.deinit(t.gpa);
+        t.data.deinit(t.gpa);
+    }
+
+    fn tensor(t: *ToyCheckpoint, name: []const u8, shape: []const usize) !void {
+        var n: usize = 1;
+        for (shape) |d| n *= d;
+        const off = t.data.items.len;
+        for (0..n) |_| {
+            const v: f16 = @floatCast((t.rng.float(f32) * 2 - 1) * 0.05);
+            try t.data.appendSlice(t.gpa, std.mem.asBytes(&v));
+        }
+        try t.header.print(t.gpa, "{s}\"{s}\":{{\"dtype\":\"F16\",\"shape\":[", .{ if (t.header.items.len > 1) "," else "", name });
+        for (shape, 0..) |d, i| try t.header.print(t.gpa, "{s}{d}", .{ if (i > 0) "," else "", d });
+        try t.header.print(t.gpa, "],\"data_offsets\":[{d},{d}]}}", .{ off, t.data.items.len });
+    }
+
+    fn param(t: *ToyCheckpoint, base: []const u8, suffix: []const u8, shape: []const usize) !void {
+        var buf: [200]u8 = undefined;
+        try t.tensor(try std.mem.print(&buf, "{s}{s}", .{ base, suffix }), shape);
+    }
+
+    fn affine(t: *ToyCheckpoint, base: []const u8, shape: []const usize) !void {
+        try t.param(base, ".weight", shape);
+        try t.param(base, ".bias", shape[0..1]);
+    }
+
+    fn res(t: *ToyCheckpoint, base: []const u8, in_ch: usize, out_ch: usize) !void {
+        var b: [200]u8 = undefined;
+        try t.affine(try std.mem.print(&b, "{s}.in_layers.0", .{base}), &.{in_ch});
+        try t.affine(try std.mem.print(&b, "{s}.in_layers.2", .{base}), &.{ out_ch, in_ch, 3, 3 });
+        try t.affine(try std.mem.print(&b, "{s}.emb_layers.1", .{base}), &.{ out_ch, toy.time_embed_dim });
+        try t.affine(try std.mem.print(&b, "{s}.out_layers.0", .{base}), &.{out_ch});
+        try t.affine(try std.mem.print(&b, "{s}.out_layers.3", .{base}), &.{ out_ch, out_ch, 3, 3 });
+        if (in_ch != out_ch) try t.affine(try std.mem.print(&b, "{s}.skip_connection", .{base}), &.{ out_ch, in_ch, 1, 1 });
+    }
+
+    fn spatial(t: *ToyCheckpoint, base: []const u8, ch: usize) !void {
+        var b: [200]u8 = undefined;
+        try t.affine(try std.mem.print(&b, "{s}.norm", .{base}), &.{ch});
+        try t.affine(try std.mem.print(&b, "{s}.proj_in", .{base}), &.{ ch, ch, 1, 1 });
+        try t.affine(try std.mem.print(&b, "{s}.proj_out", .{base}), &.{ ch, ch, 1, 1 });
+        const blk = try std.mem.print(&b, "{s}.transformer_blocks.0", .{base});
+        var nb: [200]u8 = undefined;
+        for ([_][]const u8{ ".norm1", ".norm2", ".norm3" }) |s| try t.affine(try std.mem.print(&nb, "{s}{s}", .{ blk, s }), &.{ch});
+        for ([_][]const u8{ "attn1", "attn2" }) |a| {
+            const kv: usize = if (a[4] == '1') ch else toy.context_dim;
+            try t.param(try std.mem.print(&nb, "{s}.{s}.to_q", .{ blk, a }), ".weight", &.{ ch, ch });
+            try t.param(try std.mem.print(&nb, "{s}.{s}.to_k", .{ blk, a }), ".weight", &.{ ch, kv });
+            try t.param(try std.mem.print(&nb, "{s}.{s}.to_v", .{ blk, a }), ".weight", &.{ ch, kv });
+            try t.affine(try std.mem.print(&nb, "{s}.{s}.to_out.0", .{ blk, a }), &.{ ch, ch });
+        }
+        try t.affine(try std.mem.print(&nb, "{s}.ff.net.0.proj", .{blk}), &.{ 8 * ch, ch });
+        try t.affine(try std.mem.print(&nb, "{s}.ff.net.2", .{blk}), &.{ ch, 4 * ch });
+    }
+
+    /// The whole file, `toy`'s graph written out by hand.
+    fn build(gpa: std.mem.Allocator, seed: u64) ![]align(16) u8 {
+        var prng = std.Random.DefaultPrng.init(seed);
+        var t: ToyCheckpoint = .{ .gpa = gpa, .rng = prng.random() };
+        defer t.deinit();
+        const mc = toy.model_channels;
+        try t.header.append(gpa, '{');
+        try t.affine("time_embed.0", &.{ toy.time_embed_dim, mc });
+        try t.affine("time_embed.2", &.{ toy.time_embed_dim, toy.time_embed_dim });
+        try t.affine("input_blocks.0.0", &.{ mc, toy.channels, 3, 3 });
+        try t.res("input_blocks.1.0", mc, mc);
+        try t.spatial("input_blocks.1.1", mc);
+        try t.affine("input_blocks.2.0.op", &.{ mc, mc, 3, 3 });
+        try t.res("input_blocks.3.0", mc, 2 * mc);
+        try t.res("middle_block.0", 2 * mc, 2 * mc);
+        try t.spatial("middle_block.1", 2 * mc);
+        try t.res("middle_block.2", 2 * mc, 2 * mc);
+        try t.res("output_blocks.0.0", 4 * mc, 2 * mc);
+        try t.res("output_blocks.1.0", 3 * mc, 2 * mc);
+        try t.affine("output_blocks.1.1.conv", &.{ 2 * mc, 2 * mc, 3, 3 });
+        try t.res("output_blocks.2.0", 3 * mc, mc);
+        try t.spatial("output_blocks.2.1", mc);
+        try t.res("output_blocks.3.0", 2 * mc, mc);
+        try t.spatial("output_blocks.3.1", mc);
+        try t.affine("out.0", &.{mc});
+        try t.affine("out.2", &.{ toy.channels, mc, 3, 3 });
+        try t.header.append(gpa, '}');
+        // Padded so the f16 payload starts aligned.
+        while ((8 + t.header.items.len) % 16 != 0) try t.header.append(gpa, ' ');
+
+        const file = try gpa.alignedAlloc(u8, .@"16", 8 + t.header.items.len + t.data.items.len);
+        std.mem.writeInt(u64, file[0..8], t.header.items.len, .little);
+        @memcpy(file[8..][0..t.header.items.len], t.header.items);
+        @memcpy(file[8 + t.header.items.len ..], t.data.items);
+        return file;
+    }
+};
+
+test "a CPU forward frees everything it allocates in reverse order" {
+    // A fixed buffer only takes back the most recent allocation, so it is left empty
+    // exactly when every free was in reverse order: the scratch a caller hands a forward
+    // gets its memory back only then.
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const file = try ToyCheckpoint.build(gpa, 7);
+    defer gpa.free(file);
+    var st = try safetensors.SafeTensors.initFromSlice(gpa, file);
+    defer st.deinit();
+    var u = try UNet.load(gpa, .{ .safetensors = &st }, toy, "");
+    defer u.deinit();
+    var torch_convs: usize = 0;
+    {
+        const convs = try u.convList(gpa);
+        defer gpa.free(convs);
+        for (convs) |c| torch_convs += @intFromBool(c.w == .torch);
+    }
+    errdefer std.debug.print("toy UNet keeps {d} convolutions in checkpoint order\n", .{torch_convs});
+    try testing.expect(torch_convs > 10);
+
+    const lat = 8;
+    const ctx_seq = 5;
+    var ws = try Workspace.init(gpa, &u, lat, lat, ctx_seq);
+    defer ws.deinit();
+    var prng = std.Random.DefaultPrng.init(3);
+    const r = prng.random();
+    const x = try gpa.alloc(f32, lat * lat * toy.channels);
+    defer gpa.free(x);
+    for (x) |*v| v.* = r.floatNorm(f32);
+    const ctx = try gpa.alloc(f32, ctx_seq * toy.context_dim);
+    defer gpa.free(ctx);
+    for (ctx) |*v| v.* = r.floatNorm(f32);
+    const out = try gpa.alloc(f32, x.len);
+    defer gpa.free(out);
+
+    const buf = try gpa.alloc(u8, 32 << 20);
+    defer gpa.free(buf);
+    var fba: std.heap.FixedBufferAllocator = .init(buf);
+    try forward(&u, io, fba.allocator(), &ws, out, x, lat, lat, 500, ctx, ctx_seq, null);
+    errdefer std.debug.print("a forward left {d} bytes behind\n", .{fba.end_index});
+    try testing.expectEqual(@as(usize, 0), fba.end_index);
+}

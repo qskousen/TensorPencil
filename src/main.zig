@@ -894,7 +894,7 @@ fn runCommand(arena: std.mem.Allocator, io: Io, args: []const [:0]const u8, gpa:
             if (std.mem.eql(u8, args[i], "--text-encoder")) te = args[i + 1];
             if (std.mem.eql(u8, args[i], "--vae")) vae = args[i + 1];
         }
-        try loraSidecarBench(arena, io, stdout, args[2], args[3], size, rounds, backend, te, vae);
+        try loraSidecarBench(gpa, io, stdout, args[2], args[3], size, rounds, backend, te, vae);
     } else if (args.len >= 4 and std.mem.eql(u8, args[1], "lora-restack-test")) {
         var te: []const u8 = "";
         var vae: []const u8 = "";
@@ -2858,8 +2858,7 @@ fn sdCudaTest(gpa: std.mem.Allocator, io: Io, stdout: *Io.Writer, ckpt: []const 
     };
     defer be.deinit();
     // The kernel checks allocate from this and never free; it is emptied before the
-    // whole stages, which must not run on top of each other's leftovers (a UNet case
-    // leaves ~2.3 GB of forward scratch in whatever arena it is handed).
+    // whole stages, which must not run on top of each other's leftovers.
     var scratch: std.heap.ArenaAllocator = .init(gpa);
     defer scratch.deinit();
     const arena = scratch.allocator();
@@ -13842,8 +13841,12 @@ fn loraCudaBench(arena: std.mem.Allocator, io: Io, stdout: *Io.Writer, libs: boo
 /// interleaved, compares the velocities, then renders one image per rendering variant
 /// to scratch_out/. CUDA's variants add the bf16 A against the int8 one and two skipped
 /// A GEMMs; Vulkan has one sidecar.
-fn loraSidecarBench(arena: std.mem.Allocator, io: Io, stdout: *Io.Writer, ckpt: []const u8, lora_path: []const u8, size: usize, rounds: usize, backend: TensorPencil.pipeline.Backend, te: []const u8, vae: []const u8) !void {
+fn loraSidecarBench(gpa: std.mem.Allocator, io: Io, stdout: *Io.Writer, ckpt: []const u8, lora_path: []const u8, size: usize, rounds: usize, backend: TensorPencil.pipeline.Backend, te: []const u8, vae: []const u8) !void {
     const pipeline = TensorPencil.pipeline;
+    // Bookkeeping only; the session and every forward take `gpa`, which frees.
+    var bench_arena: std.heap.ArenaAllocator = .init(gpa);
+    defer bench_arena.deinit();
+    const arena = bench_arena.allocator();
     const lin_cuda = TensorPencil.models.lin_cuda;
     const lora_cuda = TensorPencil.models.lora_cuda;
     const specs = [_]pipeline.LoraSpec{.{ .path = lora_path, .strength = 1.0 }};
@@ -13867,7 +13870,7 @@ fn loraSidecarBench(arena: std.mem.Allocator, io: Io, stdout: *Io.Writer, ckpt: 
         opts.explicit_vae = true;
     }
     try stdout.print("== lora-sidecar-bench ==\nckpt: {s}\nlora: {s}\n{d}x{d}, {d} steps, {t}\n", .{ ckpt, lora_path, size, size, opts.steps, backend });
-    var sess = pipeline.Session.init(io, arena, opts, stdout) catch |err| {
+    var sess = pipeline.Session.init(io, gpa, opts, stdout) catch |err| {
         try stdout.print("cannot load: {t}\n", .{err});
         return;
     };
@@ -13935,8 +13938,8 @@ fn loraSidecarBench(arena: std.mem.Allocator, io: Io, stdout: *Io.Writer, ckpt: 
     const nudge_at = at(variants, "f32_nudge");
     const op16_at = at(variants, if (backend == .vulkan) "sidecar" else "old_sidecar");
 
-    var cond = try sess.encode(arena, opts.prompt, .{});
-    defer cond.deinit(arena);
+    var cond = try sess.encode(gpa, opts.prompt, .{});
+    defer cond.deinit(gpa);
     sess.armDenoiserResidency(null);
     const sigmas = try sess.schedule(arena, opts.steps, opts.shift);
     const ds = sess.spatialDownscale();
@@ -13944,11 +13947,11 @@ fn loraSidecarBench(arena: std.mem.Allocator, io: Io, stdout: *Io.Writer, ckpt: 
     const lat_w = size / ds;
     const n = sess.latentChannels() * lat_h * lat_w;
     try sess.setLoras(io, &.{});
-    var den_plain = try sess.denoiser(arena, cond, null, 1.0, lat_h, lat_w, sigmas);
-    defer den_plain.deinit(arena);
+    var den_plain = try sess.denoiser(gpa, cond, null, 1.0, lat_h, lat_w, sigmas);
+    defer den_plain.deinit(gpa);
     try sess.setLoras(io, &specs);
-    var den = try sess.denoiser(arena, cond, null, 1.0, lat_h, lat_w, sigmas);
-    defer den.deinit(arena);
+    var den = try sess.denoiser(gpa, cond, null, 1.0, lat_h, lat_w, sigmas);
+    defer den.deinit(gpa);
 
     var prng = std.Random.DefaultPrng.init(42);
     const x = try arena.alloc(f32, n);
@@ -13959,7 +13962,7 @@ fn loraSidecarBench(arena: std.mem.Allocator, io: Io, stdout: *Io.Writer, ckpt: 
     for (vel, variants) |*v, vr| {
         v.* = try arena.alloc(f32, n);
         set(sess, vr);
-        try (if (vr.plain) &den_plain else &den).predict(arena, v.*, x, sigmas[0], null);
+        try (if (vr.plain) &den_plain else &den).predict(gpa, v.*, x, sigmas[0], null);
     }
     const relOf = struct {
         fn f(ref: []const f32, got: []const f32) f64 {
@@ -13993,7 +13996,7 @@ fn loraSidecarBench(arena: std.mem.Allocator, io: Io, stdout: *Io.Writer, ckpt: 
     const t = try arena.alloc(f64, rounds * variants.len);
     for (variants) |vr| {
         set(sess, vr);
-        try (if (vr.plain) &den_plain else &den).predict(arena, vel[0], x, sigmas[1], null);
+        try (if (vr.plain) &den_plain else &den).predict(gpa, vel[0], x, sigmas[1], null);
     }
     for (0..rounds) |r| {
         for (0..variants.len) |j| {
@@ -14001,7 +14004,7 @@ fn loraSidecarBench(arena: std.mem.Allocator, io: Io, stdout: *Io.Writer, ckpt: 
             set(sess, variants[i]);
             const t0 = std.Io.Clock.awake.now(io).nanoseconds;
             const d = if (variants[i].plain) &den_plain else &den;
-            for (0..per) |_| try d.predict(arena, vel[i], x, sigmas[1], null);
+            for (0..per) |_| try d.predict(gpa, vel[i], x, sigmas[1], null);
             const t1 = std.Io.Clock.awake.now(io).nanoseconds;
             t[i * rounds + r] = @as(f64, @floatFromInt(t1 - t0)) / 1e9 / @as(f64, @floatFromInt(per));
         }
@@ -14032,8 +14035,9 @@ fn loraSidecarBench(arena: std.mem.Allocator, io: Io, stdout: *Io.Writer, ckpt: 
     for (variants, 0..) |vr, i| {
         if (!vr.render) continue;
         set(sess, vr);
-        const img = try sess.generate(opts, null);
-        rgb[i] = img.rgb;
+        var img = try sess.generate(opts, null);
+        defer img.deinit(gpa);
+        rgb[i] = try arena.dupe(u8, img.rgb);
         var png: std.ArrayList(u8) = .empty;
         try TensorPencil.image.encodePngRgb(arena, &png, img.rgb, img.width, img.height);
         var name_buf: [96]u8 = undefined;

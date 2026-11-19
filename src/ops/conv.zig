@@ -29,8 +29,8 @@ pub const Weights = union(enum) {
     /// f32 `[co][kh][kw][ci]`, the im2col patch order. See `packWeight`.
     krsc: []const f32,
     /// The checkpoint's own tensor in its stored dtype. A block quant here may tile the
-    /// FLAT sequence (`flat_blocks`), so its rows are not block-aligned and only a
-    /// whole-tensor decode reads it.
+    /// FLAT sequence (`flat_blocks`), so its rows are not block-aligned and a decode
+    /// must start and end on a block boundary of the whole tensor.
     torch: Torch,
 
     /// `[co][ci][kt][kh][kw]`, `co` rows of `ci*kt*kh*kw`, of which only temporal slice
@@ -115,18 +115,34 @@ pub const Conv2d = struct {
 
     /// f32 `[co][kh][kw][ci]` in `gpa`, decoded and repacked from a `torch` conv or
     /// copied from a `krsc` one. Caller owns it.
+    ///
+    /// Decodes a few output channels at a time through a staging buffer freed before
+    /// return, so only the result outlives the call and every free is in reverse
+    /// order: the CPU UNet runs this on every conv of every forward.
     pub fn materialize(self: Conv2d, gpa: std.mem.Allocator) ![]f32 {
         switch (self.w) {
             .krsc => |s| return gpa.dupe(f32, s),
             .torch => |t| {
                 const kk = self.k * self.k;
-                const flat = try gpa.alloc(f32, self.co * self.ci * t.kt * kk);
-                defer gpa.free(flat);
-                try @import("tp_core").safetensors.convertToF32(t.w.dtype, t.w.bytes, flat);
+                const row = self.ci * t.kt * kk;
+                const dt = t.w.dtype;
+                // Blocks tile the flat tensor, so a chunk must start and end on one.
+                const block = dt.blockElems();
+                const group = block / std.math.gcd(row, block);
                 const out = try gpa.alloc(f32, self.co * self.patchLen());
-                for (0..self.co) |o| for (0..self.ci) |i| for (0..kk) |tap| {
-                    out[(o * kk + tap) * self.ci + i] = flat[((o * self.ci + i) * t.kt + (t.kt - 1)) * kk + tap];
-                };
+                errdefer gpa.free(out);
+                const flat = try gpa.alloc(f32, @min(group, self.co) * row);
+                defer gpa.free(flat);
+                var o0: usize = 0;
+                while (o0 < self.co) : (o0 += group) {
+                    const g = @min(group, self.co - o0);
+                    const src = t.w.bytes[dt.storageBytes(o0 * row)..][0..dt.storageBytes(g * row)];
+                    try @import("tp_core").safetensors.convertToF32(dt, src, flat[0 .. g * row]);
+                    for (0..g) |go| for (0..self.ci) |i| for (0..kk) |tap| {
+                        const o = o0 + go;
+                        out[(o * kk + tap) * self.ci + i] = flat[((go * self.ci + i) * t.kt + (t.kt - 1)) * kk + tap];
+                    };
+                }
                 return out;
             },
         }
@@ -575,4 +591,81 @@ test "a checkpoint-order conv computes exactly what its repacked twin does" {
         errdefer std.debug.print("{t} torch-order conv differs from the repacked one\n", .{tw.dtype});
         try std.testing.expectEqualSlices(f32, want, got);
     }
+}
+
+test "a checkpoint-order conv decodes in chunks to exactly its whole-tensor decode" {
+    // q8_0 rows of `ci*kt*k*k = 72` straddle its 32-element blocks, so only a chunk
+    // that starts and ends on a block boundary of the FLAT tensor decodes.
+    const gpa = std.testing.allocator;
+    const DType = @import("tp_core").dtype.DType;
+    const convertToF32 = @import("tp_core").safetensors.convertToF32;
+    const co = 12;
+    const ci = 4;
+    const kt = 2;
+    const k = 3;
+    const row = ci * kt * k * k;
+    var rng = std.Random.DefaultPrng.init(5);
+    const r = rng.random();
+
+    const half = try gpa.alloc(f16, co * row);
+    defer gpa.free(half);
+    for (half) |*v| v.* = @floatCast(r.float(f32) * 2 - 1);
+    const q8 = try gpa.alloc(u8, DType.q8_0.storageBytes(co * row));
+    defer gpa.free(q8);
+    r.bytes(q8);
+    var b: usize = 0;
+    while (b < q8.len) : (b += DType.q8_0.blockBytes()) {
+        const scale: f16 = @floatCast(0.01 + r.float(f32) * 0.01);
+        @memcpy(q8[b..][0..2], std.mem.asBytes(&scale));
+    }
+
+    for ([_]Weight{
+        Weight.init(std.mem.sliceAsBytes(half), .f16, co, row),
+        Weight.init(q8, .q8_0, co, row),
+    }) |tw| {
+        const flat = try gpa.alloc(f32, co * row);
+        defer gpa.free(flat);
+        try convertToF32(tw.dtype, tw.bytes, flat);
+        const c: Conv2d = .{ .w = .{ .torch = .{ .w = tw, .kt = kt } }, .co = co, .ci = ci, .k = k };
+        const want = try gpa.alloc(f32, co * c.patchLen());
+        defer gpa.free(want);
+        for (0..co) |o| for (0..ci) |i| for (0..k * k) |tap| {
+            want[(o * k * k + tap) * ci + i] = flat[((o * ci + i) * kt + (kt - 1)) * k * k + tap];
+        };
+        const got = try c.materialize(gpa);
+        defer gpa.free(got);
+        errdefer std.debug.print("{t} chunked decode differs from the whole-tensor one\n", .{tw.dtype});
+        try std.testing.expectEqualSlices(f32, want, got);
+    }
+}
+
+test "a checkpoint-order conv frees everything it allocates in reverse order" {
+    // The CPU UNet runs this on every conv of every forward; a fixed buffer only takes
+    // back the most recent allocation, so it is left empty exactly when every free was
+    // in reverse order, which is also what lets an arena reuse the memory.
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const h = 8;
+    const w = 8;
+    const ci = 32;
+    const co = 64;
+    const k = 3;
+    var rng = std.Random.DefaultPrng.init(9);
+    const r = rng.random();
+    const in = try gpa.alloc(f32, h * w * ci);
+    defer gpa.free(in);
+    for (in) |*v| v.* = r.float(f32) * 2 - 1;
+    const half = try gpa.alloc(f16, co * ci * k * k);
+    defer gpa.free(half);
+    for (half) |*v| v.* = @floatCast(r.float(f32) * 2 - 1);
+    const c: Conv2d = .{ .w = .{ .torch = .{ .w = Weight.init(std.mem.sliceAsBytes(half), .f16, co, ci * k * k) } }, .co = co, .ci = ci, .k = k, .pad = 1 };
+    const out = try gpa.alloc(f32, h * w * co);
+    defer gpa.free(out);
+
+    const buf = try gpa.alloc(u8, 4 << 20);
+    defer gpa.free(buf);
+    var fba: std.heap.FixedBufferAllocator = .init(buf);
+    try conv2d(io, fba.allocator(), out, in, h, w, c);
+    errdefer std.debug.print("a conv left {d} bytes behind\n", .{fba.end_index});
+    try std.testing.expectEqual(@as(usize, 0), fba.end_index);
 }
