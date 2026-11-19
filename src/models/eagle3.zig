@@ -164,6 +164,9 @@ pub const Eagle3Head = struct {
         self.be.tensorDestroy(&self.k_cache);
         self.be.tensorDestroy(&self.v_cache);
         self.be.tensorDestroy(&self.freqs_d);
+        // The norms are arena copies the backend cached by address.
+        inline for (.{ "input_norm", "hidden_norm", "post_norm", "final_norm" }) |f|
+            self.be.evictWeightRange(std.mem.sliceAsBytes(@field(self, f)));
         self.arena.deinit();
         self.* = undefined;
     }

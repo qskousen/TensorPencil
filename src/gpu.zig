@@ -27,5 +27,6 @@ test {
     _ = mem_tag;
     _ = weight_noise;
     _ = pipe_cache;
+    _ = @import("gpu/host_stamp.zig");
     _ = cuda;
 }

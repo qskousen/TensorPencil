@@ -897,6 +897,8 @@ pub fn storeChannel(out: []f32, tail: []const f32, s: usize) void {
     for (tail, 0..) |v, i| out[i * stereo + s] = std.math.clamp(v, -1.0, 1.0);
 }
 
+/// Its permuted weights and vectors are cached by host address on the device, so it is
+/// freed only after the backend that ran it (the pipeline frees it after the backend).
 pub const DevSession = struct {
     arena: std.heap.ArenaAllocator,
     dec_in: DevConv,

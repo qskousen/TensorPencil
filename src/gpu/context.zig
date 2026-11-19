@@ -17,6 +17,7 @@ const build_options = @import("build_options");
 pub const vk = @import("vk.zig");
 const spv = @import("spv.zig");
 const hazard = @import("hazard.zig");
+const host_stamp = @import("host_stamp.zig");
 pub const coopmat = @import("coopmat.zig");
 
 /// Output rows the int8 cooperative GEMM stores per tile; a weight's rows must be a
@@ -1599,7 +1600,12 @@ const WeightEntry = struct {
     pinned: bool = false,
     /// First-touch order, the weight's identity in the weight-noise key.
     noise_id: u32 = 0,
+    /// The host bytes the key names, as uploaded (`Context.hitWeight`).
+    stamp: host_stamp.Stamp = .{},
 };
+
+/// A `smallBuffer` upload and the host bytes it came from.
+const SmallEntry = struct { db: DeviceBuffer, stamp: host_stamp.Stamp = .{} };
 
 /// One storage binding of a recorded descriptor set.
 const Bind = struct { buf: vk.Buffer = .null_handle, off: u64 = 0 };
@@ -1941,7 +1947,7 @@ pub const Context = struct {
     /// Per-step penalty-entry wire for opPenalize (id + subtract f32 pairs).
     pen_wire: DeviceBuffer = .{ .buf = .null_handle, .mem = .null_handle, .size = 0 },
     /// Small cached device uploads (biases, norm weights), keyed by host ptr.
-    small_bufs: std.AutoHashMapUnmanaged(usize, DeviceBuffer) = .empty,
+    small_bufs: std.AutoHashMapUnmanaged(usize, SmallEntry) = .empty,
     /// Device-local transposed weight buffers, keyed by host weight pointer,
     /// LRU-evicted when the device memory budget runs out.
     weights: std.AutoHashMapUnmanaged(WeightKey, WeightEntry) = .empty,
@@ -3088,7 +3094,7 @@ pub const Context = struct {
         {
             var sit = self.small_bufs.valueIterator();
             while (sit.next()) |sb| {
-                self.freeDeviceBuffer(sb.*);
+                self.freeDeviceBuffer(sb.db);
             }
             self.small_bufs.deinit(self.gpa);
         }
@@ -3498,7 +3504,7 @@ pub const Context = struct {
         var db = uploaded;
         if (self.weight_tag) |t| self.retag(&db, t);
         self.noise_id_next +%= 1;
-        try self.weights.put(self.gpa, key, .{ .db = db, .last_use = self.use_counter, .pinned = self.pinNew(pin_bytes), .noise_id = self.noise_id_next });
+        try self.weights.put(self.gpa, key, .{ .db = db, .last_use = self.use_counter, .pinned = self.pinNew(pin_bytes), .noise_id = self.noise_id_next, .stamp = host_stamp.take(key.bytes()) });
     }
 
     /// `ensureDeviceBuffer` for a dequant staging buffer, attributed as one on an LLM.
@@ -3571,7 +3577,24 @@ pub const Context = struct {
     /// The length is part of it: a row slice starts at its whole weight's address.
     /// `src` is the format a decode read, for a key whose layout does not imply it: the
     /// same address freed and refilled with another format must not hit.
-    const WeightKey = struct { ptr: usize, len: usize, layout: WeightLayout, src: u8 = 0 };
+    const WeightKey = struct {
+        ptr: usize,
+        len: usize,
+        layout: WeightLayout,
+        src: u8 = 0,
+
+        /// The host bytes the key was made from.
+        fn bytes(k: WeightKey) []const u8 {
+            return @as([*]const u8, @ptrFromInt(k.ptr))[0..k.len];
+        }
+    };
+
+    /// The cached entry under `key`, its host bytes checked against the upload.
+    fn hitWeight(self: *Context, key: WeightKey) ?*WeightEntry {
+        const e = self.weights.getPtr(key) orelse return null;
+        host_stamp.check(e.stamp, key.bytes(), "vulkan weight cache");
+        return e;
+    }
 
     const WeightGroup = struct { ptr: usize, len: usize };
 
@@ -3638,7 +3661,7 @@ pub const Context = struct {
     fn weightBufferWidened(self: *Context, bytes: []const u8, dt: tp_core.dtype.DType, rows: usize, cols: usize) Error!vk.Buffer {
         var key = weightKey(bytes, .f32_from_16);
         key.src = @backingInt(dt);
-        if (self.weights.getPtr(key)) |e| {
+        if (self.hitWeight(key)) |e| {
             self.use_counter += 1;
             e.last_use = self.use_counter;
             return e.db.buf;
@@ -3656,7 +3679,7 @@ pub const Context = struct {
     /// `weightBuffer` under a key the caller chose, for a weight uploaded from a copy.
     fn weightBufferAs(self: *Context, key: WeightKey, bytes: []const u8, esize: u64, rows: usize, cols: usize) Error!vk.Buffer {
         self.use_counter += 1;
-        if (self.weights.getPtr(key)) |e| {
+        if (self.hitWeight(key)) |e| {
             e.last_use = self.use_counter;
             return e.db.buf;
         }
@@ -3761,7 +3784,7 @@ pub const Context = struct {
     fn weightBufferRaw(self: *Context, bytes: []const u8) Error!vk.Buffer {
         const key = weightKey(bytes, .raw);
         self.use_counter += 1;
-        if (self.weights.getPtr(key)) |e| {
+        if (self.hitWeight(key)) |e| {
             e.last_use = self.use_counter;
             return e.db.buf;
         }
@@ -4003,17 +4026,28 @@ pub const Context = struct {
     }
 
     /// Small cached device upload (biases, norm weights, modulation vectors
-    /// that are stable per model), keyed by host pointer.
+    /// that are stable per model), keyed by host pointer. The bytes must live, unchanged,
+    /// until the cache drops them: an owner that frees them calls `evictSmallRange` (or
+    /// `evictWeightRange`) first.
     pub fn smallBuffer(self: *Context, bytes: []const u8) Error!vk.Buffer {
         const key = @intFromPtr(bytes.ptr);
-        if (self.small_bufs.get(key)) |db| return db.buf;
+        if (self.small_bufs.get(key)) |e| {
+            if (e.db.size >= bytes.len) {
+                host_stamp.check(e.stamp, bytes, "vulkan smallBuffer");
+                return e.db.buf;
+            }
+            // The same pointer cached first at a shorter length (a row range of a
+            // scale vector): re-upload at this one rather than serve a short buffer.
+            self.idleForFree();
+            self.freeDeviceBuffer(self.small_bufs.fetchRemove(key).?.value.db);
+        }
         const db = try self.tensorCreate(std.mem.alignForward(u64, bytes.len, 4));
         errdefer {
             var mut = db;
             self.tensorDestroy(&mut);
         }
         try self.tensorUpload(db, bytes);
-        try self.small_bufs.put(self.gpa, key, db);
+        try self.small_bufs.put(self.gpa, key, .{ .db = db, .stamp = host_stamp.take(bytes) });
         return db.buf;
     }
 
@@ -5036,7 +5070,7 @@ pub const Context = struct {
     fn weightBuffer16From32(self: *Context, w: []const f32, rows: usize, cols: usize, bf: bool) Error!vk.Buffer {
         const key = weightKey(w, if (bf) .bf16_from_f32 else .f16_from_f32);
         self.use_counter += 1;
-        if (self.weights.getPtr(key)) |e| {
+        if (self.hitWeight(key)) |e| {
             e.last_use = self.use_counter;
             return e.db.buf;
         }
@@ -5055,7 +5089,7 @@ pub const Context = struct {
         var key = weightKey(t.w.bytes, if (bf) .bf16_from_conv else .f16_from_conv);
         key.src = @backingInt(t.w.dtype);
         self.use_counter += 1;
-        if (self.weights.getPtr(key)) |e| {
+        if (self.hitWeight(key)) |e| {
             e.last_use = self.use_counter;
             return e.db.buf;
         }
@@ -5077,7 +5111,7 @@ pub const Context = struct {
         };
         var key = weightKey(t.w.bytes, .f32_from_conv);
         key.src = @backingInt(t.w.dtype);
-        if (self.weights.getPtr(key)) |e| {
+        if (self.hitWeight(key)) |e| {
             self.use_counter += 1;
             e.last_use = self.use_counter;
             return e.db.buf;
@@ -5161,7 +5195,7 @@ pub const Context = struct {
     fn weightBufferF16FromBf16(self: *Context, w_bytes: []const u8, rows: usize, cols: usize, native: bool) Error!vk.Buffer {
         const key = weightKey(w_bytes, if (native) .bf16_coop else .f16_from_bf16);
         self.use_counter += 1;
-        if (self.weights.getPtr(key)) |e| {
+        if (self.hitWeight(key)) |e| {
             e.last_use = self.use_counter;
             return e.db.buf;
         }
@@ -5436,7 +5470,7 @@ pub const Context = struct {
         var key = weightKey(bytes, if (bf16) .bf16_from_dense else .f16_from_dense);
         key.src = @backingInt(dt);
         self.use_counter += 1;
-        if (self.weights.getPtr(key)) |e| {
+        if (self.hitWeight(key)) |e| {
             e.last_use = self.use_counter;
             return e.db.buf;
         }
@@ -7303,7 +7337,7 @@ pub const Context = struct {
         self.pinned_bytes = 0;
         var sit = self.small_bufs.valueIterator();
         while (sit.next()) |sb| {
-            self.freeDeviceBuffer(sb.*);
+            self.freeDeviceBuffer(sb.db);
         }
         self.small_bufs.clearRetainingCapacity();
     }
@@ -7315,8 +7349,8 @@ pub const Context = struct {
     /// full `evictWeights` nuke: used on a VAE-decode OOM so the untouched
     /// weights stay cached instead of being dropped and re-uploaded. Dropped
     /// weights re-upload from their mmap on next use.
-    /// Free the device copy of every weight uploaded from anywhere inside `bytes`, in
-    /// every layout. A LoRA's B factor is uploaded by row ranges, each keyed on its
+    /// Free the device copy of every weight and `smallBuffer` vector uploaded from
+    /// anywhere inside `bytes`, in every layout. A LoRA's B factor is uploaded by row ranges, each keyed on its
     /// inner pointer, so evicting `bytes.ptr` alone would leave those to be served to
     /// whatever the allocator next hands the address to.
     pub fn evictWeightRange(self: *Context, bytes: []const u8) void {
@@ -7329,16 +7363,22 @@ pub const Context = struct {
             var it = self.weights.keyIterator();
             const key = while (it.next()) |k| {
                 if (k.ptr >= lo and k.ptr < hi) break k.*;
-            } else return;
+            } else break;
             if (!waited) {
-                // A recorded batch may still read the buffer.
-                _ = self.d.DeviceWaitIdle(self.device);
+                self.idleForFree();
                 waited = true;
             }
             const e = self.weights.fetchRemove(key).?;
             if (e.value.pinned) self.pinned_bytes -|= e.value.db.size;
             self.freeDeviceBuffer(e.value.db);
         }
+        self.evictSmallRange(bytes);
+    }
+
+    /// Submit a recorded batch and wait for the device, so a buffer it reads can be freed.
+    fn idleForFree(self: *Context) void {
+        if (self.batching) self.flushBatch() catch {};
+        _ = self.d.DeviceWaitIdle(self.device);
     }
 
     /// The per-call scratch, each grown to the largest call it served and kept: the
@@ -7412,10 +7452,10 @@ pub const Context = struct {
                 if (k.* >= lo and k.* < hi) break k.*;
             } else return;
             if (!waited) {
-                _ = self.d.DeviceWaitIdle(self.device);
+                self.idleForFree();
                 waited = true;
             }
-            self.freeDeviceBuffer(self.small_bufs.fetchRemove(key).?.value);
+            self.freeDeviceBuffer(self.small_bufs.fetchRemove(key).?.value.db);
         }
     }
 

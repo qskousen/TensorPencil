@@ -528,6 +528,14 @@
   `scratchMark`/`releaseScratchGrown`, only `freeAttnScratch`/`freeConvScratch`. Give it one
   and add the exact held check (`main.zig` `VkHeld`) to the CUDA arms of
   vit35/gemma4/gemma-vit-test
-- audit `smallBuffer` callers (about 67) for vectors that are not a model field: an entry
-  keyed on a host buffer its owner frees serves the next allocation at that address.
-  `Lin.zero_bias` was one; `evictModel` only reaches what `tower.forEachHostBuffer` visits
+- `lin-cuda-test libs` fails: "conv gather vs f32 patch: 74 of 90 cases bit-identical" (16
+  bf16/f16-source cases differ), and the int8 linear cases log "[200, 1024] i8; this
+  backend's int8 GEMM cannot take that shape". Find which libs route changed, or whether
+  the expectation is stale
+- `lora-cuda-test` (non-libs) fails with `UnsupportedKernelArm` in the factor-dtype x
+  operand table at the bf16 factor's f16/f32 column: the hand-PTX arm lacks it, or the test
+  should skip it
+- `sd-cuda-test` needs more than 12 GB of host RAM (OOM at the 96x64 VAE decode cases):
+  bound its CPU reference, or state its footprint in its usage
+- SD LoRA `dropLoras` still calls `gpu_ctx.evictWeights()` (the whole Vulkan cache) where
+  `evictLoraStack` now range-evicts every factor; switch it and measure the re-upload saved

@@ -365,6 +365,8 @@ pub const VulkanLM = struct {
         self.bufs.deinit(ctx);
         inline for (.{ "freqs_d", "pos3_d", "pos3s_d" }) |f| ctx.tensorDestroy(&@field(self, f));
         self.lin.deinit();
+        // Cached by address, which the next VulkanLM (one per prompt encode) may be handed.
+        for (self.a_dt) |v| ctx.evictWeightRange(std.mem.sliceAsBytes(v));
         self.arena.deinit();
     }
 

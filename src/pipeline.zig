@@ -5491,7 +5491,10 @@ pub const Session = struct {
             // about to free. Detaching first is what keeps that from being a
             // live session left holding dangling factors (`Session.setLoras`).
             self.detachLoras();
-            if (self.lora) |*s| s.deinit(gpa) else stack.deinit(gpa);
+            if (self.lora) |*s| {
+                self.evictLoraStack(s);
+                s.deinit(gpa);
+            } else stack.deinit(gpa);
             self.lora = null;
             self.lora_sts = &.{};
             for (sts[0..opened]) |*st| st.deinit();
@@ -5562,18 +5565,21 @@ pub const Session = struct {
             m.lora = null;
         };
         if (self.lora) |*stack| {
-            // BEFORE the bytes go back to the allocator. The device weight cache
-            // is keyed on these exact host pointers, so a recycled address would
-            // serve the OLD factors to the next stack (see
-            // `lora.Stack.forEachFactorBytes`).
-            if (self.cu_be) |be| stack.forEachFactorBytes(be, evictFactorBytes);
-            if (self.gpu_ctx) |gc| stack.forEachFactorBytes(gc, evictFactorBytesVk);
+            self.evictLoraStack(stack);
             stack.deinit(self.gpa);
             self.lora = null;
         }
         for (self.lora_sts) |*st| st.deinit();
         if (self.lora_sts.len > 0) self.gpa.free(self.lora_sts);
         self.lora_sts = &.{};
+    }
+
+    /// Drop every device copy of `stack`'s factors, before its bytes go back to the
+    /// allocator: the device caches key on these host pointers, so a recycled address
+    /// would serve the old factors to the next stack.
+    fn evictLoraStack(self: *Session, stack: *lora_mod.Stack) void {
+        if (self.cu_be) |be| stack.forEachFactorBytes(be, evictFactorBytes);
+        if (self.gpu_ctx) |gc| stack.forEachFactorBytes(gc, evictFactorBytesVk);
     }
 
     fn evictFactorBytesVk(gc: *gpu_mod.Context, bytes: []const u8) void {

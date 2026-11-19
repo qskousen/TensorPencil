@@ -50,10 +50,9 @@ const eps: f32 = 1e-5;
 /// (512 MiB -> 128 MiB each at 1 MP). The MLP is per-row so chunks are independent.
 const mlp_tile: usize = 2048;
 
-/// Zero bias for the block linears (they have none, but opMatmulBf16 always
-/// folds a bias in). A file-scope constant so every GEMM width shares one stable
-/// host pointer, cachedWeight then caches it once at the widest slice.
-const zero_bias: [mlp_dim]f32 = @splat(0);
+/// The bias of the text-fusion linears, which have none. Static: the weight cache keys
+/// on its address, which a per-call allocation would hand to the next upload.
+const txt_zero_bias: [txt_mlp_dim]f32 = @splat(0);
 
 /// Use the tensor-core GQA attention path (hgemm+softmax_row) instead of the
 /// naive one-thread-per-(q,head) kernel. On by default, it is O(seq²) faster on
@@ -176,9 +175,7 @@ pub fn textTokensCuda(model: *const DiT, be: *Backend, io: std.Io, gpa: std.mem.
 
     try be.tensorUpload(x_d, std.mem.sliceAsBytes(cond));
 
-    // One max-width zero bias serves every no-bias linear.
-    const zero = try arena.alloc(f32, txt_mlp_dim);
-    @memset(zero, 0);
+    const zero: []const f32 = &txt_zero_bias;
 
     // Layerwise blocks: seq_txt independent 12-long sequences (across the encoder
     // layer axis per token).

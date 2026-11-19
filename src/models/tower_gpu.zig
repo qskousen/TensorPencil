@@ -160,11 +160,10 @@ const Evict = struct {
     ctx: *gpu.Context,
 
     pub fn weight(e: Evict, bytes: []const u8) void {
-        e.ctx.evictWeightBytes(bytes);
+        e.ctx.evictWeightRange(bytes);
     }
 
     pub fn vector(e: Evict, bytes: []const u8) void {
-        e.ctx.evictSmallRange(bytes);
-        e.ctx.evictWeightBytes(bytes);
+        e.ctx.evictWeightRange(bytes);
     }
 };

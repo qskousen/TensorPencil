@@ -200,6 +200,8 @@ pub const Session = struct {
         be.tensorDestroy(&self.proj_d);
         var it = self.norm_d.valueIterator();
         while (it.next()) |b| be.tensorDestroy(b);
+        // A LoRA conv's bias, cached by address; a session is built per image.
+        be.evictWeightRange(std.mem.sliceAsBytes(self.zeros));
         self.arena.deinit();
         self.* = undefined;
     }

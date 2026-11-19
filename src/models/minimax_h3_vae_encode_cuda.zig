@@ -88,6 +88,8 @@ const DevLevel = struct {
     space_stride: usize,
 };
 
+/// Its concatenated norms are cached by host address on the backend, so it is freed
+/// only after the backend that ran it (the pipeline frees it after the backend).
 pub const Session = struct {
     arena: std.heap.ArenaAllocator,
     conv_in: DevConv,

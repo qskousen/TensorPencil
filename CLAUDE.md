@@ -110,7 +110,7 @@ Gate new slow tests the same way; keep fast CPU unit tests ungated. A SECOND gat
 `-Dintegration` reports green having run almost none of them. Two hazards that pass a test
 alone and fail it in the full binary: both device weight caches key on the HOST POINTER (a
 freed buffer's address is reused and served the previous upload, so every weight in a test
-lives to the end), and `chat.applyTokenizer` publishes special ids process-wide (restore
+lives to the end; Debug and ReleaseSafe panic on such a hit, `gpu/host_stamp.zig`), and `chat.applyTokenizer` publishes special ids process-wide (restore
 with `chat.tokenizerIds`).
 
 **Device validation is CLI commands, not unit tests**, because the test binary brings up no

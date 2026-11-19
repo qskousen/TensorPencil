@@ -128,7 +128,7 @@ pub const CudaLM = struct {
     /// advance it by max(grid_w, grid_h) while occupying grid_w*grid_h rows).
     pos_next: usize,
     /// Per-linear-layer [a(heads) | dt(heads)] host constants (arena of the
-    /// stepper), uploaded via the small-buffer cache.
+    /// stepper), uploaded via the small-buffer cache and evicted by `deinit`.
     a_dt: [][]f32,
     /// Per linear layer, `alpha` and `beta` stacked into one weight padded to the
     /// MMQ row tile: rows 0..v_heads-1 alpha, v_heads..2*v_heads-1 beta, the rest
@@ -456,6 +456,10 @@ pub const CudaLM = struct {
             self.gpa.free(sp.on_gpu);
             self.gpa.free(sp.order);
         }
+        // The arena's vectors are cached by address, which the next CudaLM (one per
+        // prompt encode) may be handed.
+        for (self.a_dt) |v| be.evictWeightRange(std.mem.sliceAsBytes(v));
+        for (self.ab_cat) |c| if (c) |w| be.evictWeightRange(w.bytes);
         self.arena.deinit();
         self.* = undefined;
     }

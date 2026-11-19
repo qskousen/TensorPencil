@@ -246,6 +246,7 @@ pub fn build(b: *std.Build) !void {
     build_opts.addOption(bool, "have_ggml", ggml_mod != null);
     build_opts.addOption(u32, "cuda_sm", cuda_sm);
     build_opts.addOption([]const u8, "ptx_isa", ptx_isa);
+    build_opts.addOption(?bool, "cache_check", b.option(bool, "cache-check", "Check every hit of a pointer-keyed device cache against its host bytes (default: in Debug and ReleaseSafe)"));
     const opts_mod = build_opts.createModule();
     mod.addImport("build_options", opts_mod);
     core_mod.addImport("build_options", opts_mod);
