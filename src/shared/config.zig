@@ -1031,9 +1031,9 @@ pub const Config = struct {
     /// independent of `prompt_syntax`: reproducing an A1111 render needs both.
     compat: Compat = .comfy,
     /// Conditioning noise: a seeded perturbation of the text conditioning, shaped by
-    /// a `core/noise_curve.zig` curve. Per image like the three above, and carried to
-    /// the host on the render request rather than in the settings, so it applies to
-    /// what the studio queues and not to a render the chat model asks for.
+    /// a `core/noise_curve.zig` curve. Per image like the three above: the studio
+    /// sends its own on each request, and a render the chat model asks for takes
+    /// these.
     cond_noise: bool = false,
     cond_noise_curve: TextBuf(max_noise_curve) = .lit("a"),
     cond_noise_amount: f32 = 0.3,
@@ -2122,6 +2122,9 @@ pub const host_fields = [_][]const u8{
     "vision_budget",             "regen_cache_mb",            "max_new_tokens",
     "sampling",                  "te_act",                    "dit_act",
     "vae_act",                   "reasoning_markers",
+    "cond_noise",                "cond_noise_curve",          "cond_noise_amount",
+    "cond_noise_shape",          "cond_noise_keep_norm",      "cond_noise_negative",
+    "cond_steers",
 };
 
 /// `Config` cut down to `host_fields`, each with the type and default it has
@@ -3318,6 +3321,14 @@ test "HostSettings carries every host field and none of the client's" {
     cfg.weight_noise = true;
     cfg.weight_noise_curve.set("a*t");
     cfg.weight_noise_amount = 0.25;
+    cfg.cond_noise = true;
+    cfg.cond_noise_curve.set("a*(1-t)");
+    cfg.cond_noise_amount = 0.6;
+    cfg.cond_noise_shape = .independent;
+    cfg.cond_noise_keep_norm = true;
+    cfg.cond_noise_negative = 0.5;
+    cfg.cond_steers.items[0] = .{ .text = .lit("more tentacles"), .scale = -0.75, .mode = .concat };
+    cfg.cond_steers.count = 1;
     cfg.kv_dtype = .f16;
     cfg.weight_read = .mmap;
     cfg.vision_budget = .low;
@@ -3365,6 +3376,9 @@ test "HostSettings carries every host field and none of the client's" {
     try std.testing.expectEqual(@as(f32, 0.5), applied.loras.slice()[0].strength);
     try std.testing.expectEqual(@as(f32, 1.5), applied.sampling.temperature);
     try std.testing.expectEqual(KvDtype.f16, applied.kv_dtype);
+    try std.testing.expectEqualStrings("a*(1-t)", applied.cond_noise_curve.slice());
+    try std.testing.expectEqualStrings("more tentacles", applied.cond_steers.slice()[0].text.slice());
+    try std.testing.expectEqual(SteerMode.concat, applied.cond_steers.slice()[0].mode);
     try std.testing.expect(applied.output_dir.opt() == null);
     try std.testing.expectEqual(@as(usize, 0), applied.sys_prompts.count);
     try std.testing.expectEqual(@as(usize, 0), applied.model_dirs.count);

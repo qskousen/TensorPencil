@@ -19,7 +19,7 @@ pub const Content = @import("content.zig").Content;
 pub const TurnStats = turn_stats.TurnStats;
 
 /// Bumped when a change is not additive. `hello` refuses a mismatch by name.
-pub const proto: u32 = 3;
+pub const proto: u32 = 4;
 
 pub const ImageId = u64;
 /// Names a model for selection and enqueue: derived from what the header-only
@@ -34,9 +34,6 @@ pub const Role = enum { user, assistant };
 
 pub const ImageStatus = enum(u8) { pending, generating, done, failed, canceled, suspended };
 
-/// The per-render recipe: the choices that decide what the image LOOKS like
-/// without deciding which session renders it. Travels on every enqueue, so a
-/// sampler picked after an image was queued cannot retro-apply to it.
 /// A conditioning-noise curve, inline so a `RenderParams` stays a plain value an
 /// enqueued image can hold by copy. `config.TextBuf` is the same idea one layer
 /// up and cannot be used here: `shared` imports `serve`, not the other way.
@@ -121,6 +118,9 @@ pub const SteerSpec = struct {
     }
 };
 
+/// The per-render recipe: the choices that decide what the image LOOKS like
+/// without deciding which session renders it. Fixed on each image when it is
+/// queued, so a sampler picked after that cannot retro-apply to it.
 pub const RenderParams = struct {
     sampler: core.sampler.Kind = .euler,
     /// null = the architecture's own default schedule.
@@ -263,7 +263,9 @@ pub const ImageRequest = struct {
     cfg: f32 = 1.0,
     /// 0 = the host assigns a fresh one and reports it on `img`.
     seed: u64 = 0,
-    params: RenderParams = .{},
+    /// null takes the rendering host's settings at its enqueue, which is what a
+    /// render the model asked for wants.
+    params: ?RenderParams = null,
     loras: []const LoraSpec = &.{},
     from_studio: bool = false,
 };
@@ -742,4 +744,25 @@ test "a conditioning-noise curve survives the wire as a string" {
     var big: CurveBuf = .{};
     big.set(repeat("x", max_curve * 2));
     try testing.expectEqual(max_curve - 1, big.slice().len);
+}
+
+test "a render with no recipe stays without one across the wire" {
+    // A model's render carries none so the host that takes it stamps its own
+    // settings; a decoded default recipe would pin euler and no noise instead.
+    const gpa = testing.allocator;
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const bare = try encodeAlloc(gpa, Request{ .img_enqueue = .{ .prompt = .of("a fox") } });
+    defer gpa.free(bare);
+    try testing.expectEqual(@as(?RenderParams, null), (try decode(Request, a, bare)).img_enqueue.params);
+
+    var p: RenderParams = .{ .sampler = .dpmpp_2m_sde, .steer_count = 1 };
+    p.steers[0].set("more tentacles");
+    const full = try encodeAlloc(gpa, Request{ .img_enqueue = .{ .prompt = .of("a fox"), .params = p } });
+    defer gpa.free(full);
+    const back = (try decode(Request, a, full)).img_enqueue.params orelse return error.RecipeLost;
+    try testing.expectEqual(core.sampler.Kind.dpmpp_2m_sde, back.sampler);
+    try testing.expectEqualStrings("more tentacles", back.steers[0].slice());
 }

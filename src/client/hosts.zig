@@ -3267,6 +3267,9 @@ test "a render the model asks for is placed like any other and reported back to 
     const sent = (try sentRequest(&rb, arena.allocator(), 0)).img_enqueue;
     try testing.expectEqualStrings("a lighthouse", sent.prompt.reveal());
     try testing.expect(sent.client_ref != 0);
+    // No recipe, so the host that renders it stamps its own saved settings
+    // (sampler, conditioning noise and steering) at enqueue.
+    try testing.expectEqual(@as(?wire.RenderParams, null), sent.params);
 
     // The rendering host mints the id; the conversation is told which image
     // its own reply produced, at the host that carries the conversation.

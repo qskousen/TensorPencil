@@ -74,6 +74,28 @@ pub fn toPipelineSteerMode(c: config.SteerMode) pipeline.CondNoise.Mode {
     };
 }
 
+/// The saved conditioning noise and steering as a render takes them. The result
+/// borrows `c`'s text and points into `steers`. A term with no text or no scale is
+/// dropped, as the studio drops it: each one costs a text-encoder forward.
+pub fn condNoise(c: *const config.Config, steers: *[config.max_steers]pipeline.CondNoise.Steer) pipeline.CondNoise {
+    var n: usize = 0;
+    for (c.cond_steers.slice()) |*t| {
+        const s: pipeline.CondNoise.Steer = .{ .text = t.text.slice(), .scale = t.scale, .mode = toPipelineSteerMode(t.mode) };
+        if (!s.on()) continue;
+        steers[n] = s;
+        n += 1;
+    }
+    return .{
+        // The toggle is the switch: an empty curve is off on the engine side.
+        .curve = if (c.cond_noise) c.cond_noise_curve.slice() else "",
+        .amount = c.cond_noise_amount,
+        .shape = toPipelineCondShape(c.cond_noise_shape),
+        .keep_norm = c.cond_noise_keep_norm,
+        .neg_scale = c.cond_noise_negative,
+        .steers = steers[0..n],
+    };
+}
+
 pub fn toPipelineActOp(o: config.ActOp) pipeline.dit_act.Op {
     return switch (o) {
         .add => .add,

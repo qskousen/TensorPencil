@@ -1270,6 +1270,9 @@ pub const Driver = struct {
             pipeline_map.toPipelineEmphasis(c.emphasis),
             pipeline_map.toPipelineCompat(c.compat),
         );
+        var steers: [config.max_steers]tp.pipeline.CondNoise.Steer = undefined;
+        d.setCondNoise(pipeline_map.condNoise(c, &steers)) catch
+            log.warn("conditioning noise settings not applied: out of memory", .{});
         d.setPreview(c.preview);
         d.setPreviewSize(c.taesd_size.divisor());
     }

@@ -212,10 +212,14 @@
   fused text
 - cond noise: multiplicative mode (`x *= 1 + sigma*u`). Stays nearer the manifold but
   gives up the ray property
-- cond noise/steer are studio-only (per image), so a render the CHAT model asks for never
-  carries them: the knobs are not in `config.host_fields`. Putting them there needs
-  `Diffuser.opts` to own the curve and term text, since settings buffers are replaced
-  under it. Also unwired: a saved curve library and a shape sparkline
+- cond noise: a saved curve library and a curve-shape sparkline are unwired
+- act steer (`act_dirs`, `act_scale`, `act_op`, `act_curve`, `act_keep_norm`) is still
+  studio-only: not in `host_fields`, so a chat-model render never carries it. Same shape as
+  cond noise (a `Diffuser` setter owning the path and curve text), plus deciding what a
+  client-saved `act_dirs` path means on a remote host
+- `limits.checkImageRequest` validates none of `RenderParams` (cond amount, steer scales,
+  act scale): a studio `img_enqueue` can send NaN or out-of-range values that
+  `checkSettings` refuses
 - cond steer: terms whose directions overlap partly cancel where their signs oppose. The
   engine logs the overlap; orthogonalizing terms against each other would fix the
   magnitudes at the cost of order-dependence

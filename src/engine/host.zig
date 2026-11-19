@@ -66,6 +66,7 @@ pub const limits = struct {
     pub const max_repeat_last_n: u64 = 1 << 20;
     pub const max_flat_penalty: f32 = 100;
     pub const max_noise_amount: f32 = 10;
+    pub const max_steer_scale: f32 = 10;
 
     pub fn checkImage(width: u64, height: u64, steps: u64) ?[]const u8 {
         if (!edgeOk(width)) return "width";
@@ -91,6 +92,11 @@ pub const limits = struct {
         if (checkImage(hs.width, hs.height, hs.steps)) |f| return f;
         if (hs.max_new_tokens > max_new_tokens) return "max_new_tokens";
         if (!inRange(hs.weight_noise_amount, 0, max_noise_amount)) return "weight_noise_amount";
+        if (!inRange(hs.cond_noise_amount, 0, tp.pipeline.Session.max_cond_sigma)) return "cond_noise_amount";
+        if (!inRange(hs.cond_noise_negative, 0, 1)) return "cond_noise_negative";
+        for (hs.cond_steers.slice()) |t| {
+            if (!inRange(t.scale, -max_steer_scale, max_steer_scale)) return "cond_steers";
+        }
         return checkSampling(&hs.sampling);
     }
 
@@ -1571,6 +1577,22 @@ test "a settings push out of range is refused by field and leaves the settings i
                 .{ .field = "repeat_penalty", .apply = &struct {
                     fn f(c: *config.Config) void {
                         c.sampling.repeat_penalty = 0;
+                    }
+                }.f },
+                .{ .field = "cond_noise_amount", .apply = &struct {
+                    fn f(c: *config.Config) void {
+                        c.cond_noise_amount = std.math.nan(f32);
+                    }
+                }.f },
+                .{ .field = "cond_noise_negative", .apply = &struct {
+                    fn f(c: *config.Config) void {
+                        c.cond_noise_negative = 2;
+                    }
+                }.f },
+                .{ .field = "cond_steers", .apply = &struct {
+                    fn f(c: *config.Config) void {
+                        c.cond_steers.items[0] = .{ .text = .lit("x"), .scale = 1e9 };
+                        c.cond_steers.count = 1;
                     }
                 }.f },
             };

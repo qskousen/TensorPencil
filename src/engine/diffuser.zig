@@ -608,6 +608,8 @@ pub const Diffuser = struct {
     /// Backs the live path strings after a model swap (reset+re-dupe per swap).
     /// The initial paths point into the caller's arena.
     path_store: std.heap.ArenaAllocator,
+    /// Holds `opts.cond_noise`'s curve and term text (see `setCondNoise`).
+    cond_store: std.heap.ArenaAllocator,
     /// The model config the resident `session` is currently loaded for (gpa-owned
     /// dupes; null when no session). The worker compares the next image's snapshot
     /// against this to decide whether to reuse the pipeline or reload at the seam.
@@ -724,6 +726,7 @@ pub const Diffuser = struct {
             .seed = 0,
             .taew_owned = cfg.taew_path,
             .path_store = std.heap.ArenaAllocator.init(gpa),
+            .cond_store = std.heap.ArenaAllocator.init(gpa),
             .vram = vram,
         };
     }
@@ -1141,6 +1144,7 @@ pub const Diffuser = struct {
         if (self.thread) |t| t.join();
         self.freeSession();
         self.path_store.deinit();
+        self.cond_store.deinit();
         // The engine owns every queued image (chat + studio); free them here.
         for (self.queue.items) |gi| freeGenImage(self.gpa, gi);
         self.queue.deinit(self.gpa);
@@ -1356,6 +1360,27 @@ pub const Diffuser = struct {
         self.opts.prompt_syntax = syntax;
         self.opts.emphasis = emph;
         self.opts.compat = compat;
+    }
+
+    /// Set the conditioning noise and steering that `enqueue` stamps on an image
+    /// that brought no recipe (a render the chat model asked for). `cn` is borrowed
+    /// and its text copied, because the settings it points into are replaced by the
+    /// next push. The old copy is freed at once: the worker reads only the stamp.
+    pub fn setCondNoise(self: *Diffuser, cn: pipeline.CondNoise) error{OutOfMemory}!void {
+        var next: std.heap.ArenaAllocator = .init(self.gpa);
+        errdefer next.deinit();
+        const a = next.allocator();
+        var owned = cn;
+        owned.curve = try a.dupe(u8, cn.curve);
+        const steers = try a.alloc(pipeline.CondNoise.Steer, cn.steers.len);
+        for (cn.steers, steers) |t, *d| {
+            d.* = t;
+            d.text = try a.dupe(u8, t.text);
+        }
+        owned.steers = steers;
+        self.cond_store.deinit();
+        self.cond_store = next;
+        self.opts.cond_noise = owned;
     }
 
     /// Update the scheduler (from settings). Load-neutral, same as `setSampler`.
@@ -1649,13 +1674,16 @@ pub const Diffuser = struct {
         // then override the model-defining fields from THIS image's snapshot, so a
         // backend/model switch made after `gi` was enqueued doesn't retro-apply to
         // it. Images that never went through the queue (no snapshot) use live opts.
+        // Every slice `opts.cond_noise` holds here is replaced by `applyTo` below.
         var opts = self.opts;
         const want: ModelConfig = gi.model orelse self.liveConfig();
         want.applyTo(&opts);
         // Bound to a local, not applied off a temporary: `applyTo` points
         // `opts.cond_noise.curve` INTO the params, so the params must outlive
         // every use of `opts` below.
-        const recipe: RenderParams = gi.params orelse RenderParams.from(&self.opts);
+        // `enqueue` stamps every queued image. Never `from(&self.opts)` here: the
+        // engine thread frees its curve and term text on a settings push.
+        const recipe: RenderParams = gi.params orelse .{};
         var steer_scratch: [wire.max_steers]pipeline.CondNoise.Steer = @splat(.{});
         recipe.applyTo(&opts, &steer_scratch);
         // The directions live in a file on this machine; `applyTo` has no allocator
@@ -2191,6 +2219,58 @@ test "the render recipe is snapshotted, so a later change cannot reach a queued 
     const now = RenderParams.from(&opts);
     try std.testing.expectEqual(tp.sampler.Kind.dpmpp_2m_sde, now.sampler);
     try std.testing.expectEqual(@as(?tp.sampler.Scheduler, .karras), now.scheduler);
+}
+
+test "a render with no recipe is stamped with the saved conditioning noise and steering, and keeps them" {
+    // A render the chat model asks for arrives with no recipe and is stamped from
+    // the settings, whose buffers the next push replaces. The settings are freed
+    // under the testing allocator, so a stamp read through them comes back garbage.
+    const nop = struct {
+        fn f() void {}
+    }.f;
+    const gpa = std.testing.allocator;
+    var d = Diffuser.init(gpa, std.testing.io, nop, .{ .dit_path = "" }, VramCoordinator.none);
+    defer d.deinit();
+
+    const saved = try gpa.create(config.Config);
+    saved.* = .{};
+    saved.cond_noise = true;
+    saved.cond_noise_curve.set("a*(1-t)");
+    saved.cond_noise_amount = 0.6;
+    saved.cond_steers.items[0] = .{ .text = .lit("more tentacles"), .scale = 0.5, .mode = .orthogonal };
+    // No scale: dropped, as the studio drops it.
+    saved.cond_steers.items[1] = .{ .text = .lit("idle term") };
+    saved.cond_steers.count = 2;
+    var steers: [config.max_steers]pipeline.CondNoise.Steer = undefined;
+    try d.setCondNoise(pipeline_map.condNoise(saved, &steers));
+    gpa.destroy(saved);
+
+    // Built the way `Host.enqueue` builds it from the request the client sends.
+    const ir: wire.ImageRequest = .{ .prompt = .of("a fox") };
+    const gi = try gpa.create(GenImage);
+    gi.* = .{ .prompt = try gpa.dupe(u8, ir.prompt.reveal()), .wake = nop, .io = std.testing.io, .params = ir.params };
+    try d.enqueue(gi);
+
+    // The next push, whose buffer is then overwritten in turn.
+    var next: config.Config = .{};
+    next.cond_steers.items[0] = .{ .text = .lit("less anime"), .scale = -1 };
+    next.cond_steers.count = 1;
+    try d.setCondNoise(pipeline_map.condNoise(&next, &steers));
+    next.cond_steers.items[0].text.set("overwritten");
+    @memset(std.mem.asBytes(&steers), 0xaa);
+
+    const p = gi.params orelse return error.NotStamped;
+    try std.testing.expectEqualStrings("a*(1-t)", p.cond_noise.slice());
+    try std.testing.expectEqual(@as(f32, 0.6), p.cond_noise_amount);
+    try std.testing.expectEqual(@as(u8, 1), p.steer_count);
+    try std.testing.expectEqualStrings("more tentacles", p.steers[0].slice());
+    try std.testing.expectEqual(@as(f32, 0.5), p.steers[0].scale);
+    try std.testing.expectEqual(pipeline.CondNoise.Mode.orthogonal, p.steers[0].mode);
+
+    // The live settings moved on, holding their own copy.
+    try std.testing.expectEqualStrings("", d.opts.cond_noise.curve);
+    try std.testing.expectEqual(@as(usize, 1), d.opts.cond_noise.steers.len);
+    try std.testing.expectEqualStrings("less anime", d.opts.cond_noise.steers[0].text);
 }
 
 test "every render-recipe field survives the round trip through Options" {
