@@ -21,9 +21,6 @@
     `Session.generate`, which returns `error.FamilyNotImplemented` for `.minimax_h3`. It
     needs a clip path (`Session.generateClip`) through driver, serve and client, with
     frames and audio out, before the menu entry and its backends and LoRAs do anything.
-  - A LoRA step schedule on H3 video is refused (`error.LoraScheduleUnsupported`:
-    `clipDenoiser` caches its sessions without `Denoiser.syncLora`'s rebuild). The GUI
-    should not offer one until the clip path rebuilds per step.
   - `loraFits` offers H3-Image a LoRA that also patches the PDD head bank
     (`final_layer.video_out`), which `DiT.attachLora` refuses with
     `error.UnsupportedLora`. Refuse it at scan time, or support the bank.
@@ -308,7 +305,8 @@
   base weight where ComfyUI's merge reads it with the earlier files merged in; a
   denoiser adapter on a convolution refuses (the SD path takes them)
 - lora schedules: an H3 clip refuses a scheduled file (`clipDenoiser`), since its text
-  rows and device sessions are built once without `Denoiser.syncLora`'s rebuild. A
+  rows and device sessions are built once without `Denoiser.syncLora`'s rebuild; the
+  GUI should not offer an H3 video schedule until it does. A
   rebuild costs ~0.2 s per change on a 1024² krea2 int8 render (one per image for a
   window, every step for a curve); rebuilding only the per-conditioning state instead
   of the whole denoiser would cut that. The SDA LoRA (gate on the first 2 of 8 steps,
