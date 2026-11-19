@@ -50,8 +50,6 @@
     1-2%, at the noise of `TP_VK_PROFILE`. Not chased further.
   - `NoContraction` on the f32 quant GEMVs (needed so a routed row equals its one-row
     GEMV bit for bit under 0.17) costs ~2.3% on that path (`vk-gemv-bench` f32 column).
-  - `forEntry` cuts are built from a whole-module copy per kernel at load (5.9 MB
-    mmaps, extra kernel time at setup); cutting from one shared parse would save it.
 - zig-cuda's fused attention (`kernels.buildFlashAttn`, `cuda-flash-attn-test [--bench]`),
   what is left. Each item is unmeasured:
   - Head widths past 128 still take the three-pass pipeline (SD1.5's 160, padded to 256)

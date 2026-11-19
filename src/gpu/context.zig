@@ -1386,8 +1386,8 @@ const EltMaker = struct {
     device: vk.Device,
     cache: vk.PipelineCache,
     layout: vk.PipelineLayout,
-    spv_e: []align(4) const u8,
-    spv_dual: []align(4) const u8,
+    cuts_e: *const spv.Cuts,
+    cuts_dual: *const spv.Cuts,
     io: std.Io,
     feedback: bool,
     rules: ModuleRules,
@@ -1400,7 +1400,7 @@ const EltMaker = struct {
     fn create(m: *const EltMaker, i: usize, out: *vk.Pipeline) Error!bool {
         const gpa = std.heap.smp_allocator;
         const es = elt_entry_sizes[i];
-        const one = try spv.forEntry(gpa, if (es.src == .dual) m.spv_dual else m.spv_e, es.name);
+        const one = try (if (es.src == .dual) m.cuts_dual else m.cuts_e).cut(gpa, es.name);
         defer gpa.free(one);
         const sized = try spv.withLocalSize(gpa, one, es.name, es.x, es.y, 1);
         defer gpa.free(sized);
@@ -1765,9 +1765,12 @@ pub const Context = struct {
     pipe_repack_q8_0: vk.Pipeline, // raw q8_0 -> int8-interleaved dp4a layout
     pipe_repack_iq4_nl: vk.Pipeline, // raw iq4_nl -> int8-interleaved dp4a layout (LUT pre-applied)
     pipeline_layout_e: vk.PipelineLayout,
-    /// The eltwise modules, patched; `EltMaker` cuts one kernel's module from them.
+    /// The eltwise modules, patched, and parsed once for `EltMaker` to cut one kernel's
+    /// module from. Each `Cuts` borrows its module.
     spv_e: []align(4) u8,
     spv_dual: []align(4) u8,
+    cuts_e: spv.Cuts,
+    cuts_dual: spv.Cuts,
     /// Created on first use (`eltPipe`); null until then.
     pipes_e: [elt_entry_sizes.len]vk.Pipeline,
     /// Every pipeline compiles through it; `pipe_cache_path` is where it persists, null
@@ -2387,6 +2390,10 @@ pub const Context = struct {
         const dual_caps = [_]u32{ spv.cap_group_nonuniform, spv.cap_group_nonuniform_arithmetic, spv.cap_storage_buffer_16bit };
         const spv_dual = try patchKernelModule(gpa, dual_spv, &dual_caps, null);
         errdefer gpa.free(spv_dual);
+        var cuts_e: spv.Cuts = try .init(gpa, spv_e);
+        errdefer cuts_e.deinit(gpa);
+        var cuts_dual: spv.Cuts = try .init(gpa, spv_dual);
+        errdefer cuts_dual.deinit(gpa);
         errdefer d.DestroyShaderModule(device, shader_tr, null);
 
         // Every pipeline compiles through this cache (`pipe_cache.zig`).
@@ -2540,7 +2547,7 @@ pub const Context = struct {
         var elt_used: EltSet = .empty;
         if (persist) readUsedKernels(gpa, io, &elt_used);
         const t_warm = std.Io.Clock.awake.now(io).nanoseconds;
-        const warm_compiled = warmElt(io, &.{ .d = &d, .device = device, .cache = pipe_cache, .layout = pipeline_layout_e, .spv_e = spv_e, .spv_dual = spv_dual, .io = io, .feedback = has_feedback, .rules = rules, .int_dot = has_int_dot }, elt_used, &pipes_e);
+        const warm_compiled = warmElt(io, &.{ .d = &d, .device = device, .cache = pipe_cache, .layout = pipeline_layout_e, .cuts_e = &cuts_e, .cuts_dual = &cuts_dual, .io = io, .feedback = has_feedback, .rules = rules, .int_dot = has_int_dot }, elt_used, &pipes_e);
         errdefer for (pipes_e) |pp| d.DestroyPipeline(device, pp, null);
 
 
@@ -2978,6 +2985,8 @@ pub const Context = struct {
             .pipeline_layout_e = pipeline_layout_e,
             .spv_e = spv_e,
             .spv_dual = spv_dual,
+            .cuts_e = cuts_e,
+            .cuts_dual = cuts_dual,
             .pipes_e = pipes_e,
             .pipe_cache = pipe_cache,
             .pipe_cache_path = pipe_cache_path,
@@ -3151,6 +3160,8 @@ pub const Context = struct {
         self.d.DestroyShaderModule(self.device, self.shader_f8, null);
         self.d.DestroyShaderModule(self.device, self.shader_f32, null);
         self.d.DestroyShaderModule(self.device, self.shader_tr, null);
+        self.cuts_e.deinit(self.gpa);
+        self.cuts_dual.deinit(self.gpa);
         self.gpa.free(self.spv_e);
         self.gpa.free(self.spv_dual);
         self.d.DestroyPipeline(self.device, self.pipe_ab, null);
@@ -7084,7 +7095,7 @@ pub const Context = struct {
     fn eltPipe(self: *Context, which: Elt) Error!vk.Pipeline {
         const i = @backingInt(which);
         if (self.pipes_e[i] == .null_handle) {
-            const m: EltMaker = .{ .d = &self.d, .device = self.device, .cache = self.pipe_cache, .layout = self.pipeline_layout_e, .spv_e = self.spv_e, .spv_dual = self.spv_dual, .io = self.io, .feedback = self.has_feedback, .rules = self.module_rules, .int_dot = self.has_int_dot };
+            const m: EltMaker = .{ .d = &self.d, .device = self.device, .cache = self.pipe_cache, .layout = self.pipeline_layout_e, .cuts_e = &self.cuts_e, .cuts_dual = &self.cuts_dual, .io = self.io, .feedback = self.has_feedback, .rules = self.module_rules, .int_dot = self.has_int_dot };
             const t0 = std.Io.Clock.awake.now(self.io).nanoseconds;
             const compiled = try m.create(i, &self.pipes_e[i]);
             const dt = std.Io.Clock.awake.now(self.io).nanoseconds - t0;
@@ -8156,8 +8167,12 @@ test "every eltwise and dual kernel's bindings are tracked, and it writes only w
     defer gpa.free(spv_e);
     const spv_dual = try patchKernelModule(gpa, dual_spv, &dual_caps, null);
     defer gpa.free(spv_dual);
+    var cuts_e: spv.Cuts = try .init(gpa, spv_e);
+    defer cuts_e.deinit(gpa);
+    var cuts_dual: spv.Cuts = try .init(gpa, spv_dual);
+    defer cuts_dual.deinit(gpa);
     for (elt_entry_sizes) |es| {
-        const one = try spv.forEntry(gpa, if (es.src == .dual) spv_dual else spv_e, es.name);
+        const one = try (if (es.src == .dual) &cuts_dual else &cuts_e).cut(gpa, es.name);
         defer gpa.free(one);
         const acc = try hazard.bindingAccess(gpa, one);
         errdefer std.debug.print("{s}: used {b:0>4} written {b:0>4} untracked {}\n", .{ es.name, acc.used, acc.written, acc.untracked });

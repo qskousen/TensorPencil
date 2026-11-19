@@ -29,7 +29,195 @@ const op_execution_mode_id: u16 = 331;
 /// module it is handed for each pipeline, so one kernel then costs that kernel.
 /// Decorations on removed functions go with them; nothing else may target an id
 /// inside a removed function (Zig emits no such decoration; `forEntry`'s test checks).
+/// Cutting many entries from one module: parse it once with `Cuts`.
 pub fn forEntry(gpa: std.mem.Allocator, spv: []align(4) const u8, entry_name: []const u8) Error![]align(4) u8 {
+    var cuts: Cuts = try .init(gpa, spv);
+    defer cuts.deinit(gpa);
+    return cuts.cut(gpa, entry_name);
+}
+
+/// One module parsed for `forEntry` cuts: each cut then reads only the pieces it keeps.
+/// Borrows `spv`, which must outlive it; `cut` is safe to call from several threads.
+pub const Cuts = struct {
+    words: []const u32,
+    /// The module in order, names dropped, with what each piece's presence depends on.
+    pieces: []Piece,
+    /// Each function's callees, as function indices: `callees[call_start[f]..call_start[f + 1]]`.
+    call_start: []u32,
+    callees: []u32,
+    entries: std.StringHashMapUnmanaged(Entry),
+
+    const Piece = struct {
+        start: u32,
+        end: u32,
+        /// `always`, the entry point id an OpEntryPoint or OpExecutionMode names, or
+        /// (as `func`) the index of the function a body or decoration belongs to.
+        when: When,
+        arg: u32 = 0,
+
+        fn kept(p: Piece, entry_id: u32, reached: *const std.bit_set.Dynamic) bool {
+            return switch (p.when) {
+                .always => true,
+                .entry => p.arg == entry_id,
+                .func => reached.isSet(p.arg),
+            };
+        }
+    };
+    const When = enum { always, entry, func };
+    const Entry = struct { id: u32, func: ?u32 };
+
+    pub fn init(gpa: std.mem.Allocator, spv: []align(4) const u8) Error!Cuts {
+        if (spv.len % 4 != 0 or spv.len < 20) return error.InvalidSpirv;
+        const w = std.mem.bytesAsSlice(u32, spv);
+        if (w[0] != magic) return error.InvalidSpirv;
+        if (w.len > std.math.maxInt(u32)) return error.InvalidSpirv;
+
+        // Pass 1: functions by id, calls, entry points.
+        var fn_index: std.AutoHashMapUnmanaged(u32, u32) = .empty;
+        defer fn_index.deinit(gpa);
+        var calls: std.ArrayList([2]u32) = .empty; // caller index, callee id
+        defer calls.deinit(gpa);
+        var entry_ids: std.StringHashMapUnmanaged(u32) = .empty;
+        defer entry_ids.deinit(gpa);
+        var cur: ?u32 = null;
+        var i: usize = 5;
+        while (i < w.len) {
+            const wc: usize = w[i] >> 16;
+            const op: u16 = @truncate(w[i]);
+            if (wc == 0 or i + wc > w.len) return error.InvalidSpirv;
+            switch (op) {
+                op_entry_point => {
+                    if (wc < 3) return error.InvalidSpirv;
+                    if (wc >= 4) try entry_ids.put(gpa, wordString(w[i + 3 .. i + wc]), w[i + 2]);
+                },
+                op_execution_mode, op_execution_mode_id, op_decorate => if (wc < 2) return error.InvalidSpirv,
+                op_function => {
+                    if (cur != null or wc < 3) return error.InvalidSpirv;
+                    const gop = try fn_index.getOrPut(gpa, w[i + 2]);
+                    if (gop.found_existing) return error.InvalidSpirv;
+                    gop.value_ptr.* = fn_index.count() - 1;
+                    cur = gop.value_ptr.*;
+                },
+                op_function_call => {
+                    if (wc < 4) return error.InvalidSpirv;
+                    try calls.append(gpa, .{ cur orelse return error.InvalidSpirv, w[i + 3] });
+                },
+                op_function_end => {
+                    if (cur == null) return error.InvalidSpirv;
+                    cur = null;
+                },
+                else => {},
+            }
+            i += wc;
+        }
+        if (cur != null) return error.InvalidSpirv;
+
+        // Callees grouped by caller; a call to an id that is no function reaches nothing.
+        const n_fns = fn_index.count();
+        const call_start = try gpa.alloc(u32, n_fns + 1);
+        errdefer gpa.free(call_start);
+        @memset(call_start, 0);
+        var n_callees: u32 = 0;
+        for (calls.items) |c| if (fn_index.contains(c[1])) {
+            call_start[c[0] + 1] += 1;
+            n_callees += 1;
+        };
+        for (1..n_fns + 1) |f| call_start[f] += call_start[f - 1];
+        const callees = try gpa.alloc(u32, n_callees);
+        errdefer gpa.free(callees);
+        const fill = try gpa.dupe(u32, call_start[0..n_fns]);
+        defer gpa.free(fill);
+        for (calls.items) |c| if (fn_index.get(c[1])) |callee| {
+            callees[fill[c[0]]] = callee;
+            fill[c[0]] += 1;
+        };
+
+        // Pass 2: the pieces, runs of unconditional instructions merged.
+        var pieces: std.ArrayList(Piece) = .empty;
+        errdefer pieces.deinit(gpa);
+        i = 5;
+        while (i < w.len) {
+            const wc: usize = w[i] >> 16;
+            const op: u16 = @truncate(w[i]);
+            var end = i + wc;
+            const p: ?Piece = switch (op) {
+                op_name, op_member_name => null,
+                op_entry_point => .{ .start = @intCast(i), .end = @intCast(end), .when = .entry, .arg = w[i + 2] },
+                op_execution_mode, op_execution_mode_id => .{ .start = @intCast(i), .end = @intCast(end), .when = .entry, .arg = w[i + 1] },
+                op_decorate => if (fn_index.get(w[i + 1])) |f|
+                    .{ .start = @intCast(i), .end = @intCast(end), .when = .func, .arg = f }
+                else
+                    .{ .start = @intCast(i), .end = @intCast(end), .when = .always },
+                op_function => body: {
+                    while (@as(u16, @truncate(w[end])) != op_function_end) end += w[end] >> 16;
+                    end += w[end] >> 16;
+                    break :body .{ .start = @intCast(i), .end = @intCast(end), .when = .func, .arg = fn_index.get(w[i + 2]).? };
+                },
+                else => .{ .start = @intCast(i), .end = @intCast(end), .when = .always },
+            };
+            if (p) |piece| {
+                const last = if (pieces.items.len > 0) &pieces.items[pieces.items.len - 1] else null;
+                if (piece.when == .always and last != null and last.?.when == .always and last.?.end == piece.start) {
+                    last.?.end = piece.end;
+                } else try pieces.append(gpa, piece);
+            }
+            i = end;
+        }
+
+        var entries: std.StringHashMapUnmanaged(Entry) = .empty;
+        errdefer entries.deinit(gpa);
+        try entries.ensureTotalCapacity(gpa, entry_ids.count());
+        var it = entry_ids.iterator();
+        while (it.next()) |e| entries.putAssumeCapacity(e.key_ptr.*, .{ .id = e.value_ptr.*, .func = fn_index.get(e.value_ptr.*) });
+
+        return .{
+            .words = w,
+            .pieces = try pieces.toOwnedSlice(gpa),
+            .call_start = call_start,
+            .callees = callees,
+            .entries = entries,
+        };
+    }
+
+    pub fn deinit(c: *Cuts, gpa: std.mem.Allocator) void {
+        gpa.free(c.pieces);
+        gpa.free(c.call_start);
+        gpa.free(c.callees);
+        c.entries.deinit(gpa);
+    }
+
+    /// The module holding only `entry_name`, as `forEntry` describes.
+    pub fn cut(c: *const Cuts, gpa: std.mem.Allocator, entry_name: []const u8) Error![]align(4) u8 {
+        const entry = c.entries.get(entry_name) orelse return error.EntryPointNotFound;
+        var keep: std.bit_set.Dynamic = try .initEmpty(gpa, c.call_start.len - 1);
+        defer keep.deinit(gpa);
+        if (entry.func) |root| {
+            var stack: std.ArrayList(u32) = .empty;
+            defer stack.deinit(gpa);
+            try stack.append(gpa, root);
+            while (stack.pop()) |f| {
+                if (keep.isSet(f)) continue;
+                keep.set(f);
+                try stack.appendSlice(gpa, c.callees[c.call_start[f]..c.call_start[f + 1]]);
+            }
+        }
+        var n: usize = 5;
+        for (c.pieces) |p| if (p.kept(entry.id, &keep)) {
+            n += p.end - p.start;
+        };
+        const out = try gpa.alignedAlloc(u32, null, n);
+        @memcpy(out[0..5], c.words[0..5]);
+        var at: usize = 5;
+        for (c.pieces) |p| if (p.kept(entry.id, &keep)) {
+            @memcpy(out[at..][0 .. p.end - p.start], c.words[p.start..p.end]);
+            at += p.end - p.start;
+        };
+        return std.mem.sliceAsBytes(out);
+    }
+};
+
+/// The per-call cut `Cuts` replaced, kept to check it against byte for byte.
+fn forEntryReference(gpa: std.mem.Allocator, spv: []align(4) const u8, entry_name: []const u8) Error![]align(4) u8 {
     if (spv.len % 4 != 0 or spv.len < 20) return error.InvalidSpirv;
     const w = std.mem.bytesAsSlice(u32, spv);
     if (w[0] != magic) return error.InvalidSpirv;
@@ -893,8 +1081,10 @@ test "forEntry cuts each dual entry point to a module that resolves" {
         if (@as(u16, @truncate(fw[i])) == op_entry_point) try names.append(gpa, wordString(fw[i + 3 .. i + (fw[i] >> 16)]));
     }
     try std.testing.expect(names.items.len > 100);
+    var cuts: Cuts = try .init(gpa, full);
+    defer cuts.deinit(gpa);
     for (names.items) |name| {
-        const one = try forEntry(gpa, full, name);
+        const one = try cuts.cut(gpa, name);
         defer gpa.free(one);
         errdefer std.debug.print("forEntry({s})\n", .{name});
         try std.testing.expect(one.len < full.len);
@@ -922,6 +1112,34 @@ test "forEntry cuts each dual entry point to a module that resolves" {
         }
     }
     try std.testing.expectError(error.EntryPointNotFound, forEntry(gpa, full, "no_such_kernel"));
+}
+
+test "Cuts cuts every entry of every kernel module byte for byte as the per-call cut does" {
+    const gpa = std.testing.allocator;
+    const modules = [_][]const u8{ @embedFile("eltwise_spv"), @embedFile("dual_spv"), @embedFile("matmul_f8_spv"), @embedFile("matmul_f32_spv"), @embedFile("transpose_spv"), @embedFile("attn_batched_spv") };
+    var total: usize = 0;
+    for (modules) |raw| {
+        const full = try gpa.alignedAlloc(u8, .of(u32), raw.len);
+        defer gpa.free(full);
+        @memcpy(full, raw);
+        var cuts: Cuts = try .init(gpa, full);
+        defer cuts.deinit(gpa);
+        const fw = std.mem.bytesAsSlice(u32, full);
+        var i: usize = 5;
+        while (i < fw.len) : (i += fw[i] >> 16) {
+            if (@as(u16, @truncate(fw[i])) != op_entry_point) continue;
+            const name = wordString(fw[i + 3 .. i + (fw[i] >> 16)]);
+            const want = try forEntryReference(gpa, full, name);
+            defer gpa.free(want);
+            const got = try cuts.cut(gpa, name);
+            defer gpa.free(got);
+            errdefer std.debug.print("{s}: {} bytes, the per-call cut {}\n", .{ name, got.len, want.len });
+            try std.testing.expectEqualSlices(u8, want, got);
+            total += 1;
+        }
+        try std.testing.expectError(error.EntryPointNotFound, cuts.cut(gpa, "no_such_kernel"));
+    }
+    try std.testing.expect(total > 450);
 }
 
 test "workgroupBytes matches what the validation layer counts, per entry point" {
