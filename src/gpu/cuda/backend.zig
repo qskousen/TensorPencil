@@ -106,20 +106,42 @@ const LtKind = enum { i8, f16, bf16, f32 };
 /// One cuBLASLt plan is valid for exactly one of these shapes. A struct rather
 /// than packed bits: `m` is a pixel count and reaches millions at high resolution,
 /// and a key that silently wrapped would hand back a plan for a different shape.
-const LtKey = struct { kind: LtKind, n: usize, m: usize, k: usize, bias: bool, d: Dt = .f32 };
+const LtKey = struct { kind: LtKind, n: usize, m: usize, k: usize, bias: bool, d: Dt = .f32, pick: Lt16Pick = .heuristic };
+
+/// How a cuBLASLt plan with a 16-bit D picks its algorithm; one with an f32 or s32 D
+/// always takes the heuristic's top pick.
+pub const Lt16Pick = enum {
+    /// The top pick with nothing excluded: a split-K may add its partial sums at D's
+    /// width, up to 64 bf16 ulps off on a short GEMM. `lt16-bench`'s baseline arm.
+    output_reduce,
+    /// The top pick among algorithms that add partial sums in f32.
+    heuristic,
+    /// The fastest of the top `lt16_candidates` f32-reduction algorithms when it beats
+    /// the top pick by `lt16_min_gain`, timed by the shape's first GEMM wherever
+    /// requiring f32 partials changed the top pick.
+    timed,
+};
+pub var lt16_pick: Lt16Pick = .timed;
+/// How many heuristic candidates `ltTime` races, at most `lt16_max_candidates`.
+pub var lt16_candidates: usize = 8;
+pub const lt16_max_candidates = 16;
+const lt16_min_gain = 1.05;
 
 /// One cuDNN 3x3 convolution plan is valid for exactly one of these shapes.
 const ConvKey = struct { h: usize, w: usize, ci: usize, co: usize, bf16: bool };
 
 /// A cached cuBLASLt matmul plan for one (kind,n,m,k) shape: the operation
 /// descriptor, the three matrix layouts (no data pointer baked in), and the
-/// heuristic-selected algo. Destroyed in `Backend.deinit`.
+/// selected algo. Destroyed in `Backend.deinit`.
 const LtPlan = struct {
+    key: LtKey,
     desc: cublaslt.MatmulDesc,
     adesc: cublaslt.MatrixLayout,
     bdesc: cublaslt.MatrixLayout,
     ddesc: cublaslt.MatrixLayout,
     algo: cublaslt.MatmulAlgo,
+    /// `ltRun` times the candidates before its first GEMM, then clears this for good.
+    untimed: bool = false,
 };
 
 /// Opaque device-buffer / memory token (a CUdeviceptr for `buf`; unused for
@@ -615,6 +637,9 @@ pub const Backend = struct {
     // queries and cuDNN SDPA plan builds (first-touch per shape).
     lt_heur_ns: u64 = 0,
     lt_heur_count: u32 = 0,
+    // ... and in `ltTime`, the shapes it raced candidates for.
+    lt_time_ns: u64 = 0,
+    lt_time_count: u32 = 0,
     sdpa_ns: u64 = 0,
     sdpa_count: u32 = 0,
     wt_stall_ns: u64 = 0, // main-thread time spun waiting for weight prefetch
@@ -836,10 +861,11 @@ pub const Backend = struct {
         self.gpa.free(self.zero_bias_host);
         if (envSet("TP_WARMUP_PROFILE")) {
             std.debug.print(
-                "[warmup] ptx-jit/load {d:.2}s ({d} mods) · cuBLASLt heuristic {d:.2}s ({d} shapes) · cuDNN sdpa {d:.2}s ({d} plans) · HtoD {d:.2}GB (fill {d:.2}s, slot-wait {d:.2}s) · weight-prefetch stall {d:.2}s\n",
+                "[warmup] ptx-jit/load {d:.2}s ({d} mods) · cuBLASLt heuristic {d:.2}s ({d} shapes), timing {d:.2}s ({d} shapes) · cuDNN sdpa {d:.2}s ({d} plans) · HtoD {d:.2}GB (fill {d:.2}s, slot-wait {d:.2}s) · weight-prefetch stall {d:.2}s\n",
                 .{
                     @as(f64, @floatFromInt(self.ctx.jit_ns)) / 1e9,        self.ctx.jit_count,
                     @as(f64, @floatFromInt(self.lt_heur_ns)) / 1e9,        self.lt_heur_count,
+                    @as(f64, @floatFromInt(self.lt_time_ns)) / 1e9,        self.lt_time_count,
                     @as(f64, @floatFromInt(self.sdpa_ns)) / 1e9,           self.sdpa_count,
                     @as(f64, @floatFromInt(self.ctx.htod_bytes)) / 1e9,    @as(f64, @floatFromInt(self.ctx.stage_read_ns)) / 1e9,
                     @as(f64, @floatFromInt(self.ctx.stage_wait_ns)) / 1e9, @as(f64, @floatFromInt(self.wt_stall_ns)) / 1e9,
@@ -4579,8 +4605,9 @@ pub const Backend = struct {
 
     /// Whether a 16-bit GEMM can take `ltGemmHalfBias`: cuBLASLt loads k 8 at a time,
     /// and has no bf16 GEMM writing f16 (that pair takes the padded path, whose
-    /// `bias_compact` writes any width).
-    fn ltHalfOk(self: *const Backend, k: usize, op: Dt, dst: Dt) bool {
+    /// `bias_compact` writes any width). It reads a 16-bit destination's bias at that
+    /// width.
+    pub fn ltHalfOk(self: *const Backend, k: usize, op: Dt, dst: Dt) bool {
         return self.kernels == .libs and k % 8 == 0 and !(op == .bf16 and dst == .f16);
     }
 
@@ -4995,6 +5022,14 @@ pub const Backend = struct {
         return self.irescale_fns[slot];
     }
 
+    fn ltType(d: Dt) c_int {
+        return switch (d) {
+            .f32 => cublaslt.R_32F,
+            .f16 => cublaslt.R_16F,
+            .bf16 => cublaslt.R_16BF,
+        };
+    }
+
     /// Build (or fetch cached) the cuBLASLt plan for a TN GEMM of shape
     /// D[n,m] = op(W)ᵀ @ op(A) at these (kind,n,m,k). Layouts describe the STORED
     /// (pre-op) col-major matrices: W is row-major [n][k] == col-major [k][n],
@@ -5004,21 +5039,15 @@ pub const Backend = struct {
     /// `bias_ptr` non-null builds the plan with the BIAS epilogue, so the per-output
     /// -channel add happens in the GEMM's own store instead of a second pass over D.
     /// The pointer is not read here, only its alignment; `ltRun` supplies the live one.
-    fn ltType(d: Dt) c_int {
-        return switch (d) {
-            .f32 => cublaslt.R_32F,
-            .f16 => cublaslt.R_16F,
-            .bf16 => cublaslt.R_16BF,
-        };
-    }
-
-    fn ltPlan(self: *Backend, kind: LtKind, n: usize, m: usize, k: usize, bias_ptr: u64, d: Dt) Error!LtPlan {
+    /// The result points into the cache: hand it to `ltRun` before the next `ltPlan`.
+    fn ltPlan(self: *Backend, kind: LtKind, n: usize, m: usize, k: usize, bias_ptr: u64, d: Dt) Error!*LtPlan {
         // cuBLASLt has no plan for an f32 bias over an f16 D: the heuristic rejects
         // the combination outright (INVALID_VALUE). The bias type follows D, and
         // `cachedBiasF16` supplies the matching vector.
-        const key: LtKey = .{ .kind = kind, .n = n, .m = m, .k = k, .bias = bias_ptr != 0, .d = d };
         std.debug.assert(d == .f32 or kind == .f16 or kind == .bf16);
-        if (self.lt_plans.get(key)) |p| return p;
+        const pick: Lt16Pick = if (d == .f32) .heuristic else lt16_pick;
+        const key: LtKey = .{ .kind = kind, .n = n, .m = m, .k = k, .bias = bias_ptr != 0, .d = d, .pick = pick };
+        if (self.lt_plans.getPtr(key)) |p| return p;
 
         const ab_type: c_int = switch (kind) {
             .i8 => cublaslt.R_8I,
@@ -5075,26 +5104,46 @@ pub const Backend = struct {
         try self.ltCheck(lt.cublasLtMatrixLayoutCreate(&ddesc, d_type, @intCast(n), @intCast(m), @intCast(n)), "D layout");
         errdefer _ = lt.cublasLtMatrixLayoutDestroy(ddesc);
 
+        var plan: LtPlan = .{ .key = key, .desc = desc, .adesc = adesc, .bdesc = bdesc, .ddesc = ddesc, .algo = .{} };
+        self.lt_heur_count += 1;
+        var top: [1]cublaslt.HeuristicResult = .{.{}};
+        if (try self.ltHeuristic(&plan, pick != .output_reduce, &top) < 1) {
+            std.debug.print("cuBLASLt: no {s} algo for n={d} m={d} k={d}\n", .{ @tagName(kind), n, m, k });
+            return error.CudaError;
+        }
+        plan.algo = top[0].algo;
+        // Where f32 partials did not change the top pick, it is the algorithm this shape
+        // always had, and there is no speed to win back.
+        if (pick == .timed) {
+            var loose: [1]cublaslt.HeuristicResult = .{.{}};
+            plan.untimed = try self.ltHeuristic(&plan, false, &loose) == 1 and
+                !std.mem.eql(u64, &loose[0].algo.data, &plan.algo.data);
+        }
+        self.lt_plans.put(self.gpa, key, plan) catch return error.OutOfMemory;
+        return self.lt_plans.getPtr(key).?;
+    }
+
+    /// The heuristic's best few algorithms for `plan` that fit the workspace, best first.
+    /// `f32_reduce` excludes any split-K that adds its partial sums at a 16-bit D's
+    /// width, which loses f32 accumulation where the GEMM is shortest: 64 bf16 ulps on
+    /// a 24-row conv (`lin-cuda-test libs`).
+    fn ltHeuristic(self: *Backend, plan: *const LtPlan, f32_reduce: bool, out: []cublaslt.HeuristicResult) Error!usize {
+        const L = &self.libs.?;
+        const lt = &L.lt;
         var pref: cublaslt.MatmulPreference = null;
         try self.ltCheck(lt.cublasLtMatmulPreferenceCreate(&pref), "PreferenceCreate");
         defer _ = lt.cublasLtMatmulPreferenceDestroy(pref);
         var ws_bytes: usize = L.workspace.bytes;
         try self.ltCheck(lt.cublasLtMatmulPreferenceSetAttribute(pref, cublaslt.PREF_MAX_WORKSPACE_BYTES, @ptrCast(&ws_bytes), @sizeOf(usize)), "PrefWorkspace");
-
-        var results: [1]cublaslt.HeuristicResult = .{.{}};
-        var count: c_int = 0;
-        const heur_t0 = ctxmod.monoNs();
-        try self.ltCheck(lt.cublasLtMatmulAlgoGetHeuristic(L.lt_handle, desc, adesc, bdesc, ddesc, ddesc, pref, 1, &results, &count), "AlgoGetHeuristic");
-        self.lt_heur_ns += ctxmod.monoNs() -% heur_t0;
-        self.lt_heur_count += 1;
-        if (count < 1) {
-            std.debug.print("cuBLASLt: no {s} algo for n={d} m={d} k={d}\n", .{ @tagName(kind), n, m, k });
-            return error.CudaError;
+        if (f32_reduce and plan.key.d != .f32) {
+            var schemes: u32 = cublaslt.REDUCTION_SCHEME_COMPUTE_TYPE;
+            try self.ltCheck(lt.cublasLtMatmulPreferenceSetAttribute(pref, cublaslt.PREF_REDUCTION_SCHEME_MASK, @ptrCast(&schemes), @sizeOf(u32)), "PrefReduction");
         }
-
-        const plan = LtPlan{ .desc = desc, .adesc = adesc, .bdesc = bdesc, .ddesc = ddesc, .algo = results[0].algo };
-        self.lt_plans.put(self.gpa, key, plan) catch return error.OutOfMemory;
-        return plan;
+        var count: c_int = 0;
+        const t0 = ctxmod.monoNs();
+        defer self.lt_heur_ns += ctxmod.monoNs() -% t0;
+        try self.ltCheck(lt.cublasLtMatmulAlgoGetHeuristic(L.lt_handle, plan.desc, plan.adesc, plan.bdesc, plan.ddesc, plan.ddesc, pref, @intCast(out.len), out.ptr, &count), "AlgoGetHeuristic");
+        return @intCast(count);
     }
 
     /// The per-channel bias as f16, for the epilogue when D is f16. Cached by host
@@ -5173,16 +5222,22 @@ pub const Backend = struct {
     /// `alpha`/`beta` point to the scale values in the plan's scale type (i32 for
     /// .i8, f32 for .f16). D and C are the same buffer (beta=0). `bias_ptr` must be
     /// non-zero exactly when the plan was built with the BIAS epilogue.
-    fn ltRun(self: *Backend, plan: LtPlan, d: DeviceBuffer, w: DeviceBuffer, a: DeviceBuffer, alpha: *const anyopaque, beta: *const anyopaque, bias_ptr: u64) Error!void {
+    fn ltRun(self: *Backend, plan: *LtPlan, d: DeviceBuffer, w: DeviceBuffer, a: DeviceBuffer, alpha: *const anyopaque, beta: *const anyopaque, bias_ptr: u64) Error!void {
         const L = &self.libs.?;
-        const dp: *anyopaque = @ptrFromInt(d.ptr());
         // Per call, not per plan: one shape's plan is shared by every layer of that
         // shape, and each has its own bias.
         if (bias_ptr != 0) {
             var bp: u64 = bias_ptr;
             try self.ltCheck(L.lt.cublasLtMatmulDescSetAttribute(plan.desc, cublaslt.DESC_BIAS_POINTER, @ptrCast(&bp), @sizeOf(u64)), "SetBiasPointer");
         }
-        try self.ltCheck(L.lt.cublasLtMatmul(
+        if (plan.untimed) try self.ltTime(plan, d, w, a, alpha, beta);
+        try self.ltCheck(self.ltLaunch(plan, &plan.algo, d.ptr(), w, a, alpha, beta), "Matmul");
+    }
+
+    fn ltLaunch(self: *Backend, plan: *const LtPlan, algo: *const cublaslt.MatmulAlgo, d: u64, w: DeviceBuffer, a: DeviceBuffer, alpha: *const anyopaque, beta: *const anyopaque) cublaslt.Status {
+        const L = &self.libs.?;
+        const dp: *anyopaque = @ptrFromInt(d);
+        return L.lt.cublasLtMatmul(
             L.lt_handle,
             plan.desc,
             alpha,
@@ -5195,11 +5250,99 @@ pub const Backend = struct {
             plan.ddesc,
             dp,
             plan.ddesc,
-            &plan.algo,
+            algo,
             @ptrFromInt(L.workspace.ptr),
             L.workspace.bytes,
             self.ctx.stream,
-        ), "Matmul");
+        );
+    }
+
+    /// Races the top `lt16_candidates` f32-reduction algorithms on this GEMM's own
+    /// operands and keeps the fastest in `plan`. It runs once per shape in the Backend's
+    /// life, so a render never changes algorithm partway, but two Backends (two
+    /// processes, or a session reloaded) can pick differently, and their outputs then
+    /// differ by summation order.
+    ///
+    /// With beta 0 the candidates write the caller's D, which its own GEMM then
+    /// overwrites; otherwise D is also an input, and they write a zeroed scratch D.
+    /// Where that cannot be allocated, or under graph capture, the top pick stays.
+    fn ltTime(self: *Backend, plan: *LtPlan, d: DeviceBuffer, w: DeviceBuffer, a: DeviceBuffer, alpha: *const anyopaque, beta: *const anyopaque) Error!void {
+        plan.untimed = false;
+        if (self.capturing) return;
+        const t0 = ctxmod.monoNs();
+        defer self.lt_time_ns += ctxmod.monoNs() -% t0;
+        self.lt_time_count += 1;
+        const api = self.ctx.api;
+
+        var cands: [lt16_max_candidates]cublaslt.HeuristicResult = @splat(.{});
+        const n_cand = try self.ltHeuristic(plan, true, cands[0..@min(lt16_candidates, lt16_max_candidates)]);
+
+        // beta is f32: only a 16-bit D is ever timed
+        const beta_zero = @as(*const f32, @ptrCast(@alignCast(beta))).* == 0;
+        var scratch: DeviceBuffer = .{};
+        defer if (scratch.buf != .null_handle) {
+            _ = api.cuStreamSynchronize(self.ctx.stream); // the candidates may still be writing it
+            self.tensorDestroy(&scratch);
+        };
+        if (!beta_zero) {
+            scratch = self.tensorCreate(plan.key.n * plan.key.m * plan.key.d.bytes()) catch return;
+            self.ctx.check(api.cuMemsetD8Async(scratch.ptr(), 0, scratch.size, self.ctx.stream), "cuMemsetD8Async") catch return error.CudaError;
+        }
+        const dst = if (beta_zero) d.ptr() else scratch.ptr();
+
+        // A warm-up launch each, which also drops any the library refuses.
+        var live: [lt16_max_candidates]usize = undefined;
+        var n_live: usize = 0;
+        for (cands[0..n_cand], 0..) |*c, i| {
+            if (c.state != cublaslt.SUCCESS) continue;
+            if (self.ltLaunch(plan, &c.algo, dst, w, a, alpha, beta) != cublaslt.SUCCESS) continue;
+            live[n_live] = i;
+            n_live += 1;
+        }
+        if (n_live < 2) {
+            if (n_live == 1) plan.algo = cands[live[0]].algo;
+            return;
+        }
+
+        // Rounds alternate direction so clock drift and cache state fall on every
+        // candidate alike, and each keeps its fastest round.
+        const rounds = 5;
+        var events: [lt16_max_candidates * rounds + 1]cu.CUevent = @splat(null);
+        const n_ev = n_live * rounds + 1;
+        defer for (events[0..n_ev]) |e| {
+            if (e != null) _ = api.cuEventDestroy(e);
+        };
+        for (events[0..n_ev]) |*e| self.ctx.check(api.cuEventCreate(e, 0), "cuEventCreate") catch return error.CudaError;
+        var order: [lt16_max_candidates * rounds]usize = undefined;
+        self.ctx.check(api.cuEventRecord(events[0], self.ctx.stream), "cuEventRecord") catch return error.CudaError;
+        for (0..rounds) |r| for (0..n_live) |j| {
+            const slot = r * n_live + j;
+            order[slot] = live[if (r % 2 == 0) j else n_live - 1 - j];
+            try self.ltCheck(self.ltLaunch(plan, &cands[order[slot]].algo, dst, w, a, alpha, beta), "Matmul");
+            self.ctx.check(api.cuEventRecord(events[slot + 1], self.ctx.stream), "cuEventRecord") catch return error.CudaError;
+        };
+        self.ctx.check(api.cuEventSynchronize(events[n_ev - 1]), "cuEventSynchronize") catch return error.CudaError;
+        var best: [lt16_max_candidates]f32 = @splat(std.math.inf(f32));
+        for (order[0 .. n_ev - 1], 0..) |c, slot| {
+            var ms: f32 = 0;
+            self.ctx.check(api.cuEventElapsedTime(&ms, events[slot], events[slot + 1]), "cuEventElapsedTime") catch return error.CudaError;
+            best[c] = @min(best[c], ms);
+        }
+        var win: usize = live[0];
+        for (live[0..n_live]) |c| {
+            if (best[c] < best[win]) win = c;
+        }
+        // The heuristic's own pick stands unless another is clearly faster, so two
+        // processes agree wherever the race is within the shared GPU's noise.
+        if (best[live[0]] <= best[win] * lt16_min_gain) win = live[0];
+        plan.algo = cands[win].algo;
+        if (envSet("TP_LT_TIME_LOG")) {
+            const race_ms = @as(f64, @floatFromInt(ctxmod.monoNs() -% t0)) / 1e6;
+            const k = plan.key;
+            std.debug.print("[lt-time] {t} d={t} n={d} m={d} k={d}: #{d} of {d}, {d:.1} us vs top {d:.1} us, race {d:.1} ms;", .{ k.kind, k.d, k.n, k.m, k.k, win, n_live, best[win] * 1e3, best[live[0]] * 1e3, race_ms });
+            for (best[0..n_cand]) |b| std.debug.print(" {d:.1}", .{b * 1e3});
+            std.debug.print("\n", .{});
+        }
     }
 
     /// s32 = Wᵀ @ A on int8 tensor cores via cuBLASLt. `w` is the weight W[n][k]

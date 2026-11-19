@@ -188,6 +188,8 @@ fn runCommand(arena: std.mem.Allocator, io: Io, args: []const [:0]const u8, gpa:
         try prepVecTest(arena, stdout);
     } else if (args.len >= 2 and std.mem.eql(u8, args[1], "i8-shape-bench")) {
         try i8ShapeBench(arena, stdout, args[2..]);
+    } else if (args.len >= 2 and std.mem.eql(u8, args[1], "lt16-bench")) {
+        try lt16Bench(gpa, arena, stdout, args[2..]);
     } else if (args.len >= 2 and std.mem.eql(u8, args[1], "cuda-libs-f16-test")) {
         try cudaLibsF16Test(arena, stdout);
     } else if (args.len >= 2 and std.mem.eql(u8, args[1], "cuda-libs-attn-test")) {
@@ -2274,6 +2276,144 @@ fn i8ShapeBench(arena: std.mem.Allocator, stdout: *Io.Writer, args: []const []co
     }
     try stdout.print("per block (split shapes): lt+rescale {d:.3} ms, hand {d:.3}, lt unpadded {d:.3}\n", .{ block[0], block[1], block[2] });
     if (!all_same) return error.RoutesDiffer;
+}
+
+/// `lt16-bench [--rounds N] [--candidates N] [--zero-bias]`: the `.libs` 16-bit GEMM with a 16-bit D
+/// (`Backend.opGemm16`) under each `Lt16Pick`, in one process, rounds alternating the
+/// arm order. Each arm's time is its fastest round's mean per call; its error is the
+/// worst distance from an f32-D GEMM of the same operands, in 16-bit ulps of the larger
+/// of the value and the output's rms. Exits non-zero if an arm that adds split-K
+/// partials in f32 is over two. `TP_LT_TIME_LOG=1` prints what the timed arm raced.
+fn lt16Bench(gpa: std.mem.Allocator, arena: std.mem.Allocator, stdout: *Io.Writer, args: []const []const u8) !void {
+    const cuda = TensorPencil.gpu.cuda;
+    const Dt = cuda.backend.Dt;
+    var rounds: usize = 8;
+    var zero_bias = false;
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        if (std.mem.eql(u8, args[i], "--rounds") and i + 1 < args.len) {
+            rounds = try std.fmt.parseInt(usize, args[i + 1], 10);
+            i += 1;
+        } else if (std.mem.eql(u8, args[i], "--zero-bias")) {
+            zero_bias = true;
+        } else if (std.mem.eql(u8, args[i], "--candidates") and i + 1 < args.len) {
+            cuda.backend.lt16_candidates = try std.fmt.parseInt(usize, args[i + 1], 10);
+            i += 1;
+        } else return error.InvalidArgs;
+    }
+    const be = try cuda.Backend.initLibs(arena);
+    defer be.deinit();
+    defer cuda.backend.lt16_pick = .timed;
+    try stdout.print("{s}\n", .{be.deviceName()});
+
+    const Shape = struct { m: usize, co: usize, k: usize };
+    const shapes = [_]Shape{
+        // mid-size: where requiring f32 split-K partials cost the most
+        .{ .m = 154, .co = 4096, .k = 4096 },
+        .{ .m = 256, .co = 3072, .k = 3072 },
+        .{ .m = 1024, .co = 3072, .k = 3072 },
+        .{ .m = 64, .co = 3072, .k = 12288 },
+        .{ .m = 77, .co = 768, .k = 3072 },
+        .{ .m = 512, .co = 1280, .k = 5120 },
+        // DiT-size
+        .{ .m = 4096, .co = 3072, .k = 3072 },
+        .{ .m = 4096, .co = 12288, .k = 3072 },
+        .{ .m = 4096, .co = 3072, .k = 12288 },
+        // small, and SD conv-like
+        .{ .m = 16, .co = 1024, .k = 1024 },
+        .{ .m = 1, .co = 4096, .k = 4096 },
+        .{ .m = 24, .co = 320, .k = 2880 },
+        .{ .m = 1024, .co = 640, .k = 5760 },
+    };
+    const arms = [_]cuda.backend.Lt16Pick{ .output_reduce, .heuristic, .timed };
+    var bad: usize = 0;
+    var prng = std.Random.DefaultPrng.init(0x1716);
+    const rnd = prng.random();
+    const timer = try be.ctx.timerCreate();
+    defer be.ctx.timerDestroy(timer);
+
+    try stdout.print("{s:<5} {s:>5} {s:>6} {s:>6}  {s:>9} {s:>9} {s:>9}  {s:>6} {s:>6}  ulps: {s:>5} {s:>5} {s:>5}\n", .{ "dt", "m", "co", "k", "old us", "mask us", "timed us", "mask", "timed", "old", "mask", "timed" });
+    for ([_]Dt{ .f16, .bf16 }) |op| {
+        for (shapes) |s| {
+            const ab = try gpa.alloc(u16, (s.m + s.co) * s.k);
+            defer gpa.free(ab);
+            const ref_val = try gpa.alloc(f32, s.m * s.co);
+            defer gpa.free(ref_val);
+            for (ab) |*v| {
+                const x = rnd.floatNorm(f32) * 0.5;
+                v.* = if (op == .bf16) TensorPencil.dtype.f32ToBf16(x) else @bitCast(@as(f16, @floatCast(x)));
+            }
+            // The device bias cache keys on the host pointer, so no bias is freed early.
+            const bias = try arena.alloc(f32, s.co);
+            for (bias) |*v| v.* = if (zero_bias) 0 else rnd.floatNorm(f32);
+
+            var da = try be.tensorCreate(s.m * s.k * 2);
+            defer be.tensorDestroy(&da);
+            var dw = try be.tensorCreate(s.co * s.k * 2);
+            defer be.tensorDestroy(&dw);
+            var dd = try be.tensorCreate(s.m * s.co * 4);
+            defer be.tensorDestroy(&dd);
+            try be.tensorUpload(da, std.mem.sliceAsBytes(ab[0 .. s.m * s.k]));
+            try be.tensorUpload(dw, std.mem.sliceAsBytes(ab[s.m * s.k ..]));
+            const a16 = da.as(op);
+            const w16 = dw.as(op);
+
+            // the reference: the same operands into an f32 D
+            try be.opGemm16(dd.as(.f32), 0, a16, s.m, w16, s.co, s.k, bias, 1.0, op);
+            try be.tensorDownload(dd, std.mem.sliceAsBytes(ref_val));
+
+            // An output that cancels to near zero is judged at the output's typical size,
+            // where the f32 sum's own ordering noise is far below a 16-bit ulp.
+            var sq: f64 = 0;
+            for (ref_val) |r| sq += r * r;
+            const rms: f32 = @floatCast(@sqrt(sq / @as(f64, @floatFromInt(ref_val.len))));
+            var ulps: [arms.len]f32 = @splat(0);
+            const out16 = try gpa.alloc(u16, s.m * s.co);
+            defer gpa.free(out16);
+            for (arms, 0..) |arm, ai| {
+                cuda.backend.lt16_pick = arm;
+                try be.opGemm16(dd.as(op), 0, a16, s.m, w16, s.co, s.k, bias, 1.0, op); // plans, and times for .timed
+                try be.tensorDownload(dd, std.mem.sliceAsBytes(out16));
+                for (out16, ref_val) |o, r| {
+                    const got: f32 = if (op == .bf16) @bitCast(@as(u32, o) << 16) else @floatCast(@as(f16, @bitCast(o)));
+                    const exp = std.math.frexp(@max(@abs(r), rms)).exponent;
+                    const ulp = std.math.ldexp(@as(f32, 1), exp - 1 - @as(i32, if (op == .bf16) 7 else 10));
+                    ulps[ai] = @max(ulps[ai], @abs(got - r) / ulp);
+                }
+            }
+            // f32 partials round into D, and a split-K may round once more around the
+            // bias: an ulp and a half where the second rounding crosses a binade.
+            for (ulps[1..]) |u| if (u > 2.0) {
+                bad += 1;
+            };
+
+            try be.ctx.timerBegin(timer);
+            try be.opGemm16(dd.as(op), 0, a16, s.m, w16, s.co, s.k, bias, 1.0, op);
+            const first = try be.ctx.timerEndMs(timer);
+            const iters: usize = @intFromFloat(std.math.clamp(@ceil(3.0 / @max(first, 0.001)), 5, 2000));
+            var best: [arms.len]f64 = @splat(std.math.inf(f64));
+            for (0..rounds) |r| {
+                for (0..arms.len) |j| {
+                    const ai = if (r % 2 == 0) j else arms.len - 1 - j;
+                    cuda.backend.lt16_pick = arms[ai];
+                    for (0..3) |_| try be.opGemm16(dd.as(op), 0, a16, s.m, w16, s.co, s.k, bias, 1.0, op);
+                    try be.ctx.timerBegin(timer);
+                    for (0..iters) |_| try be.opGemm16(dd.as(op), 0, a16, s.m, w16, s.co, s.k, bias, 1.0, op);
+                    const ms = try be.ctx.timerEndMs(timer);
+                    best[ai] = @min(best[ai], @as(f64, ms) * 1e3 / @as(f64, @floatFromInt(iters)));
+                }
+            }
+            try stdout.print("{s:<5} {d:>5} {d:>6} {d:>6}  {d:>9.1} {d:>9.1} {d:>9.1}  {d:>6.3} {d:>6.3}  ulps: {d:>5.1} {d:>5.1} {d:>5.1}\n", .{
+                @tagName(op), s.m, s.co, s.k, best[0], best[1], best[2], best[1] / best[0], best[2] / best[0], ulps[0], ulps[1], ulps[2],
+            });
+            try stdout.flush();
+        }
+    }
+    if (bad > 0) {
+        try stdout.print("{d} f32-reduction GEMMs more than two ulps from the f32 reference\n", .{bad});
+        try stdout.flush();
+        return error.Lt16Mismatch;
+    }
 }
 
 /// Median ms of 100 calls of `c.run()`, after enough calls to fill 2 s.
@@ -4909,7 +5049,7 @@ fn mageflowBench(
 
 /// `diffusion-profile <ckpt> [--text-encoder P] [--text-encoder-2 P] [--vae P] [--vae-2 P]
 /// [--size N] [--frames N] [--reps N] [--lora P] [--backend B] [--dit-act D] [--dit-fp8-gemm M]
-/// [--dit-fp4-gemm M] [--ab split-bias|act:D|perturb|prep3|convpatch|fullbar|tcattn|attn32|fp8|fp4:M|s4|silu|scalarprep|hostmod]
+/// [--dit-fp4-gemm M] [--prompt S] [--ab split-bias|act:D|perturb|prep3|convpatch|fullbar|tcattn|attn32|fp8|fp4:M|s4|silu|scalarprep|hostmod|lt16:P]
 /// [--dump P]`: one denoiser forward of any family,
 /// through the same `Session` a render uses. The batched best-of-N is the steady-state
 /// s/step; on CUDA the sync-per-op pass after it attributes the time, but its rows can
@@ -4917,7 +5057,9 @@ fn mageflowBench(
 /// alternates each rep with a forward that adds every bias in a separate pass, an
 /// interleaved A/B of the epilogue fold; `--ab act:D` with a second denoiser whose dial
 /// is D, `--ab attn32` with one built under f32 attention operands, `--ab fp8` with one
-/// whose fp8 weights run W8A8, `--ab fp4:M` with one whose NVFP4 weights run M; `--ab perturb` with the same denoiser on a latent nudged by 1e-5, the floor a
+/// whose fp8 weights run W8A8, `--ab fp4:M` with one whose NVFP4 weights run M, `--ab lt16:P`
+/// with cuBLASLt's 16-bit-D GEMMs picked by `Lt16Pick` P instead of timed (these switch arms
+/// time the text encoder as well); `--ab perturb` with the same denoiser on a latent nudged by 1e-5, the floor a
 /// dtype A/B is read against (krea2 fp8 512²: 5.4e-4 on cuda, 7.2e-3 on Vulkan). `--dump`
 /// writes both arms' velocities, raw f32, for comparing across backends. `--frames`
 /// profiles a video family's clip denoiser at that length.
@@ -4931,7 +5073,16 @@ fn diffusionProfile(arena: std.mem.Allocator, io: Io, stdout: *Io.Writer, args: 
     var loras: std.ArrayList(pipeline.LoraSpec) = .empty;
     var ab_split = false;
     // A second arm of the same denoiser with one global switch flipped.
-    var toggle: ?struct { flag: *bool, what: []const u8 } = null;
+    const Toggle = struct {
+        flag: ?*bool = null,
+        lt16: ?cuda.backend.Lt16Pick = null,
+        what: []const u8,
+        fn set(t: @This(), on: bool) void {
+            if (t.flag) |f| f.* = on;
+            if (t.lt16) |p| cuda.backend.lt16_pick = if (on) p else .timed;
+        }
+    };
+    var toggle: ?Toggle = null;
     var ab_act: ?pipeline.Act = null;
     // A second denoiser built with one global switch set, for switches a workspace reads.
     // `live` also sets it around that denoiser's forwards, for a switch routing reads too.
@@ -4955,6 +5106,8 @@ fn diffusionProfile(arena: std.mem.Allocator, io: Io, stdout: *Io.Writer, args: 
         } else if (std.mem.eql(u8, args[i], "--vae-2")) {
             opts.vae_2_path = v;
             opts.explicit_vae_2 = true;
+        } else if (std.mem.eql(u8, args[i], "--prompt")) {
+            opts.prompt = v;
         } else if (std.mem.eql(u8, args[i], "--size")) {
             size = try std.fmt.parseInt(usize, v, 10);
         } else if (std.mem.eql(u8, args[i], "--reps")) {
@@ -4997,6 +5150,9 @@ fn diffusionProfile(arena: std.mem.Allocator, io: Io, stdout: *Io.Writer, args: 
             } else if (std.mem.eql(u8, v, "scalarprep")) {
                 // CUDA's prep loading 16 bytes a thread against one element.
                 toggle = .{ .flag = &cuda.backend.Backend.force_scalar_prep, .what = "scalar prep loads" };
+            } else if (std.mem.startsWith(u8, v, "lt16:")) {
+                // cuBLASLt's timed pick for a 16-bit D against another `Lt16Pick`.
+                toggle = .{ .lt16 = std.meta.stringToEnum(cuda.backend.Lt16Pick, v[5..]) orelse return error.InvalidArgs, .what = v };
             } else if (std.mem.eql(u8, v, "fp8")) {
                 ab_fp8 = true;
             } else if (std.mem.startsWith(u8, v, "fp4:")) {
@@ -5034,6 +5190,21 @@ fn diffusionProfile(arena: std.mem.Allocator, io: Io, stdout: *Io.Writer, args: 
     const clip: ?ProfileDen.Clip = if (sess.family().isVideo()) .{ .shape = shape, .shifts = sess.clipShifts(.{ .prompt = opts.prompt }) } else null;
     var cond = try sess.encode(gpa, opts.prompt, .{ .h3_target_frames = sess.pixelFrames(shape) });
     defer cond.deinit(gpa);
+    // A switch the encoder also reads, timed on it the same way.
+    if (toggle) |t| {
+        var enc_best = [2]f64{ std.math.inf(f64), std.math.inf(f64) };
+        for (0..reps + 1) |rep| for (0..2) |k| {
+            const arm = if (rep % 2 == 0) k else 1 - k;
+            t.set(arm == 1);
+            const t0 = std.Io.Clock.awake.now(io).nanoseconds;
+            var c = try sess.encode(gpa, opts.prompt, .{ .h3_target_frames = sess.pixelFrames(shape) });
+            c.deinit(gpa);
+            // the first round also warms the other arm
+            if (rep > 0) enc_best[arm] = @min(enc_best[arm], @as(f64, @floatFromInt(std.Io.Clock.awake.now(io).nanoseconds - t0)) / 1e6);
+        };
+        t.set(false);
+        try stdout.print("  encode: {d:.1} ms, {s} {d:.1} ms (best of {d})\n", .{ enc_best[0], t.what, enc_best[1], reps });
+    }
     if (clip != null) if (sess.cu_be) |b| {
         // As `generateClip` does: a clip's workspace dwarfs the encoder's scratch.
         b.freeAttnScratch();
@@ -5090,18 +5261,16 @@ fn diffusionProfile(arena: std.mem.Allocator, io: Io, stdout: *Io.Writer, args: 
         e.* += 1e-5 * prng.random().floatNorm(f32);
     };
 
-    defer if (toggle) |t| {
-        t.flag.* = false;
-    };
+    defer if (toggle) |t| t.set(false);
     // Two warm forwards: the first uploads every weight (and compiles the other arm's
     // kernels).
     for (0..2) |_| {
         try den.predict(gpa, v, x, sigmas[1]);
         if (den_b) |*db| try predictLive(build_toggle, db, gpa, v_b, x, sigmas[1]);
         if (toggle) |t| {
-            t.flag.* = true;
+            t.set(true);
             try den.predict(gpa, v_b, x, sigmas[1]);
-            t.flag.* = false;
+            t.set(false);
         }
     }
     const lin_cuda = TensorPencil.models.lin_cuda;
@@ -5113,7 +5282,7 @@ fn diffusionProfile(arena: std.mem.Allocator, io: Io, stdout: *Io.Writer, args: 
         for (0..arms) |k| {
             const arm = if (rep % 2 == 0) k else arms - 1 - k;
             lin_cuda.split_bias = ab_split and arm == 1;
-            if (toggle) |t| t.flag.* = arm == 1;
+            if (toggle) |t| t.set(arm == 1);
             const t0 = std.Io.Clock.awake.now(io).nanoseconds;
             if (arm == 1 and den_b != null) try predictLive(build_toggle, &den_b.?, gpa, v_b, x, sigmas[1]) else if (arm == 1 and ab_perturb) try den.predict(gpa, v_b, x_b, sigmas[1]) else if (arm == 1 and toggle != null) try den.predict(gpa, v_b, x, sigmas[1]) else try den.predict(gpa, v, x, sigmas[1]);
             best[arm] = @min(best[arm], @as(f64, @floatFromInt(std.Io.Clock.awake.now(io).nanoseconds - t0)) / 1e6);
@@ -5121,7 +5290,7 @@ fn diffusionProfile(arena: std.mem.Allocator, io: Io, stdout: *Io.Writer, args: 
     }
     lin_cuda.split_bias = false;
     if (toggle) |t| {
-        t.flag.* = false;
+        t.set(false);
         var se: f64 = 0;
         var ss: f64 = 0;
         for (v, v_b) |a, b| {
@@ -13326,6 +13495,7 @@ fn linCudaTest(arena: std.mem.Allocator, io: Io, stdout: *Io.Writer, libs: bool)
 
     var failures: usize = 0;
     var seen: std.AutoHashMapUnmanaged(u64, void) = .empty;
+    var refused: std.AutoHashMapUnmanaged(struct { usize, lin_cuda.Why }, void) = .empty;
     for (ws, 0..) |c, wi| {
         const n = c.w.rows;
         const want_c = want[0 .. m * n];
@@ -13339,15 +13509,19 @@ fn linCudaTest(arena: std.mem.Allocator, io: Io, stdout: *Io.Writer, libs: bool)
         for (bias) |*v| v.* = @floatCast(rms * rnd.floatNorm(f64));
         for (arms) |arm| {
             const mm = if (arm.llm_m != 0) arm.llm_m else m;
-            const use: lin_cuda.Use = if (arm.llm_m != 0) .llm(mm) else .{ .blockq = arm.pol };
-            var p = lin_cuda.plan(&.{c.w}, use, "lin-cuda-test") catch continue;
-            if (arm.llm_m == 0) {
-                p = lin_cuda.withInt8(p, be, arm.int8);
-                p.fp8 = arm.fp8;
-                p.fp4 = arm.fp4;
-                p.dense = arm.dense;
-                p.act16 = arm.act16;
-            }
+            // The arm's own GEMMs go to the check: they decide which shapes it takes (the
+            // weight-only int8 pack takes rows the W8A8 GEMM's 128 tile does not).
+            const int8 = lin_cuda.withInt8(.{ .rot = false, .blockq = arm.pol }, be, arm.int8).int8;
+            const use: lin_cuda.Use = if (arm.llm_m != 0) .llm(mm) else .{ .blockq = arm.pol, .int8 = int8, .fp8 = arm.fp8, .fp4 = arm.fp4, .act16 = arm.act16 };
+            var p = switch (lin_cuda.check(&.{c.w}, use)) {
+                .ok => |p| p,
+                .refused => |r| {
+                    if (!(try refused.getOrPut(arena, .{ wi, r.why })).found_existing)
+                        try stdout.print("{s:<13} {s:<15} refused: {t}\n", .{ c.name, arm.label, r.why });
+                    continue;
+                },
+            };
+            if (arm.llm_m == 0) p.dense = arm.dense;
             const r = lin_cuda.routeOn(be, p, c.w, mm) orelse continue;
             // One row per distinct route, shape and arm of the f16 dense dispatch.
             const key = @as(u64, @backingInt(arm.input)) << 42 | @as(u64, @backingInt(arm.store)) << 40 | @as(u64, @backingInt(r)) << 16 | @as(u64, @intFromBool(n != rows)) << 15 | @as(u64, @intFromBool(c.w.convrot != 0)) << 14 | @as(u64, @backingInt(c.w.dtype)) << 2 | @as(u64, @intFromBool(arm.act16 == .bf16)) << 1 | @intFromBool(arm.dense == .f16) | @as(u64, wi) << 48;
@@ -13498,12 +13672,15 @@ fn linCudaTest(arena: std.mem.Allocator, io: Io, stdout: *Io.Writer, libs: bool)
 
     // The conv gathered straight into the GEMM operand against the f32 patch: both
     // hand the GEMM the same 16-bit values, so any differing byte is a gather defect.
-    // On the vendor arm a stride-1 conv takes cuDNN on both paths, so it is also held
-    // against the CPU conv.
+    // The implicit-GEMM pipe gathers inside a GEMM of its own, which sums in the hand
+    // GEMM's order; on the vendor arm the patch feeds cuBLASLt or cuDNN instead, so there
+    // the gather is checked with the pipe off and the pipe is held to `convReorderWorst`.
+    // A stride-1 conv is also held against the CPU conv.
     {
         const dual_table = TensorPencil.gpu.dual_table;
         const Conv2d = ops.conv.Conv2d;
         defer dual_table.force_conv_patch = false;
+        defer conv_cuda.disable_conv_pipe = false;
         const h = 11;
         const w = 7;
         const co = 128;
@@ -13512,6 +13689,8 @@ fn linCudaTest(arena: std.mem.Allocator, io: Io, stdout: *Io.Writer, libs: bool)
         var cases: usize = 0;
         var differ: usize = 0;
         var off_cpu: usize = 0;
+        var piped: usize = 0;
+        var off_bound: usize = 0;
         for ([_]usize{ 32, 12 }) |ci| {
             const wt = try arena.alloc(f32, co * ci * 9);
             for (wt) |*v| v.* = rnd.floatNorm(f32) * 0.1;
@@ -13525,7 +13704,8 @@ fn linCudaTest(arena: std.mem.Allocator, io: Io, stdout: *Io.Writer, libs: bool)
             const cv: Conv2d = .{ .w = .{ .krsc = wt }, .b = cb, .co = co, .ci = ci, .k = 3, .pad = 1 };
             const cpu = try arena.alloc(f32, h * w * co);
             try ops.conv.conv2d(io, gpa, cpu, xin, h, w, cv);
-            const got = try arena.alloc(f32, h * w * co);
+            const got = try arena.alloc(f32, 4 * h * w * co);
+            const ref = try arena.alloc(f32, 4 * h * w * co);
             for ([_]cuda.backend.Dt{ .f32, .f16, .bf16 }) |sdt| {
                 var src = x32;
                 var x16: cuda.backend.DeviceBuffer = .{};
@@ -13550,33 +13730,45 @@ fn linCudaTest(arena: std.mem.Allocator, io: Io, stdout: *Io.Writer, libs: bool)
                         .stride2 => (w + 1) / 2,
                         .upsample2x => 2 * w,
                     };
-                    const bytes = oh * ow * co * ddt.bytes();
-                    var outs: [2][]u8 = undefined;
-                    for (0..2) |path| {
+                    const n_out = oh * ow * co;
+                    const bytes = n_out * ddt.bytes();
+                    const vendor = libs and conv_cuda.pipeTakes(src, .{ .dt = ddt }, c);
+                    // 0 the default route, 1 the f32 patch, 2 the gather with the pipe off.
+                    var outs: [3][]u8 = undefined;
+                    for (0..if (vendor) 3 else 2) |path| {
                         dual_table.force_conv_patch = path == 1;
+                        conv_cuda.disable_conv_pipe = path == 2;
                         var y = try be.tensorCreate(bytes);
                         defer be.tensorDestroy(&y);
                         y.dt = ddt;
                         conv_cuda.conv2d(be, &patch, &y, &src, h, w, c, mode, null, div) catch |err| {
-                            try stdout.print("conv gather ci {d} src {t} dst {t} div {d} {t} {s}: {t}\n", .{ ci, sdt, ddt, div, mode, if (path == 1) "patch" else "gather", err });
+                            try stdout.print("conv gather ci {d} src {t} dst {t} div {d} {t} path {d}: {t}\n", .{ ci, sdt, ddt, div, mode, path, err });
                             try stdout.flush();
                             return err;
                         };
                         outs[path] = try arena.alloc(u8, bytes);
                         try be.tensorDownload(y, outs[path]);
                     }
+                    dual_table.force_conv_patch = false;
+                    conv_cuda.disable_conv_pipe = false;
                     cases += 1;
-                    if (!std.mem.eql(u8, outs[0], outs[1])) {
+                    if (!std.mem.eql(u8, outs[if (vendor) 2 else 0], outs[1])) {
                         differ += 1;
                         try stdout.print("conv gather ci {d} src {t} dst {t} div {d} {t}: DIFFERS from the f32 patch\n", .{ ci, sdt, ddt, div, mode });
                     }
+                    devToF32(ddt, outs[0], got[0..n_out]);
+                    if (vendor) {
+                        piped += 1;
+                        devToF32(ddt, outs[1], ref[0..n_out]);
+                        const op = cuda.Backend.operand16(src, .{ .dt = ddt });
+                        const lib: ConvLibRound = if (conv_cuda.cudnnTakes(be, .{ .dt = ddt }, mode, div)) .sum_at_op else if (ddt != .f32 and be.ltHalfOk(9 * ci, op, ddt)) .bias_at_dst else .none;
+                        const worst = try convReorderWorst(io, gpa, arena, c, xin, h, w, sdt, mode, ddt, lib, got[0..n_out], ref[0..n_out]);
+                        const ok = worst <= 1;
+                        if (!ok) off_bound += 1;
+                        try stdout.print("conv pipe   ci {d} src {t:<4} dst {t:<4} div {d:<3} {t:<10} vs the patch: worst {d:.3} of the reorder bound  {s}\n", .{ ci, sdt, ddt, div, mode, worst, if (ok) "ok" else "FAIL" });
+                    }
                     if (mode == .stride1) {
-                        switch (ddt) {
-                            .f32 => @memcpy(got, std.mem.bytesAsSlice(f32, outs[0])),
-                            .f16 => dtype.f16ToF32Row(outs[0], got, 1.0),
-                            .bf16 => dtype.bf16ToF32Row(outs[0], got, 1.0),
-                        }
-                        const rel = relL2f(cpu, got);
+                        const rel = relL2f(cpu, got[0..n_out]);
                         const tol: f64 = if (sdt == .bf16 or ddt == .bf16) 2e-2 else 5e-3;
                         if (!(rel <= tol)) {
                             off_cpu += 1;
@@ -13586,14 +13778,97 @@ fn linCudaTest(arena: std.mem.Allocator, io: Io, stdout: *Io.Writer, libs: bool)
                 };
             }
         }
-        failures += differ + off_cpu;
+        failures += differ + off_cpu + off_bound;
         try stdout.print("conv gather vs f32 patch: {d} of {d} cases bit-identical  {s}\n", .{ cases - differ, cases, if (differ == 0) "ok" else "FAIL" });
+        if (libs) try stdout.print("conv pipe vs the library GEMM: {d} of {d} within the reorder bound  {s}\n", .{ piped - off_bound, piped, if (off_bound == 0) "ok" else "FAIL" });
         try stdout.print("conv stride 1 vs cpu: {d} off  {s}\n", .{ off_cpu, if (off_cpu == 0) "ok" else "FAIL" });
     }
 
     try stdout.print("{s}\n", .{if (failures == 0) "OK" else "FAILED"});
     try stdout.flush();
     if (failures != 0) std.process.exit(1);
+}
+
+/// A device conv output at its stored width, widened to f32.
+fn devToF32(dt: TensorPencil.gpu.cuda.backend.Dt, bytes: []const u8, out: []f32) void {
+    switch (dt) {
+        .f32 => @memcpy(out, std.mem.bytesAsSlice(f32, bytes)),
+        .f16 => TensorPencil.dtype.f16ToF32Row(bytes, out, 1.0),
+        .bf16 => TensorPencil.dtype.bf16ToF32Row(bytes, out, 1.0),
+    }
+}
+
+/// What a library conv rounds besides its store: cuDNN's sum at the operand width before
+/// the bias add, or cuBLASLt's bias at a 16-bit destination's width.
+const ConvLibRound = enum { none, sum_at_op, bias_at_dst };
+
+/// The worst element of `|a - b|` as a fraction of how far the implicit-GEMM conv `a`
+/// and the library conv `b` (rounding `lib` besides) may land apart, `cv` on a source
+/// stored at `sdt` and an output stored at `dt`. A 16-bit product is exact in f32, so
+/// each f32 sum is off the exact one by at most `gamma(n) * S` (`n` terms, the bias one
+/// of them, `S` the sum of their magnitudes, `u = 2^-23` since tensor cores truncate),
+/// and each rounding to 16 bits by half an ulp at its magnitude.
+fn convReorderWorst(io: Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, cv: TensorPencil.ops.conv.Conv2d, x: []const f32, h: usize, w: usize, sdt: TensorPencil.gpu.cuda.backend.Dt, mode: TensorPencil.ops.conv.SampleMode, dt: TensorPencil.gpu.cuda.backend.Dt, lib: ConvLibRound, a: []const f32, b: []const f32) !f64 {
+    const dtype = TensorPencil.dtype;
+    const rounded = struct {
+        fn f(al: std.mem.Allocator, v: []const f32, to: TensorPencil.gpu.cuda.backend.Dt) ![]f32 {
+            const out = try al.dupe(f32, v);
+            if (to == .f32) return out;
+            const tmp = try al.alloc(u8, v.len * 2);
+            if (to == .f16) dtype.f32ToF16Row(v, tmp) else dtype.f32ToBf16Row(v, tmp);
+            devToF32(to, tmp, out);
+            return out;
+        }
+    }.f;
+    // The operands as the GEMM reads them: the source at its storage, the weight at the
+    // operand width the conv picks.
+    const op = TensorPencil.gpu.cuda.Backend.operand16(.{ .dt = sdt }, .{ .dt = dt });
+    const xs = try rounded(arena, x, sdt);
+    const ws = try rounded(arena, cv.krsc(), op);
+    for (xs) |*v| v.* = @abs(v.*);
+    for (ws) |*v| v.* = @abs(v.*);
+    const bs = try arena.dupe(f32, cv.b.?);
+    for (bs) |*v| v.* = @abs(v.*);
+    // A nearest 2x upsample, then the stride-1 conv the device runs on that grid.
+    var xh = h;
+    var xw = w;
+    var src = xs;
+    if (mode == .upsample2x) {
+        xh, xw = .{ 2 * h, 2 * w };
+        src = try arena.alloc(f32, xh * xw * cv.ci);
+        for (0..xh) |y| for (0..xw) |xx| @memcpy(src[(y * xw + xx) * cv.ci ..][0..cv.ci], xs[((y / 2) * w + xx / 2) * cv.ci ..][0..cv.ci]);
+    }
+    var abs_cv = cv;
+    abs_cv.w = .{ .krsc = ws };
+    abs_cv.b = bs;
+    const sums = try arena.alloc(f32, a.len);
+    try TensorPencil.ops.conv.conv2d(io, gpa, sums, src, xh, xw, abs_cv);
+    const u = std.math.ldexp(@as(f64, 1), -23);
+    const n: f64 = @floatFromInt(9 * cv.ci + 1);
+    const gamma = n * u / (1 - n * u);
+    const ulp = struct {
+        fn f(to: TensorPencil.gpu.cuda.backend.Dt, v: f32) f64 {
+            const mant: i32, const emin: i32 = switch (to) {
+                .f32 => return 0,
+                .f16 => .{ 10, -14 },
+                .bf16 => .{ 7, -126 },
+            };
+            return std.math.ldexp(@as(f64, 1), @max(if (v == 0) emin else std.math.ilogb(v), emin) - mant);
+        }
+    }.f;
+    var worst: f64 = 0;
+    for (a, b, sums, 0..) |va, vb, s, i| {
+        const bias = cv.b.?[i % cv.co];
+        const extra = switch (lib) {
+            .none => 0,
+            .sum_at_op => ulp(op, @max(@abs(va - bias), @abs(vb - bias))) / 2,
+            .bias_at_dst => ulp(dt, @abs(bias)) / 2,
+        };
+        const bound = 2 * gamma * s + ulp(dt, @max(@abs(va), @abs(vb))) + extra;
+        const d = @abs(@as(f64, va) - vb);
+        worst = @max(worst, if (bound == 0) (if (d == 0) 0 else std.math.inf(f64)) else d / bound);
+    }
+    return worst;
 }
 
 /// `lora-cuda-bench [libs] [--rank R[,R...]]`: the LoRA sidecar through `lin_cuda.gemm`

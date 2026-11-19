@@ -86,8 +86,14 @@ pub const ORDER_ROW: c_int = 1;
 pub const ORDER_COL32: c_int = 2;
 pub const ORDER_COL4_4R2_8C: c_int = 3;
 pub const ORDER_COL32_2R_4R4: c_int = 4;
-// cublasLtMatmulPreferenceAttributes_t (SEARCH_MODE=0, MAX_WORKSPACE_BYTES=1)
+// cublasLtMatmulPreferenceAttributes_t
 pub const PREF_MAX_WORKSPACE_BYTES: c_int = 1;
+pub const PREF_REDUCTION_SCHEME_MASK: c_int = 3;
+// cublasLtReductionScheme_t, a split-K's partial sums: in the output buffer at the output
+// type, in workspace at the compute type, or in workspace at the output type.
+pub const REDUCTION_SCHEME_INPLACE: u32 = 1;
+pub const REDUCTION_SCHEME_COMPUTE_TYPE: u32 = 2;
+pub const REDUCTION_SCHEME_OUTPUT_TYPE: u32 = 4;
 
 // ---- Function-pointer types --------------------------------------------------
 const PFN_Create = *const fn (*Handle) callconv(.c) Status;

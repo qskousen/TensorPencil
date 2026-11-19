@@ -80,10 +80,8 @@ fn outGrid(h: usize, w: usize, mode: SampleMode, out_hw: ?[2]usize) [2]usize {
 /// The 3x3 conv as `Backend.opConvPipe` when it takes this one; false when it does not.
 /// It reads `src` at its own 16-bit type and casts nothing, so no `act_div` applies.
 fn convPipe(be: *Backend, dst: *Buf, src: *const Buf, h: usize, w: usize, cv: Conv2d, mode: SampleMode, out_hw: ?[2]usize, epi: Epilogue) !bool {
+    if (!pipeTakes(src.*, dst.*, cv)) return false;
     const op = Backend.operand16(src.*, dst.*);
-    if (cv.k != 3 or !Backend.convPipeFits(src.*, op, cv.ci, cv.co)) return false;
-    // An activation capture reads the patch matrix, which this path never builds.
-    if (ops.matmul.probe != null or dual_table.force_conv_patch or disable_conv_pipe) return false;
     const cb = cv.b orelse return error.MissingConvBias;
     const oh, const ow = outGrid(h, w, mode, out_hw);
     const n_out = oh * ow;
@@ -103,6 +101,19 @@ fn convPipe(be: *Backend, dst: *Buf, src: *const Buf, h: usize, w: usize, cv: Co
         try be.opConvPipe(dst.*, taps.first * cv.co, src.*, @min(band, n_out - taps.first), w16, cv.co, taps, cb, op, epi.res, epi.relu);
     }
     return true;
+}
+
+/// Whether `conv2d` runs this conv as `Backend.opConvPipe`.
+pub fn pipeTakes(src: Buf, dst: Buf, cv: Conv2d) bool {
+    if (cv.k != 3 or !Backend.convPipeFits(src, Backend.operand16(src, dst), cv.ci, cv.co)) return false;
+    // An activation capture reads the patch matrix, which this path never builds.
+    return ops.matmul.probe == null and !dual_table.force_conv_patch and !disable_conv_pipe;
+}
+
+/// Whether a 3x3 conv off the pipe and `conv3_narrow` runs on cuDNN, which stores its
+/// sum at the operand width before the bias add.
+pub fn cudnnTakes(be: *const Backend, dst: Buf, mode: SampleMode, act_div: f32) bool {
+    return be.kernels == .libs and mode == .stride1 and act_div == 1.0 and ops.matmul.probe == null and dst.dt != .f32;
 }
 
 /// Whether `conv3_narrow` takes this 3x3 conv (`conv_gpu` asks the same).
@@ -216,7 +227,7 @@ fn conv2dUnfused(be: *Backend, patch: *Buf, dst: *Buf, src: *const Buf, h: usize
     // equivalent to reads the [n][9*ci] patch, and that matrix is what the probe
     // has to see. cuDNN never builds it, so probing here would file per-column
     // statistics `9*ci` wide over a `ci`-wide activation.
-    if (be.kernels == .libs and mode == .stride1 and act_div == 1.0 and ops.matmul.probe == null and dst.dt != .f32) {
+    if (cudnnTakes(be, dst.*, mode, act_div)) {
         return be.opConvCudnnW16(dst.*, 0, src.*, h, w, try convW16(be, cv, op), cv.co, cv.ci, cb);
     }
 

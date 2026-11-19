@@ -20,11 +20,22 @@ They differ *only* in batched GEMM and prefill attention. Decode (m=1) GEMV, fla
 attention, RoPE, RMSNorm, GDN, convrot prep and embedding are hand-PTX in both.
 
 - ⚠️ **A cuBLASLt GEMM writing f16 D needs an f16 bias**; an f32 bias over f16 D gets no algo
-  (`INVALID_VALUE`). `cachedBiasF16` holds the converted copy.
-- Under `.libs`, `opMatmulF16` / `opMatmulBf16` / `opConvF16Prec` go through `ltGemmHalfBias`
-  (no padding, bias in the epilogue) when `k % 8 == 0`. Otherwise, and on `zig-cuda`, the
-  padded `[m_pad][k_pad]` path runs, padded to the hand-PTX tile.
-- A bf16 weight feeding an f16 GEMM is rewritten to f16 in place on first use (`cachedWeightF16`).
+  (`INVALID_VALUE`). `cachedBias16` holds the converted copy.
+- ⚠️ **A cuBLASLt split-K over a 16-bit D may add its partial sums at D's width** (the
+  `INPLACE` and `OUTPUT_TYPE` reduction schemes): 64 bf16 ulps on a 24-row conv. `ltPlan`
+  allows only `COMPUTE_TYPE` for a 16-bit D. Where that changes the heuristic's top pick,
+  the shape's first GEMM races the top 8 such candidates (`ltTime`) and keeps the fastest if
+  it beats the top pick by 5%. On a 3090 (`lt16-bench`) that brings m 154-1024, k 3-4k from
+  1.4-1.6x of the 16-bit reduction's time back to 0.91-1.03x in f16 and 1.01-1.27x in bf16;
+  f16 m=64 k=12288 stays 1.3x, no accurate candidate being faster. A split-K with a bias
+  can still round twice (1.5 ulps, 0.5 with none). The pick holds for the `Backend`'s life:
+  two processes, or a reloaded session, may pick differently where candidates are within
+  noise, and then differ by summation order.
+- Under `.libs`, `opGemm16` and `opConvGemm16` go through `ltGemmHalfBias` (no padding, bias
+  in the epilogue) when `k % 8 == 0`. Otherwise, and on `zig-cuda`, the padded
+  `[m_pad][k_pad]` path runs, padded to the hand-PTX tile.
+- A weight feeding a 16-bit GEMM is converted once to the operand width and cached beside
+  its bytes (`weight16`).
 
 **Dual-target kernels** (`src/gpu/kernels/dual.zig`, bodies in `dual/*.zig`, entry table in
 `dual_table.zig`): one Zig source compiled to SPIR-V for the Vulkan `Context` and to PTX for

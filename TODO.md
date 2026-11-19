@@ -528,10 +528,16 @@
   `scratchMark`/`releaseScratchGrown`, only `freeAttnScratch`/`freeConvScratch`. Give it one
   and add the exact held check (`main.zig` `VkHeld`) to the CUDA arms of
   vit35/gemma4/gemma-vit-test
-- `lin-cuda-test libs` fails: "conv gather vs f32 patch: 74 of 90 cases bit-identical" (16
-  bf16/f16-source cases differ), and the int8 linear cases log "[200, 1024] i8; this
-  backend's int8 GEMM cannot take that shape". Find which libs route changed, or whether
-  the expectation is stale
+- cuBLASLt 16-bit-D GEMMs that per-shape timing cannot recover (no accurate candidate is
+  faster): f16 64x3072x12288 1.3x, 512x1280x5120 1.08x, bf16 m=154/256 k 3-4k 1.11-1.27x
+  (`lt16-bench`). A hand split-K with an f32 workspace reduction, or OUTPUT_TYPE where the
+  split count is small enough for a stated bound, would close it
+- a cuBLASLt split-K with a bias epilogue on a 16-bit D rounds twice (1.5 ulps; 0.5 with no
+  bias, `lt16-bench --zero-bias`): add the bias in f32 after the GEMM for split-K algorithms
+- the timed cuBLASLt 16-bit-D pick (`ltTime`) can differ between processes where candidates
+  are within noise (1 of 17 shapes over 3 runs), so one seed can differ by summation order
+  across runs. A persisted per-device pick table would fix it, but is a new tp-serve write
+  path (privacy list): needs the user's call
 - the CPU UNet (every CPU conv with checkpoint-order weights) decodes every conv weight to
   f32 on every forward, 2.2 GB of decode per SD1.5 forward: deliberate to keep quantized
   files small, but its cost against the GEMMs in a CPU render is unmeasured
