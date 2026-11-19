@@ -4609,42 +4609,41 @@ pub const Backend = struct {
     /// read at the source's dtype.
     pub fn opGemmBf16Ld(self: *Backend, dst: DeviceBuffer, src: DeviceBuffer, src_ld: usize, m: usize, w_bytes: []const u8, co: usize, k: usize, bias: ?[]const f32) Error!void {
         std.debug.assert(w_bytes.len == co * k * 2);
-        return self.opGemmBf16LdDev(dst, src, src_ld, m, try self.cachedWeight(w_bytes), co, k, bias);
+        return self.opGemm16LdDev(dst, src, src_ld, m, (try self.cachedWeight(w_bytes)).as(.bf16), co, k, bias);
     }
 
-    /// `opGemmBf16Ld` against a bf16 `[co][k]` weight already on the device.
-    pub fn opGemmBf16LdDev(self: *Backend, dst: DeviceBuffer, src: DeviceBuffer, src_ld: usize, m: usize, w: DeviceBuffer, co: usize, k: usize, bias: ?[]const f32) Error!void {
+    /// `opGemmBf16Ld` against an f16 or bf16 `[co][k]` weight already on the device,
+    /// whose dtype is the operand width. `dst` is f32.
+    pub fn opGemm16LdDev(self: *Backend, dst: DeviceBuffer, src: DeviceBuffer, src_ld: usize, m: usize, w: DeviceBuffer, co: usize, k: usize, bias: ?[]const f32) Error!void {
         self.hold(w);
         defer self.unhold();
         self.ptic();
         defer self.ptoc(.matmul);
-        std.debug.assert(src_ld >= k);
+        const op = w.dt;
+        std.debug.assert(src_ld >= k and op != .f32 and dst.dt == .f32);
         // cuBLASLt writes straight into `dst`, bias in the epilogue. The
         // alternative below stages an m-padded f32 plane and re-reads it to add
         // the bias, which at Mage-Flow's widths is ~10 GB a forward of traffic
         // for an add cuBLASLt does for free.
         if (self.kernels == .libs) {
             std.debug.assert(co % 32 == 0 and k % 32 == 0);
-            const w_direct = w;
             try self.ensureDeviceBuffer(&self.conv_a16, m * k * 2);
             if (!bench_gemm_only) {
-                try self.pad2dAt("pad_bf16", src, self.conv_a16, m * k, k, m, k, src_ld, 1.0);
+                try self.pad2dTo(op, src, self.conv_a16, m * k, k, m, k, src_ld, 1.0);
             }
             var bias_ptr: u64 = 0;
             if (bias) |bv| {
                 std.debug.assert(bv.len >= co);
                 bias_ptr = (try self.cachedWeight(std.mem.sliceAsBytes(bv))).ptr();
             }
-            try self.ltMatmulBf16Bias(dst, w_direct, self.conv_a16, co, m, k, bias_ptr);
+            const plan = try self.ltPlan(if (op == .bf16) .bf16 else .f16, co, m, k, bias_ptr, .f32);
+            var alpha: f32 = 1;
+            var beta: f32 = 0;
+            try self.ltRun(plan, dst, w, self.conv_a16, @ptrCast(&alpha), @ptrCast(&beta), bias_ptr);
             return;
         }
-        // `bias.len >= co`, not `== co`. `sd_unet_cuda.gemm` deliberately passes its
-        // WHOLE `sess.zeros` array for a null bias (see the comment there: a bias is
-        // cached by pointer and sized from the first call's length, so a narrow layer
-        // seen first would leave every wider one reading past the end). The kernels read
-        // only `co` entries, so a longer slice is free. Asserting `== co` is the exact
-        // opposite of the caller contract and panics on any f16 or bf16 SD checkpoint,
-        // in Debug only, since asserts vanish in ReleaseFast.
+        // `bias.len >= co`, not `== co`: `sd_unet_cuda.gemm` passes its whole
+        // `sess.zeros` for a null bias, and the kernels read only `co` entries.
         const bias_s = bias orelse try self.zeroBias(co);
         std.debug.assert(bias_s.len >= co);
         std.debug.assert(co % 32 == 0 and k % 32 == 0);
@@ -4656,16 +4655,15 @@ pub const Backend = struct {
             // The GEMM's B tiles are 128 weight rows. The pad rows are left as they
             // are: they only reach output columns `bias_compact` drops.
             try self.ensureDeviceBuffer(&self.conv_w16, co_pad * k * 2);
-            try self.opCopyOff(self.conv_w16.as(.bf16), 0, w_db.as(.bf16), 0, co * k);
-            w_db = self.conv_w16;
+            try self.opCopyOff(self.conv_w16.as(op), 0, w_db, 0, co * k);
+            w_db = self.conv_w16.as(op);
         }
         try self.ensureDeviceBuffer(&self.conv_a16, m_pad * k * 2);
         try self.ensureDeviceBuffer(&self.conv_c, m_pad * co_pad * 4);
         if (!bench_gemm_only) {
-            try self.pad2dAt("pad_bf16", src, self.conv_a16, m_pad * k, k, m, k, src_ld, 1.0);
+            try self.pad2dTo(op, src, self.conv_a16, m_pad * k, k, m, k, src_ld, 1.0);
         }
-        const f_hg = try self.hgemmBf16Fn();
-        try self.launchHgemm(f_hg, self.conv_a16, w_db, self.conv_c, m_pad, co_pad, k);
+        try self.launchHgemm(if (op == .bf16) try self.hgemmBf16Fn() else try self.hgemmFn(), self.conv_a16, w_db, self.conv_c, m_pad, co_pad, k);
         if (bench_gemm_only) return;
         try self.dualElems("bias_compact", self.conv_c, b_db, null, dst, .{ @intCast(m * co), @intCast(co), @intCast(co_pad), 0, 0, 0, 0 }, .{ 1.0, 0 }, m * co);
     }

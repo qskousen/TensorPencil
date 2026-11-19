@@ -657,7 +657,7 @@ Where the apply runs:
 | patch embeds, output heads | ✅ | ✅ (`lin_gpu.linearAt`) | ✅ offset views | ✅ | |
 | SD 3x3 conv `A` | ✅ | conv (`sd_unet_gpu.convLora`) | ✅ | ✅ | `lora_sd.zig` |
 | int8 `A` on an int8-prep route (int8, W4A8, block-quant int8) | | | ✅ `opI8Gemm` | ✅ | `lin_cuda.quantizeLora` |
-| SD f16 activation chain | | | | ✅ `opGemmHalfIn` / `opGemmHalfAcc` | |
+| SD f16 activation chain | | | ✅ f16 `opGemm16LdDev`, B through an f32 plane and an add | ✅ `opGemmHalfIn` / `opGemmHalfAcc` | |
 
 - **A factor keeps its file's dtype** (f32, f16, bf16; fp8 and f64 widen to f32 at load),
   and `lora.device_math` picks the device arithmetic. `op16` (default) converts it once,
@@ -668,12 +668,14 @@ Where the apply runs:
   on cuda, 37.2 against 35.4 on vulkan). Per linear (`lora-cuda-test`): `op16` is 2-3e-3
   relative on an f32 activation (bf16 operands), 4e-4 on an f16 one, `f32` 1e-6.
   Unmeasured: a dense bf16 trunk, whose own noise floor is lower than W8A8's.
-- **`op16`'s operand width is `lora.operandFor`**, the same on both backends: f16 where
+- **`op16`'s operand width is `lora.operandFor`**, the same on every backend and kernel
+  arm, forced widths included: f16 where
   the GEMM's 16-bit side (A's input, B's output) already is f16, bf16 elsewhere, since an
   f32 activation can pass 65504. Forced f16 on MOSS's f32 activations: 2.9e-4 per linear
   against bf16's 2.3e-3, the same speed (±1%), and no difference past the control end to
   end (37.8 / 38.9 dB on cuda, 37.9 / 37.2 on vulkan, both below the 35.4 dB nudge).
-  cuda keeps a 16-bit output's own width for B: cuBLASLt has no bf16 GEMM writing f16.
+  cuda's `libs` arm keeps a 16-bit output's own width for B: cuBLASLt has no bf16 GEMM
+  writing f16. zig-cuda's B writes an f32 plane, so it takes `operandFor` as asked.
 - **Key spellings are the family's `lora.KeyMap`**: ComfyUI's `diffusion_model.` always,
   plus its trainers' prefixes; a bundled checkpoint's `model.diffusion_model.` also matches
   (`lora.baseName`). kohya's flattened `lora_unet_<name with _>` reads on every family,
@@ -696,10 +698,9 @@ Where the apply runs:
 - **Coverage**: a file that patches nothing is refused; one that patches part applies that
   part and warns per unmatched target plus `ONLY n of m`. A family not in
   `Family.supportsLora` refuses `--lora`.
-- **CUDA factors are bf16.** Any rank runs: `Sidecar.load` zero-pads it to a multiple of 32
-  (`lora.rank_align`, exact), so a low-rank file resides larger than it is (`lora-info`
-  prints both). `lora_cuda.supported` needs A's input width on 32 and B's output on 128;
-  a factor of another dtype is not padded and stays host-only.
+- **Any rank runs**: `Sidecar.load` zero-pads it to a multiple of 32 (`lora.rank_align`,
+  exact), so a low-rank file resides larger than it is (`lora-info` prints both).
+  `lora_cuda.supported` needs A's input width and B's output on 32.
 - **int8 `A`** is quantized in the prep's basis, rotated exactly when the prep rotates
   (`lora.quantizeA`), and the bf16 `A` is then not uploaded. MiniMax H3 keeps the bf16 `A`
   (`lora_cuda.applyRange`). `--lora-bf16-a` forces it for comparison.

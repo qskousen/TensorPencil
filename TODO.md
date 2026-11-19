@@ -532,9 +532,6 @@
   bf16/f16-source cases differ), and the int8 linear cases log "[200, 1024] i8; this
   backend's int8 GEMM cannot take that shape". Find which libs route changed, or whether
   the expectation is stale
-- `lora-cuda-test` (non-libs) fails with `UnsupportedKernelArm` in the factor-dtype x
-  operand table at the bf16 factor's f16/f32 column: the hand-PTX arm lacks it, or the test
-  should skip it
 - `sd-cuda-test` needs more than 12 GB of host RAM (OOM at the 96x64 VAE decode cases):
   bound its CPU reference, or state its footprint in its usage
 - SD LoRA `dropLoras` still calls `gpu_ctx.evictWeights()` (the whole Vulkan cache) where

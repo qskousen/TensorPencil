@@ -1,9 +1,10 @@
 //! CUDA-backend LoRA sidecar apply, the device twin of `lora.Target.applyHost`.
 //!
 //! `dst[m][n] += strength * scale * B[row0 .. row0+n] (A x)`: the A GEMM into a rank
-//! scratch, then the B GEMM accumulating straight onto `dst`. Both go through
-//! `opGemmBf16`, so the factors live in the same pointer-keyed device weight
-//! cache as the trunk's own weights and the VRAM arbiter sees them.
+//! scratch, then the B GEMM accumulating straight onto `dst`, each at
+//! `lora.operandFor`'s width on both kernel arms. The factors live in the same
+//! pointer-keyed device weight cache as the trunk's own weights, so the VRAM
+//! arbiter sees them.
 //!
 //! ⚠️ **The accumulate is not free and was the larger half of the cost.** Writing
 //! the delta to a scratch plane and adding it is three extra passes over an f32
@@ -228,12 +229,14 @@ pub fn apply(
         std.debug.assert(be.i8_cols == t.in_dim and be.i8_m == m and be.i8_mpad * aq.rows <= ws.lo_elems);
         try be.opI8Gemm(ws.lo, aq.bytes, aq.row_scale.?, aq.rows, null);
         lo_ld = aq.rows;
-    } else if (x.dt != .f32 and be.kernels != .libs) {
-        try be.opMatmulHalfW(ws.lo, x, m, f.a.bytes, f.a.dtype, rank, t.in_dim, null);
-    } else if (lora.operandFor(x.dt) == .f16) {
-        try be.opGemmHalfIn(ws.lo, x, m, try be.weight16(f.a.bytes, f.a.dtype, false, rank, t.in_dim, 1, 1, .f16), rank, t.in_dim);
     } else {
-        try be.opGemmBf16LdDev(ws.lo, x, t.in_dim, m, try be.weight16(f.a.bytes, f.a.dtype, false, rank, t.in_dim, 1, 1, .bf16), rank, t.in_dim, null);
+        const op = lora.operandFor(x.dt);
+        const w = try be.weight16(f.a.bytes, f.a.dtype, false, rank, t.in_dim, 1, 1, op);
+        // cuBLASLt reads an f16 `x` in place; the other route converts it.
+        if (op == .f16 and be.kernels == .libs)
+            try be.opGemmHalfIn(ws.lo, x, m, w, rank, t.in_dim)
+        else
+            try be.opGemm16LdDev(ws.lo, x, t.in_dim, m, w, rank, t.in_dim, null);
     }
     // B: dst[m][n] += scale * lo @ B[row0 - f.out_off ..][n]^T.
     const b_rows = lora.rowSlice(f.b, row0 - f.out_off, n);
@@ -308,7 +311,8 @@ pub fn accumulate(be: *Backend, ws: *Workspace, dst: Buf, lo: Buf, lo_ld: usize,
     else
         be.opGemm16Acc(dst, lo, lo_ld, m, try be.weight16(b.bytes, b.dtype, false, n, rank, 1, 1, lora.operandFor(.f32)), n, rank, scale);
     std.debug.assert(m * n <= ws.hi_elems);
-    try be.opGemmBf16LdDev(ws.hi, lo, lo_ld, m, try be.weight16(b.bytes, b.dtype, false, n, rank, 1, 1, .bf16), n, rank, null);
+    const op = lora.operandFor(dst.dt);
+    try be.opGemm16LdDev(ws.hi, lo, lo_ld, m, try be.weight16(b.bytes, b.dtype, false, n, rank, 1, 1, op), n, rank, null);
     if (bench_skip_add) return;
     try be.opAddScaled(dst, ws.hi, m * n, scale);
 }

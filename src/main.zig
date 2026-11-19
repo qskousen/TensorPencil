@@ -12217,6 +12217,7 @@ fn loraDtypeSweep(arena: std.mem.Allocator, io: Io, stdout: *Io.Writer, dev: any
 
     var worst_exact: f64 = 0;
     var worst_16: f64 = 0;
+    var worst_f16op: f64 = 0;
     try stdout.print("factor dtype x operand, rank {d}, m {d}, rel against the host on the same stored factors:\n", .{ rank, m });
     for ([_]struct { name: []const u8, in: usize, out: usize, split: usize }{
         .{ .name = "q", .in = 3072, .out = 3072, .split = 1 },
@@ -12267,6 +12268,7 @@ fn loraDtypeSweep(arena: std.mem.Allocator, io: Io, stdout: *Io.Writer, dev: any
                 }
                 const rel = @sqrt(l2_err / l2_ref);
                 if (mt == .f32 and xdt == .f32 and dev.has_f32) worst_exact = @max(worst_exact, rel) else worst_16 = @max(worst_16, rel);
+                if (mt == .op16 and lora.operandFor(xdt) == .f16) worst_f16op = @max(worst_f16op, rel);
                 try stdout.print(" {e:>9.2}", .{rel});
             }
             try stdout.print("\n", .{});
@@ -12275,9 +12277,11 @@ fn loraDtypeSweep(arena: std.mem.Allocator, io: Io, stdout: *Io.Writer, dev: any
         dev.evict();
     }
     // f32 math on an f32 activation sums in f32 in another order than the host: ~1e-6.
-    // Everything else rounds the activation, the factor or the output to 16 bits.
-    try stdout.print("worst rel: f32 math on f32 activations {e}, every 16-bit row {e}\n", .{ worst_exact, worst_16 });
-    if (worst_exact > 1e-5 or worst_16 > 5e-3) {
+    // Everything else rounds the activation, the factor or the output to 16 bits. An
+    // f16 operand lands near 4e-4 and a bf16 one past 1.7e-3, so the third bound fails
+    // an arm that runs either GEMM at bf16 when f16 was asked for.
+    try stdout.print("worst rel: f32 math on f32 activations {e}, every 16-bit row {e}, f16 operands {e}\n", .{ worst_exact, worst_16, worst_f16op });
+    if (worst_exact > 1e-5 or worst_16 > 5e-3 or worst_f16op > 1e-3) {
         try stdout.print("FAIL: a factor dtype disagrees with the host\n", .{});
         return error.Unsupported;
     }
