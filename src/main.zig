@@ -8255,6 +8255,25 @@ fn vitReport(out: *Io.Writer, name: []const u8, ref: []const f32, got: []const f
     if (!(min_cos > floor)) fail.* = true;
 }
 
+/// What a Vulkan tower encode must leave as it found: every device byte outside the
+/// scratch buffers, exactly. Scratch is apart because one that grew is freed whole, so
+/// the total alone can hide a held buffer behind a freed one.
+const VkHeld = struct {
+    used: u64,
+    scratch: u64,
+
+    fn of(ctx: *const TensorPencil.gpu.Context) VkHeld {
+        return .{ .used = ctx.device_used, .scratch = ctx.scratchBytes() };
+    }
+
+    fn report(before: VkHeld, out: *Io.Writer, ctx: *const TensorPencil.gpu.Context, bad: *bool) !void {
+        const now = of(ctx);
+        const held = @as(i64, @intCast(now.used - now.scratch)) - @as(i64, @intCast(before.used - before.scratch));
+        try out.print("vulkan    held after encode {d} B, scratch {d} -> {d} B\n", .{ held, before.scratch, now.scratch });
+        if (held != 0 or now.scratch > before.scratch) bad.* = true;
+    }
+};
+
 /// The Qwen3.5/3.6 tower on every GPU arm against the CPU one, at a non-square size so
 /// the rope's row and column axes differ.
 fn vit35Test(arena: std.mem.Allocator, io: Io, stdout: *Io.Writer, path: []const u8) !void {
@@ -8296,14 +8315,11 @@ fn vit35Test(arena: std.mem.Allocator, io: Io, stdout: *Io.Writer, path: []const
     }
     if (TensorPencil.gpu.Context.init(arena, io)) |ctx| {
         defer ctx.deinit();
-        const used0 = ctx.device_used;
+        const before = VkHeld.of(ctx);
         var got = try models.vit35_gpu.encode(&vit, ctx, arena, &pixels, w, h);
         defer got.deinit(arena);
         try vitReport(stdout, "vulkan", want.embeds, got.embeds, pd, 0.999, &bad);
-        // A grown scratch buffer is freed whole, so the encode may leave less than it found.
-        const held = @as(i64, @intCast(ctx.device_used)) - @as(i64, @intCast(used0));
-        try stdout.print("vulkan    held after encode {d} B\n", .{held});
-        if (held > 0) bad = true;
+        try before.report(stdout, ctx, &bad);
     } else |err| try stdout.print("vulkan: unavailable ({t})\n", .{err});
     try stdout.flush();
     if (bad) std.process.exit(1);
@@ -8352,13 +8368,11 @@ fn gemma4VitTest(arena: std.mem.Allocator, io: Io, stdout: *Io.Writer, path: []c
             }
             if (TensorPencil.gpu.Context.init(a, io_)) |ctx| {
                 defer ctx.deinit();
-                const used0 = ctx.device_used;
+                const before = VkHeld.of(ctx);
                 var got = try Gpu.encode(&vit, ctx, io_, a, px, w, h);
                 defer got.deinit(a);
                 try vitReport(out, "vulkan", want.embeds, got.embeds, pd, floor, &bad);
-                const held = @as(i64, @intCast(ctx.device_used)) - @as(i64, @intCast(used0));
-                try out.print("vulkan    held after encode {d} B\n", .{held});
-                if (held > 0) bad = true;
+                try before.report(out, ctx, &bad);
             } else |err| try out.print("vulkan: unavailable ({t})\n", .{err});
             return bad;
         }
@@ -8412,14 +8426,11 @@ fn gemmaVitTest(arena: std.mem.Allocator, io: Io, stdout: *Io.Writer, path: []co
         defer ctx.deinit();
         var dev = try models.gemma_vit_gpu.VitGpu.load(arena, &vit);
         defer dev.deinit();
-        const used0 = ctx.device_used;
+        const before = VkHeld.of(ctx);
         var got = try dev.encode(ctx, io, arena, &pixels, w, h);
         defer got.deinit(arena);
         try vitReport(stdout, "vulkan", want.embeds, got.embeds, pd, 0.999, &bad);
-        // A grown scratch buffer is freed whole, so the encode may leave less than it found.
-        const held = @as(i64, @intCast(ctx.device_used)) - @as(i64, @intCast(used0));
-        try stdout.print("vulkan    held after encode {d} B\n", .{held});
-        if (held > 0) bad = true;
+        try before.report(stdout, ctx, &bad);
     } else |err| try stdout.print("vulkan: unavailable ({t})\n", .{err});
     try stdout.flush();
     if (bad) std.process.exit(1);

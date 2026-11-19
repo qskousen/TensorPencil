@@ -1930,6 +1930,8 @@ pub const Context = struct {
     /// padded k-major layout. Transient because NVFP4's whole point here is that the
     /// 4-bit weight is what stays resident.
     nvfp4_w16: DeviceBuffer = .{ .buf = .null_handle, .mem = .null_handle, .size = 0 },
+    /// Zeros, the bias `coopFusedRun` hands its padded columns (`padZeros`).
+    pad_zeros: DeviceBuffer = .{ .buf = .null_handle, .mem = .null_handle, .size = 0 },
     /// Shape of the activation last prepped by opI8Prep (consumed by opI8Gemm).
     i8_m: usize = 0,
     i8_cols: usize = 0,
@@ -3090,7 +3092,7 @@ pub const Context = struct {
             }
             self.small_bufs.deinit(self.gpa);
         }
-        for ([_]*DeviceBuffer{ &self.x_dev, &self.y_dev, &self.raw_dev, &self.finite_flag, &self.deq_rows, &self.q8_act, &self.deq_f16k, &self.dummy, &self.pen_wire, &self.x_h16, &self.stage_in32, &self.stage_out32, &self.y_pad, &self.i8_xr, &self.i8_scale, &self.i8_x, &self.i8_acc, &self.i8_acc1, &self.i8_acc2, &self.i8_acc3, &self.i8_hadamard, &self.i8_partials, &self.wo32_t, &self.wo32_r, &self.wo32_p, &self.i8_scalecat, &self.w4a8_t, &self.i4_t, &self.nvfp4_w16 }) |db| {
+        for ([_]*DeviceBuffer{ &self.x_dev, &self.y_dev, &self.raw_dev, &self.finite_flag, &self.deq_rows, &self.q8_act, &self.deq_f16k, &self.dummy, &self.pen_wire, &self.x_h16, &self.stage_in32, &self.stage_out32, &self.y_pad, &self.i8_xr, &self.i8_scale, &self.i8_x, &self.i8_acc, &self.i8_acc1, &self.i8_acc2, &self.i8_acc3, &self.i8_hadamard, &self.i8_partials, &self.wo32_t, &self.wo32_r, &self.wo32_p, &self.i8_scalecat, &self.w4a8_t, &self.i4_t, &self.nvfp4_w16, &self.pad_zeros }) |db| {
             if (db.buf != .null_handle) {
                 self.freeDeviceBuffer(db.*);
             }
@@ -5630,13 +5632,6 @@ pub const Context = struct {
         return self.cache_key[0..self.cache_key_len];
     }
 
-    /// One-off screen for the coop warp tiles on a device that has never been measured.
-    /// Deliberately a SCREEN, not `tune-coop`: small shapes and few iterations, because
-    /// this runs inside init and the full sweep takes minutes on a slow device. It reliably
-    /// finds the large effect (an untuned Alchemist is ~15-18x off) and leaves the last
-    /// ~1.5x, which needs careful multi-shape timing, to the explicit command.
-    ///
-    /// Best effort throughout: any failure leaves the tile that was already resolved.
     /// Known-answer checks of the GEMM pipelines this device built: a small product of
     /// integers through each, against the host. One that answers wrong is destroyed, with
     /// every pipeline built the same way, so the routes read it as missing and fall back
@@ -5909,6 +5904,13 @@ pub const Context = struct {
         return self.gemmCheckI8(128);
     }
 
+    /// One-off screen for the coop warp tiles on a device that has never been measured.
+    /// Deliberately a SCREEN, not `tune-coop`: small shapes and few iterations, because
+    /// this runs inside init and the full sweep takes minutes on a slow device. It reliably
+    /// finds the large effect (an untuned Alchemist is ~15-18x off) and leaves the last
+    /// ~1.5x, which needs careful multi-shape timing, to the explicit command.
+    ///
+    /// Best effort throughout: any failure leaves the tile that was already resolved.
     fn screenCoopTiles(self: *Context, gpa: std.mem.Allocator) void {
         const t_start = std.Io.Clock.real.now(self.io);
         // How much better than the 64x64 default a tile must measure before this coarse
@@ -6357,8 +6359,7 @@ pub const Context = struct {
             try self.convCoopDispatch(pipe, src, raw(bias_buf), yv, w_buf, push, width / wgn, m / self.coop_wg_m);
             return true;
         }
-        std.debug.assert(n_pad <= conv_zero_bias.len);
-        const zeros = try self.smallBuffer(std.mem.sliceAsBytes(&conv_zero_bias));
+        const zeros = try self.padZeros(n_pad);
         const band = @min(m, @max(self.coop_wg_m, (conv_pad_band_bytes / (n_pad * 4)) / self.coop_wg_m * self.coop_wg_m));
         try self.ensureDeviceBuffer(&self.y_pad, band * n_pad * 4);
         var r0: usize = 0;
@@ -6378,9 +6379,19 @@ pub const Context = struct {
         return true;
     }
 
-    /// A bias of zeros for `opConvCoopFused`'s padded columns. Always handed over whole:
-    /// `smallBuffer` keys on the pointer, so a shorter slice would be served this one.
-    const conv_zero_bias: [8192]f32 = @splat(0);
+    /// `pad_zeros` holding at least `n` f32 zeros. Fresh device memory is not zeroed, so
+    /// each allocation is cleared from the host; that happens only when it grows.
+    fn padZeros(self: *Context, n: usize) Error!vk.Buffer {
+        if (self.pad_zeros.size < n * 4) {
+            try self.ensureDeviceBuffer(&self.pad_zeros, n * 4);
+            const host = self.gpa.alloc(u8, self.pad_zeros.size) catch return error.OutOfMemory;
+            defer self.gpa.free(host);
+            @memset(host, 0);
+            try self.tensorUpload(self.pad_zeros, host);
+        }
+        return self.pad_zeros.buf;
+    }
+
     /// `y_pad`'s cap per band of `opConvCoopFused`'s padded columns.
     const conv_pad_band_bytes: usize = 256 << 20;
 
@@ -7332,13 +7343,14 @@ pub const Context = struct {
 
     /// The per-call scratch, each grown to the largest call it served and kept: the
     /// host-visible staging (allocated like device memory and counted with it), then
-    /// the device buffers.
-    const host_scratch_fields = [_][]const u8{ "x_buf", "y_buf", "bias_buf", "staging" };
+    /// the device buffers. A grow-on-demand buffer missing here stays at its largest
+    /// size after a vision tower's encode.
+    const host_scratch_fields = [_][]const u8{ "x_buf", "y_buf", "bias_buf", "staging", "readback", "batch_up", "batch_down" };
     const scratch_fields = [_][]const u8{
         "x_dev",       "y_dev",       "x_h16",  "stage_in32", "stage_out32", "y_pad",   "raw_dev",
         "deq_rows",    "q8_act",      "deq_f16k", "i8_xr",    "i8_scale",    "i8_x",    "i8_acc",
         "i8_acc1",     "i8_acc2",     "i8_acc3", "i8_partials", "wo32_t",    "wo32_r",  "wo32_p",
-        "i8_scalecat", "w4a8_t",      "i4_t",   "nvfp4_w16",
+        "i8_scalecat", "w4a8_t",      "i4_t",   "nvfp4_w16", "pad_zeros",
     };
     pub const ScratchMark = [host_scratch_fields.len + scratch_fields.len]u64;
 
@@ -7347,6 +7359,14 @@ pub const Context = struct {
         var m: ScratchMark = undefined;
         inline for (host_scratch_fields ++ scratch_fields, 0..) |f, i| m[i] = @field(self, f).size;
         return m;
+    }
+
+    /// The bytes every scratch buffer holds, the part of `device_used` that
+    /// `releaseScratchGrown` may free.
+    pub fn scratchBytes(self: *const Context) u64 {
+        var n: u64 = 0;
+        inline for (host_scratch_fields ++ scratch_fields) |f| n += @field(self, f).size;
+        return n;
     }
 
     /// Free every scratch buffer that grew since `mark`: what a one-off forward (a

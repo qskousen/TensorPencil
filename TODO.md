@@ -523,6 +523,11 @@
     three axes of ten values each is 1000 renders.
   - Persist a grid (its definition plus references to its images) so it can be
     reopened and extended later.
-- `vit35-test` exits 1 on "vulkan held after encode 65536 B": the Vulkan vit35 encode leaves
-  64 KiB of device memory allocated. Find what is not freed, or whether the check's baseline
-  is wrong
+- the CUDA vision towers keep ~0.7-1 MiB after their first encode (vit35: zig-cuda 720 KiB,
+  cuda 960 KiB; later encodes hold 0): the backend has no counterpart to Vulkan's
+  `scratchMark`/`releaseScratchGrown`, only `freeAttnScratch`/`freeConvScratch`. Give it one
+  and add the exact held check (`main.zig` `VkHeld`) to the CUDA arms of
+  vit35/gemma4/gemma-vit-test
+- audit `smallBuffer` callers (about 67) for vectors that are not a model field: an entry
+  keyed on a host buffer its owner frees serves the next allocation at that address.
+  `Lin.zero_bias` was one; `evictModel` only reaches what `tower.forEachHostBuffer` visits
