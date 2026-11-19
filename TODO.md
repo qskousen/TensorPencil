@@ -315,9 +315,9 @@
   +34%); always-on degrades visibly, as the card says. SenseNova's prefix KV is built at
   encode, outside any schedule; whether its LoRAs (on the `_mot_gen` copy) reach that
   path is unchecked
-- lora: `textxl` (SDXL, old diffusers `processor.to_k_lora` spelling) loads its UNet
-  half; whether its `text_encoder.*.lora_linear_layer` keys reach CLIP is unchecked
-  (its conditioning moved by nothing measurable)
+- lora: no CLI measures how far a LoRA moves the SD/SDXL conditioning (`cond-diff`
+  compares two checkpoints). A `--lora` arm on it would put a number on textxl's text
+  half, whose 352 keys all attach to CLIP-L/G yet moved nothing visible
 - sensenova: the 64x64 canvas in the device tests carries ~25x the 96x40 case's
   device-vs-CPU error at the same depth, on BOTH arms and with the same reference
   magnitude, so it is neither a backend nor a small denominator (the printed control row

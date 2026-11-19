@@ -770,6 +770,8 @@ test "a CLIP-G row block and the LDM and diffusers spellings all reach their ten
         .{ "lora_unet_up_blocks_0_upsamplers_0_conv", names[1], 0 },
         .{ "lora_unet_mid_block_attentions_0_transformer_blocks_0_ff_net_2", names[2], 0 },
         .{ "lora_te2_text_model_encoder_layers_3_self_attn_v_proj", "transformer.resblocks.3.attn.in_proj_weight", 2 * 1280 },
+        .{ "text_encoder_2.text_model.encoder.layers.3.self_attn.q_proj", "transformer.resblocks.3.attn.in_proj_weight", 0 },
+        .{ "text_encoder_2.text_model.encoder.layers.3.self_attn.k_proj", "transformer.resblocks.3.attn.in_proj_weight", 1280 },
     };
     for (want) |w| {
         errdefer std.debug.print("{s}\n", .{w[0]});
@@ -779,5 +781,143 @@ test "a CLIP-G row block and the LDM and diffusers spellings all reach their ten
     }
     // No q/k/v of a layer the store lacks.
     try testing.expect(map.get("lora_te2_text_model_encoder_layers_5_self_attn_q_proj") == null);
+}
+
+/// An in-memory safetensors file of `[rows, cols]` F32 tensors, each filled from
+/// `seed` by an LCG in [-scale, scale).
+fn tinyF32File(a: std.mem.Allocator, names: []const []const u8, shapes: []const [2]usize, seed: u64, scale: f32) ![]u8 {
+    var hdr: std.ArrayList(u8) = .empty;
+    try hdr.append(a, '{');
+    var off: usize = 0;
+    for (names, shapes, 0..) |n, sh, i| {
+        if (i > 0) try hdr.append(a, ',');
+        const bytes = sh[0] * sh[1] * 4;
+        try hdr.print(a, "\"{s}\":{{\"dtype\":\"F32\",\"shape\":[{d},{d}],\"data_offsets\":[{d},{d}]}}", .{ n, sh[0], sh[1], off, off + bytes });
+        off += bytes;
+    }
+    try hdr.append(a, '}');
+    const file = try a.alloc(u8, 8 + hdr.items.len + off);
+    std.mem.writeInt(u64, file[0..8], hdr.items.len, .little);
+    @memcpy(file[8..][0..hdr.items.len], hdr.items);
+    var s = seed;
+    for (std.mem.bytesAsSlice(f32, file[8 + hdr.items.len ..])) |*x| {
+        s = s *% 6364136223846793005 +% 1442695040888963407;
+        x.* = (@as(f32, @floatFromInt(@as(u32, @truncate(s >> 33)))) / 2147483648.0 - 1.0) * scale;
+    }
+    return file;
+}
+
+test "old diffusers text-encoder keys patch CLIP-L and CLIP-G as a hand merge does" {
+    // The spelling of diffusers' pre-PEFT SDXL trainer:
+    // `text_encoder[_2].text_model.encoder.layers.N.self_attn.q_proj.lora_linear_layer.{down,up}.weight`,
+    // no alpha. ComfyUI scales such a pair by strength alone.
+    const clip_text = @import("clip_text.zig");
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // Two widths, so a key landing on the wrong tower is a shape error, not a silent hit.
+    const towers = [2]clip_text.Config{
+        .{ .hidden = 8, .layers = 2, .heads = 2, .intermediate = 16, .max_positions = 6, .eps = 1e-5, .act = .quick_gelu, .eos_id = 3 },
+        .{ .hidden = 12, .layers = 2, .heads = 2, .intermediate = 24, .max_positions = 6, .eps = 1e-5, .act = .gelu_erf, .eos_id = 3 },
+    };
+    const prefixes = [2][]const u8{ "text_encoder.", "text_encoder_2." };
+    const projs = [_][]const u8{ "q_proj", "k_proj", "v_proj", "out_proj" };
+    const rank = 2;
+    const strength: f32 = 0.75;
+
+    var names: std.ArrayList([]const u8) = .empty;
+    var shapes: std.ArrayList([2]usize) = .empty;
+    for (towers, prefixes) |cfg, pfx| for (0..cfg.layers) |l| for (projs) |p| {
+        const stem = try a.print("{s}text_model.encoder.layers.{d}.self_attn.{s}", .{ pfx, l, p });
+        try names.append(a, try a.print("{s}.lora_linear_layer.down.weight", .{stem}));
+        try shapes.append(a, .{ rank, cfg.hidden });
+        try names.append(a, try a.print("{s}.lora_linear_layer.up.weight", .{stem}));
+        try shapes.append(a, .{ cfg.hidden, rank });
+    };
+    var lst = try tp_core.safetensors.SafeTensors.initFromSlice(a, try tinyF32File(a, names.items, shapes.items, 77, 1.0));
+    defer lst.deinit();
+    const lora_store: WeightStore = .{ .safetensors = &lst };
+
+    var base: [2]clip_text.TinyCheckpoint = undefined;
+    var merged: [2]clip_text.TinyCheckpoint = undefined;
+    for (towers, 0..) |cfg, i| {
+        base[i] = try clip_text.TinyCheckpoint.init(gpa, cfg, 16);
+        merged[i] = try clip_text.TinyCheckpoint.init(gpa, cfg, 16);
+    }
+    defer for (&base, &merged) |*b, *m| {
+        b.deinit(gpa);
+        m.deinit(gpa);
+    };
+
+    // The hand merge, from the file's own key names and no key map:
+    // W += strength * up @ down, over the bf16 factors the sidecar stores.
+    for (towers, prefixes, 0..) |cfg, pfx, ti| for (0..cfg.layers) |l| for (projs) |p| {
+        const h = cfg.hidden;
+        const stem = try a.print("{s}text_model.encoder.layers.{d}.self_attn.{s}", .{ pfx, l, p });
+        const down = try lst.get(try a.print("{s}.lora_linear_layer.down.weight", .{stem})).?.toF32Alloc(a);
+        const up = try lst.get(try a.print("{s}.lora_linear_layer.up.weight", .{stem})).?.toF32Alloc(a);
+        for ([_][]f32{ down, up }) |f| for (f) |*x| {
+            x.* = @bitCast(@as(u32, tp_core.dtype.f32ToBf16(x.*)) << 16);
+        };
+        const wv = merged[ti].st.get(try a.print("encoder.layers.{d}.self_attn.{s}.weight", .{ l, p })).?;
+        const w = std.mem.bytesAsSlice(f32, @constCast(wv.bytes));
+        for (0..h) |o| for (0..h) |c| {
+            var acc: f32 = 0;
+            for (0..rank) |r| acc += up[o * rank + r] * down[r * h + c];
+            w[o * h + c] += strength * acc;
+        };
+    };
+
+    // A UNet store the map can walk and the file does not touch.
+    var ust = try tp_core.safetensors.SafeTensors.initFromSlice(a, try tinyF32File(a, &.{"conv_in.weight"}, &.{.{ 1, 1 }}, 1, 1.0));
+    defer ust.deinit();
+    var sides = try sidecars(gpa, .{
+        .unet = .{ .safetensors = &ust },
+        .unet_cfg = sd_unet.sdxl,
+        .clip_l = base[0].store(),
+        .clip_l_layers = towers[0].layers,
+        .clip_g = base[1].store(),
+        .clip_g_layers = towers[1].layers,
+        .clip_g_hidden = towers[1].hidden,
+    }, lora_store, "textxl");
+    defer sides.deinit();
+    try testing.expectEqual(names.items.len / 2, sides.applied);
+    try testing.expect(sides.sides[@backingInt(Component.unet)] == null);
+
+    const ids = [_]u32{ 1, 5, 9, 2, 3 };
+    for (towers, 0..) |cfg, ti| {
+        errdefer std.debug.print("tower {d}\n", .{ti});
+        const ci: usize = @backingInt(if (ti == 0) Component.clip_l else Component.clip_g);
+        var stack: lora_mod.Stack = .{};
+        defer stack.deinit(gpa);
+        _ = try stack.addSidecar(gpa, sides.sides[ci].?, strength, "textxl");
+        sides.sides[ci] = null;
+
+        var enc = try clip_text.TextEncoder.load(gpa, base[ti].store(), cfg, "");
+        defer enc.deinit();
+        var ref = try clip_text.TextEncoder.load(gpa, merged[ti].store(), cfg, "");
+        defer ref.deinit();
+        stack.beginAttach();
+        try stack.resolveAll(enc.device_lins);
+        try testing.expectEqual(cfg.layers * projs.len, try stack.finishAttach(gpa));
+
+        const n = ids.len * cfg.hidden;
+        const out = try a.alloc(f32, 3 * n);
+        const plain, const patched, const want = .{ out[0..n], out[n..][0..n], out[2 * n ..] };
+        try enc.forward(io, gpa, plain, &ids, null);
+        enc.lora = &stack;
+        try enc.forward(io, gpa, patched, &ids, null);
+        try ref.forward(io, gpa, want, &ids, null);
+        var moved: f32 = 0;
+        for (patched, want, plain) |p, w, b| {
+            try testing.expectApproxEqAbs(w, p, 1e-5);
+            moved = @max(moved, @abs(w - b));
+        }
+        errdefer std.debug.print("the LoRA moved the output by only {d}\n", .{moved});
+        try testing.expect(moved > 0.1);
+    }
 }
 
