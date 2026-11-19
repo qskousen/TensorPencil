@@ -22,6 +22,7 @@ pub const dynlib = @import("dynlib.zig");
 pub const rawtty = @import("rawtty.zig");
 pub const safetensors = @import("safetensors.zig");
 pub const gguf = @import("gguf.zig");
+pub const pth = @import("pth.zig");
 pub const weights = @import("weights.zig");
 pub const container = @import("container.zig");
 pub const sharded = @import("sharded.zig");
@@ -80,6 +81,7 @@ test {
     _ = rawtty;
     _ = safetensors;
     _ = gguf;
+    _ = pth;
     _ = weights;
     _ = container;
     _ = sharded;

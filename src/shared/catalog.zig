@@ -214,6 +214,13 @@ pub fn headerHash(c: *const pipeline.Container) u64 {
             h.update(b[0..@min(b.len, g.header_len)]);
         },
         .sharded => |*sh| for (sh.shards) |*st| h.update(st.owned orelse &.{}),
+        // No raw header is kept; the index is the header's content.
+        .pth => |*p| for (p.names()) |n| {
+            const info = p.get(n).?.info;
+            h.update(n);
+            h.update(@tagName(info.dtype));
+            h.update(std.mem.sliceAsBytes(info.shape.slice()));
+        },
     }
     return h.final();
 }
@@ -572,9 +579,12 @@ pub const Catalog = struct {
 
 // ── Scanning ────────────────────────────────────────────────────────────────
 
+/// `.pth` and `.pt` are torch zips, which the approx VAEs ship as. `.ckpt`, the
+/// same container, is left out: a whole SD checkpoint in it has never been rendered.
 fn isModelFile(name: []const u8) bool {
     const ext = std.Io.Dir.path.extension(name);
-    return std.ascii.eqlIgnoreCase(ext, ".gguf") or std.ascii.eqlIgnoreCase(ext, ".safetensors");
+    for ([_][]const u8{ ".gguf", ".safetensors", ".pth", ".pt" }) |e| if (std.ascii.eqlIgnoreCase(ext, e)) return true;
+    return false;
 }
 
 fn clampNs(ns: i96) i64 {
@@ -749,7 +759,7 @@ pub fn probe(a: std.mem.Allocator, gpa: std.mem.Allocator, io: std.Io, path: []c
         inline for ([_]Component{ .conditioner, .conditioner2, .decoder, .decoder2 }) |comp| {
             if (model_spec.storeFits(store, fam, comp) or try fitsUnderDiffusersNames(gpa, store, fam, comp)) e.side.set(fam, comp);
         }
-        if (model_spec.previewFits(store, fam)) e.preview.fams[value] = true;
+        if (model_spec.previewFits(store, fam, std.Io.Dir.path.basename(path))) e.preview.fams[value] = true;
     }
 
     // A LoRA is not a checkpoint and shares no tensor with one, so this is its

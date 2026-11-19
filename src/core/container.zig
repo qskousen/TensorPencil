@@ -1,5 +1,5 @@
-//! A checkpoint in either format, opened by content: a leading `GGUF` magic picks the
-//! GGUF reader, anything else the safetensors one. Trusting the extension instead
+//! A checkpoint opened by content: a leading `GGUF` magic picks the GGUF reader, a
+//! zip's the PyTorch one (`pth.zig`), anything else the safetensors one. Trusting the extension instead
 //! turns a misnamed file into a baffling error from the other parser (a GGUF handed
 //! to the safetensors reader reports `InvalidHeader`). A folder, a
 //! `*.safetensors.index.json` or one `-0000k-of-0000n` shard opens the whole split
@@ -10,10 +10,12 @@ const safetensors = @import("safetensors.zig");
 const gguf_mod = @import("gguf.zig");
 const weights_mod = @import("weights.zig");
 const sharded = @import("sharded.zig");
+const pth_mod = @import("pth.zig");
 
 pub const Container = union(enum) {
     safetensors: safetensors.SafeTensors,
     gguf: gguf_mod.Gguf,
+    pth: pth_mod.Pth,
     sharded: sharded.Sharded,
 
     pub fn open(gpa: std.mem.Allocator, io: std.Io, path: []const u8) !Container {
@@ -29,8 +31,11 @@ pub const Container = union(enum) {
             defer gpa.free(file);
             return openIn(gpa, io, dir, file);
         }
-        if (try isGgufIn(io, dir, path)) return .{ .gguf = try gguf_mod.Gguf.openIn(gpa, io, dir, path) };
-        return .{ .safetensors = try safetensors.SafeTensors.openIn(gpa, io, dir, path) };
+        return switch (try magicIn(io, dir, path)) {
+            .gguf => .{ .gguf = try gguf_mod.Gguf.openIn(gpa, io, dir, path) },
+            .zip => .{ .pth = try pth_mod.Pth.openIn(gpa, io, dir, path) },
+            .other => .{ .safetensors = try safetensors.SafeTensors.openIn(gpa, io, dir, path) },
+        };
     }
 
     /// `open`, naming the file if it fails. A run opens several checkpoints, so a
@@ -59,23 +64,29 @@ pub const Container = union(enum) {
             defer gpa.free(file);
             return openHeaderIn(gpa, io, dir, file);
         }
-        if (try isGgufIn(io, dir, path)) return .{ .gguf = try gguf_mod.Gguf.openHeaderIn(gpa, io, dir, path) };
-        return .{ .safetensors = try safetensors.SafeTensors.openHeaderIn(gpa, io, dir, path) };
+        return switch (try magicIn(io, dir, path)) {
+            .gguf => .{ .gguf = try gguf_mod.Gguf.openHeaderIn(gpa, io, dir, path) },
+            .zip => .{ .pth = try pth_mod.Pth.openHeaderIn(gpa, io, dir, path) },
+            .other => .{ .safetensors = try safetensors.SafeTensors.openHeaderIn(gpa, io, dir, path) },
+        };
     }
 
-    fn isGgufIn(io: std.Io, dir: std.Io.Dir, path: []const u8) !bool {
+    fn magicIn(io: std.Io, dir: std.Io.Dir, path: []const u8) !enum { gguf, zip, other } {
         var magic: [4]u8 = undefined;
         const f = try dir.openFile(io, path, .{ .mode = .read_only });
         defer f.close(io);
         const n = try f.readPositionalAll(io, &magic, 0);
         if (n < magic.len) return error.CheckpointTooSmall;
-        return std.mem.eql(u8, &magic, "GGUF");
+        if (std.mem.eql(u8, &magic, "GGUF")) return .gguf;
+        if (std.mem.eql(u8, &magic, pth_mod.magic)) return .zip;
+        return .other;
     }
 
     pub fn deinit(self: *Container) void {
         switch (self.*) {
             .safetensors => |*st| st.deinit(),
             .gguf => |*g| g.deinit(),
+            .pth => |*p| p.deinit(),
             .sharded => |*sh| sh.deinit(),
         }
     }
@@ -87,6 +98,7 @@ pub const Container = union(enum) {
         return switch (self.*) {
             .safetensors => |*st| .{ .safetensors = st },
             .gguf => |*g| .{ .gguf = g },
+            .pth => |*p| .{ .pth = p },
             .sharded => |*sh| .{ .sharded = sh },
         };
     }
@@ -97,6 +109,7 @@ pub const Container = union(enum) {
         return switch (self.*) {
             .safetensors => |*st| st.payload_len,
             .gguf => |*g| g.payload_len,
+            .pth => |*p| p.payload_len,
             .sharded => |*sh| sh.payload_len,
         };
     }
@@ -109,6 +122,7 @@ pub const Container = union(enum) {
         return switch (self.*) {
             .safetensors => |*st| st.readTo(dst, src),
             .gguf => |*g| g.readTo(dst, src),
+            .pth => false,
             .sharded => |*sh| sh.readTo(dst, src),
         };
     }
@@ -130,4 +144,19 @@ test "open picks the reader by magic, whatever the extension says" {
     defer c.deinit();
     try std.testing.expect(c == .safetensors);
     try std.testing.expect(c.store().get("t") != null);
+}
+
+test "a torch zip checkpoint opens as one, header-only too" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "decoder.safetensors", .data = @embedFile("assets/pth_fixture.pth") });
+    var c = try Container.openIn(std.testing.allocator, io, tmp.dir, "decoder.safetensors");
+    defer c.deinit();
+    try std.testing.expect(c == .pth);
+    try std.testing.expect(c.store().get("conv.weight").?.bytes.len > 0);
+    var h = try Container.openHeaderIn(std.testing.allocator, io, tmp.dir, "decoder.safetensors");
+    defer h.deinit();
+    try std.testing.expect(h == .pth);
+    try std.testing.expectEqual(c.payloadLen(), h.payloadLen());
 }

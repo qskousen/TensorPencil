@@ -7,6 +7,7 @@ const std = @import("std");
 const ops = @import("tp_ops");
 const gpu_context = @import("tp_gpu").context;
 const lin_gpu = @import("lin_gpu.zig");
+const conv_cuda = @import("conv_cuda.zig");
 
 const Context = gpu_context.Context;
 const DeviceBuffer = gpu_context.DeviceBuffer;
@@ -29,6 +30,70 @@ pub const BiasSlice = struct { buf: DeviceBuffer, off: usize };
 /// buffer before opening a command batch.
 pub fn convBand(n_out: usize, patch_len: usize) usize {
     return @max(4, @min(n_out, patch_band_bytes / (patch_len * 4)) & ~@as(usize, 3));
+}
+
+/// What a convolution applies after its bias: `res` (`dst`'s shape and dtype) added,
+/// then a relu. The twin of `conv_cuda.Epilogue`.
+pub const Epilogue = struct {
+    res: ?DeviceBuffer = null,
+    relu: bool = false,
+};
+
+/// `conv2d` followed by `epi`. The implicit-GEMM conv (`Context.opConvCoopFused`)
+/// takes the whole tiles of a conv it fits, with the relu fused when there is no
+/// residual; the rest, and every residual, are the older path and elementwise passes.
+pub fn conv2dEpi(ctx: *Context, patch: *DeviceBuffer, dst: *DeviceBuffer, src: *const DeviceBuffer, h: usize, w: usize, cv: Conv2d, mode: SampleMode, out_hw: ?[2]usize, act_div: f32, epi: Epilogue) !void {
+    const oh, const ow = if (out_hw) |o| o else switch (mode) {
+        .stride1 => [2]usize{ h, w },
+        .upsample2x => [2]usize{ 2 * h, 2 * w },
+        .stride2 => [2]usize{ (h + 1) / 2, (w + 1) / 2 },
+    };
+    const n_out = oh * ow;
+    const fused = try convFused(ctx, dst, src, h, w, cv, mode, oh, ow, epi.res == null and epi.relu);
+    const relu_done = fused == n_out and epi.res == null;
+    if (fused == 0) {
+        try conv2dUnfused(ctx, patch, dst, src, h, w, cv, mode, out_hw, null, act_div);
+    } else if (fused < n_out) {
+        // The rows past the last whole tile: their own band of the older path.
+        const tail = n_out - fused;
+        var d_tail = try ctx.view(dst.*, fused * cv.co * dst.dt.bytes(), tail * cv.co * dst.dt.bytes());
+        try conv2dRows(ctx, &d_tail, src, h, w, cv, mode, oh, ow, fused, tail);
+    }
+    if (relu_done) return;
+    const n = n_out * cv.co;
+    if (epi.res) |r| {
+        const kind = if (epi.relu) gpu_context.eltAt("add_relu", dst.dt) else gpu_context.eltAt("add", dst.dt);
+        try ctx.opElt(kind, dst.*, r, null, null, .{ .u0 = @intCast(n) }, n, 1, 1);
+    } else if (epi.relu) {
+        // Over the whole tiles too, which already carry it: a relu is idempotent.
+        try ctx.opElt(gpu_context.eltAt("relu", dst.dt), dst.*, null, null, null, .{ .u0 = @intCast(n) }, n, 1, 1);
+    }
+}
+
+/// The whole `coop_wg_m` tiles of a 3x3 conv through `Context.opConvCoopFused`, with
+/// the relu fused when `relu`; returns how many output positions it wrote, 0 when the
+/// conv does not fit it.
+fn convFused(ctx: *Context, dst: *DeviceBuffer, src: *const DeviceBuffer, h: usize, w: usize, cv: Conv2d, mode: SampleMode, oh: usize, ow: usize, relu: bool) !usize {
+    if (cv.k != 3 or cv.co % Context.conv_coop_wgn != 0 or cv.ci % 32 != 0) return 0;
+    if (ops.matmul.probe != null or dual_table.force_conv_patch or conv_cuda.disable_conv_pipe) return 0;
+    if (src.dt == .f32 or (dst.dt != src.dt and dst.dt != .f32)) return 0;
+    if (try ctx.coopOperandBf16(src.*, dst.*) != (src.dt == .bf16)) return 0;
+    const cb = cv.b orelse return error.MissingConvBias;
+    const n_whole = oh * ow / ctx.coop_wg_m * ctx.coop_wg_m;
+    if (n_whole == 0) return 0;
+    const taps: dual_table.ConvTaps = .{ .ci = cv.ci, .src_w = w, .extent_h = if (mode == .upsample2x) oh else h, .out_w = ow, .first = 0, .mode = @backingInt(mode) };
+    if (!taps.fits(8) or cv.ci > 0xffff or cv.co > 0xffff) return 0;
+    const bias_buf = try ctx.smallBuffer(std.mem.sliceAsBytes(cb));
+    if (!try ctx.opConvCoopFused(dst.*, src.*, n_whole, cv, taps, bias_buf, relu)) return 0;
+    return n_whole;
+}
+
+/// Output positions `first .. first + m` of a 3x3 conv into `dst` (their rows only),
+/// through `Context.opConvCoop`, the older gather + GEMM.
+fn conv2dRows(ctx: *Context, dst: *DeviceBuffer, src: *const DeviceBuffer, h: usize, w: usize, cv: Conv2d, mode: SampleMode, oh: usize, ow: usize, first: usize, m: usize) !void {
+    const cb = cv.b orelse return error.MissingConvBias;
+    const taps: dual_table.ConvTaps = .{ .ci = cv.ci, .src_w = w, .extent_h = if (mode == .upsample2x) oh else h, .out_w = ow, .first = first, .mode = @backingInt(mode) };
+    try ctx.opConvCoop(dst.*, 0, src.*, m, cv, taps, try ctx.smallBuffer(std.mem.sliceAsBytes(cb)), 0, 1.0);
 }
 
 /// One 2-D convolution, `src` read and `dst` written at their own `dt`; the twin of
@@ -61,6 +126,14 @@ pub fn conv2d(
     bias_dev: ?BiasSlice,
     act_div: f32,
 ) !void {
+    // A device bias slice is the UNet's folded timestep, which the fused conv has no
+    // binding for.
+    if (bias_dev == null) return conv2dEpi(ctx, patch, dst, src, h, w, cv, mode, out_hw, act_div, .{});
+    return conv2dUnfused(ctx, patch, dst, src, h, w, cv, mode, out_hw, bias_dev, act_div);
+}
+
+/// `conv2d` on every path but the implicit-GEMM one.
+fn conv2dUnfused(ctx: *Context, patch: *DeviceBuffer, dst: *DeviceBuffer, src: *const DeviceBuffer, h: usize, w: usize, cv: Conv2d, mode: SampleMode, out_hw: ?[2]usize, bias_dev: ?BiasSlice, act_div: f32) !void {
     std.debug.assert(src.dt != .f16 or act_div == 1.0);
     // A bf16 operand needs the bf16 coop GEMM, which a device may lack beside the f16 one.
     const coop_pipe = if (src.dt == .bf16 or dst.dt == .bf16) ctx.pipe_coop_bf16w else ctx.pipe_coop_f16w;
@@ -113,6 +186,23 @@ pub fn conv2d(
         .first = 0,
         .mode = @backingInt(mode),
     };
+    // `conv_cuda.conv2d` says why a narrow `co` takes its own kernel. A device bias
+    // slice is the UNet's, whose convs are wide.
+    if (bias_dev == null and conv_cuda.narrowFits(cv, taps)) {
+        const wn: DeviceBuffer = .{ .buf = try ctx.smallBuffer(std.mem.sliceAsBytes(cv.krsc())), .mem = .null_handle, .size = 0 };
+        const bn: DeviceBuffer = .{ .buf = bias_buf, .mem = .null_handle, .size = 0 };
+        try ctx.opElt(gpu_context.eltConv3Narrow(src.dt, dst.dt), src.*, wn, bn, dst.*, .{
+            .u0 = @intCast(n_out),
+            .u1 = @intCast(cv.co),
+            .u2 = @intCast(cv.ci),
+            .u3 = @intCast(taps.src_w | taps.extent_h << 16),
+            .u4 = @intCast(taps.out_w),
+            .u5 = 0,
+            .f0 = @floatFromInt(taps.mode),
+        }, n_out, 1, 1);
+        return;
+    }
+
     // The patch gathered straight into the GEMM's 16-bit operand, unless an activation
     // capture needs the f32 patch the GEMM is equivalent to.
     if (coop and taps.fits(std.mem.alignForward(usize, patch_len, 64)) and ops.matmul.probe == null and !dual_table.force_conv_patch) {

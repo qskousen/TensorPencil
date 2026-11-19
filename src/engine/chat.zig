@@ -156,7 +156,7 @@ const model_file = tp.llm.model_file;
 fn loadQwen35(arena: std.mem.Allocator, file: *const Container) !qwen35.Model {
     return switch (file.*) {
         .gguf => |*g| qwen35.Model.load(arena, g),
-        .safetensors, .sharded => qwen35.Model.loadHf(arena, file.store()),
+        .safetensors, .sharded, .pth => qwen35.Model.loadHf(arena, file.store()),
     };
 }
 
@@ -166,7 +166,7 @@ fn loadQwen35(arena: std.mem.Allocator, file: *const Container) !qwen35.Model {
 fn ggufOf(file: *const Container) !*const Gguf {
     return switch (file.*) {
         .gguf => |*g| g,
-        .safetensors, .sharded => error.NotAChatModel,
+        .safetensors, .sharded, .pth => error.NotAChatModel,
     };
 }
 

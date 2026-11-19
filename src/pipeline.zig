@@ -151,6 +151,7 @@ const sd_vae_cuda = @import("tp_models").models.sd_vae_cuda;
 const taehv_mod = @import("tp_models").models.taehv;
 const taehv_cuda_mod = @import("tp_models").models.taehv_cuda;
 const taehv_gpu_mod = @import("tp_models").models.taehv_gpu;
+const taesd_mod = @import("tp_models").models.taesd;
 const vae_tiled = @import("tp_models").models.vae_tiled;
 
 /// Compute backend for the diffusion model (and, for Vulkan, the encoder + VAE):
@@ -11904,36 +11905,23 @@ pub const Session = struct {
                 }
             }.f;
 
-            // Optional taew2_1 (TAEHV) approx-VAE for a sharper preview. Loaded up
-            // front whenever a preview is active and a taew is configured, even if
-            // the current method isn't taesd, so a live switch to taesd is instant.
-            //
-            // krea2 ONLY: TAEHV is a 16-channel Wan approx-VAE, so it cannot decode an
-            // SD latent at all, the SD family's equivalent is TAESD/TAESDXL, a
-            // different (4-channel, image) decoder that isn't implemented here. Leaving
-            // `taehv_dec` null makes the `method == 2` request degrade to latent2rgb
-            // through the existing path, which is the only correct preview for SD today.
-            var taew_st: ?safetensors.SafeTensors = null;
-            defer if (taew_st) |*s| s.deinit();
-            var taehv_dec: ?taehv_mod.Decoder = null;
-            defer if (taehv_dec) |*d| d.deinit();
-            // krea2 AND Anima, because TAEHV (`taew2_1`) is a 16-channel Wan
-            // approx-VAE and Anima's latent is a Wan 2.1 latent in the same
-            // normalization, same VAE file, same `latents_mean`/`latents_std`. Z-Image
-            // is excluded for the opposite reason: its 16 channels are a Flux latent,
-            // which this decoder cannot read at all (and loading it anyway is what
-            // panicked mid-generation once). Inferred from the latent format, not
-            // measured on an Anima render, if it looks wrong, `--preview latent2rgb`
-            // is the fallback and the ladder already degrades to it on a load failure.
-            const taehv_ok = self.family() == .krea2 or self.family() == .anima;
-            if (preview_active and taehv_ok) if (opts.taew_path) |tp| {
-                if (safetensors.SafeTensors.open(gpa, io, tp)) |tst| {
-                    taew_st = tst;
-                    if (taehv_mod.Decoder.load(gpa, &taew_st.?)) |d| {
-                        taehv_dec = d;
-                        try note(progress, "preview: taew2_1 approx-VAE ready\n", .{});
-                    } else |err| try note(progress, "taew2_1 load failed ({t}); latent2rgb preview\n", .{err});
-                } else |err| try note(progress, "taew2_1 open failed ({t}); latent2rgb preview\n", .{err});
+            // The approx VAE for a sharper preview (`Approx`). Loaded up front whenever
+            // a preview is active and one is configured, even if the current method
+            // isn't taesd, so a live switch to it is instant. Without one, a taesd
+            // request degrades to latent2rgb.
+            var approx_file: ?Container = null;
+            defer if (approx_file) |*c| c.deinit();
+            var approx: ?Approx = null;
+            defer if (approx) |*d| d.deinit(cu_be, gpu_ctx);
+            if (preview_active) if (opts.taew_path) |tp| approx_blk: {
+                approx_file = Container.open(gpa, io, tp) catch |err| {
+                    try note(progress, "preview decoder open failed ({t}); latent2rgb preview\n", .{err});
+                    break :approx_blk;
+                };
+                if (Approx.load(gpa, approx_file.?.store(), self.family(), self.latentChannels())) |d| {
+                    approx = d;
+                    try note(progress, "preview: {t} approx-VAE ready\n", .{d.dec});
+                } else |err| try note(progress, "preview decoder load failed ({t}); latent2rgb preview\n", .{err});
             };
 
             // What a second-order sampler calls for its own mid-step forward, at a
@@ -12006,7 +11994,7 @@ pub const Session = struct {
                     self.setMemTag(.latent);
                     defer self.setMemTag(.dit);
                     var pv: ?Preview = null;
-                    var taew_rgb: ?[]u8 = null;
+                    var taew_rgb: ?[]const u8 = null;
                     defer if (taew_rgb) |r| gpa.free(r);
 
                     // Effective preview method + resolution THIS step. A live
@@ -12016,10 +12004,10 @@ pub const Session = struct {
                     var method: u8 = if (opts.preview_live) |lp|
                         lp.method.load(.acquire)
                     else if (opts.preview)
-                        (if (taehv_dec != null) @as(u8, 2) else 1)
+                        (if (approx != null) @as(u8, 2) else 1)
                     else
                         0;
-                    if (method == 2 and taehv_dec == null) method = 1;
+                    if (method == 2 and approx == null) method = 1;
 
                     if (method != 0) {
                         // Denoised (x0) estimate = x_i - sigma_i*v. `eulerStep` above
@@ -12041,21 +12029,12 @@ pub const Session = struct {
                             for (px0, x, v) |*o, xi, vi| o.* = xi - s_next * vi;
                             break :blk px0;
                         } else x;
-                        if (method == 2) if (taehv_dec) |*d| taew_blk: {
+                        if (method == 2) if (approx) |*d| taew_blk: {
                             const live_ds: usize = if (opts.preview_live) |lp| lp.ds.load(.acquire) else opts.preview_ds;
                             const ds = clampDs(live_ds, lat_h, lat_w);
-                            const th = lat_h / ds;
-                            const tw = lat_w / ds;
-                            const small = downsampleLatent(gpa, x0, wan_vae.latent_channels, lat_h, lat_w, ds) catch break :taew_blk;
-                            defer gpa.free(small);
-                            const rgb = if (cu_be) |b|
-                                (taehv_cuda_mod.decode(d, b, gpa, small, th, tw) catch break :taew_blk)
-                            else if (gpu_ctx) |gc|
-                                (taehv_gpu_mod.decode(d, gc, gpa, small, th, tw) catch break :taew_blk)
-                            else
-                                (d.decode(io, gpa, small, th, tw) catch break :taew_blk);
-                            taew_rgb = rgb;
-                            pv = .{ .rgb = rgb, .width = tw * taehv_mod.spatial_scale, .height = th * taehv_mod.spatial_scale };
+                            const shot = d.preview(cu_be, gpu_ctx, io, gpa, x0, self.latentChannels(), lat_h, lat_w, ds) catch break :taew_blk;
+                            taew_rgb = shot.rgb;
+                            pv = shot;
                         };
                         if (pv == null) if (preview_scratch) |ps| {
                             self.latentPreviewInto(ps, x0, .{ .channels = self.latentChannels(), .h = lat_h, .w = lat_w }, 0);
@@ -12120,6 +12099,121 @@ pub fn generate(io: std.Io, gpa: std.mem.Allocator, opts: Options, progress: ?*s
     var s = try Session.init(io, gpa, opts, progress);
     defer s.deinit();
     return s.generate(opts, progress);
+}
+
+/// The live preview's approx VAE: TAEHV (`taew2_1`) for the Wan-latent families,
+/// TAESD for SD1.5, SDXL and Z-Image's Flux latent. Which file fits which family is
+/// `model_spec.previewFits`; this refuses a decoder whose latent width is not the
+/// session's, which is all a file named on the command line can be checked for.
+const Approx = struct {
+    dec: Dec,
+    /// The device buffers of the backend the session runs, made at the first preview.
+    cu: ?taehv_cuda_mod.Scratch = null,
+    vk: ?taehv_gpu_mod.Scratch = null,
+
+    const Dec = union(enum) {
+        taehv: taehv_mod.Decoder,
+        taesd: taesd_mod.Decoder,
+    };
+
+    const spatial_scale = 8;
+    comptime {
+        std.debug.assert(taehv_mod.spatial_scale == spatial_scale and taesd_mod.spatial_scale == spatial_scale);
+    }
+
+    fn load(gpa: std.mem.Allocator, store: weights_mod.WeightStore, fam: Family, latent_channels: usize) !Approx {
+        switch (fam) {
+            // Anima's latent is a Wan 2.1 latent in the same normalization as Krea2's.
+            .krea2, .anima => return .{ .dec = .{ .taehv = try .load(gpa, store) } },
+            .sd15, .sdxl, .zimage => {
+                var d: taesd_mod.Decoder = try .load(gpa, store);
+                errdefer d.deinit();
+                if (d.latent_channels != latent_channels) return error.PreviewDecoderMismatch;
+                return .{ .dec = .{ .taesd = d } };
+            },
+            else => return error.NoPreviewDecoder,
+        }
+    }
+
+    fn deinit(self: *Approx, cu_be: ?*cuda.Backend, gpu_ctx: ?*gpu_mod.Context) void {
+        if (self.cu) |*s| s.deinit(cu_be.?);
+        if (self.vk) |*s| s.deinit(gpu_ctx.?);
+        switch (self.dec) {
+            inline else => |*d| d.deinit(),
+        }
+    }
+
+    /// The preview of `x0` at 1/`ds` of the image's size. TAEHV decodes a latent
+    /// box-shrunk by `ds`. TAESD decodes the whole latent and shrinks the image, as
+    /// ComfyUI's previewer does: averaging its latent shrinks the variance it was
+    /// trained on, and a 768x768 SDXL preview from a 1/3 latent came out gridded at
+    /// 24.2 dB against the final image where the whole latent gave 27.5 dB.
+    fn preview(self: *Approx, cu_be: ?*cuda.Backend, gpu_ctx: ?*gpu_mod.Context, io: std.Io, gpa: std.mem.Allocator, x0: []const f32, c: usize, lat_h: usize, lat_w: usize, ds: usize) !Preview {
+        switch (self.dec) {
+            .taehv => {
+                const th = lat_h / ds;
+                const tw = lat_w / ds;
+                const small = try downsampleLatent(gpa, x0, c, lat_h, lat_w, ds);
+                defer gpa.free(small);
+                const rgb = try self.decode(cu_be, gpu_ctx, io, gpa, small, th, tw);
+                return .{ .rgb = rgb, .width = tw * spatial_scale, .height = th * spatial_scale };
+            },
+            .taesd => {
+                const full = try self.decode(cu_be, gpu_ctx, io, gpa, x0, lat_h, lat_w);
+                const w = lat_w * spatial_scale;
+                const h = lat_h * spatial_scale;
+                if (ds == 1) return .{ .rgb = full, .width = w, .height = h };
+                defer gpa.free(full);
+                return .{ .rgb = try shrinkRgb(gpa, full, w, h, ds), .width = w / ds, .height = h / ds };
+            },
+        }
+    }
+
+    /// RGB8 `[8*zh][8*zw][3]` on whichever backend the session runs. Caller frees.
+    fn decode(self: *Approx, cu_be: ?*cuda.Backend, gpu_ctx: ?*gpu_mod.Context, io: std.Io, gpa: std.mem.Allocator, z: []const f32, zh: usize, zw: usize) ![]u8 {
+        const taesd = self.dec == .taesd;
+        if (cu_be) |b| {
+            if (self.cu == null) self.cu = .init(if (taesd) taehv_cuda_mod.taesd_act else taehv_cuda_mod.taehv_act);
+            return switch (self.dec) {
+                .taehv => |*d| taehv_cuda_mod.decode(d, b, &self.cu.?, gpa, z, zh, zw),
+                .taesd => |*d| taehv_cuda_mod.decodeTaesd(d, b, &self.cu.?, gpa, z, zh, zw),
+            };
+        }
+        if (gpu_ctx) |gc| {
+            if (self.vk == null) self.vk = .init(if (taesd) taehv_gpu_mod.taesd_act else taehv_gpu_mod.taehv_act);
+            return switch (self.dec) {
+                .taehv => |*d| taehv_gpu_mod.decode(d, gc, &self.vk.?, gpa, z, zh, zw),
+                .taesd => |*d| taehv_gpu_mod.decodeTaesd(d, gc, &self.vk.?, gpa, z, zh, zw),
+            };
+        }
+        return switch (self.dec) {
+            inline else => |*d| d.decode(io, gpa, z, zh, zw),
+        };
+    }
+};
+
+/// Box-filter an RGB8 image by an integer factor; a ragged edge is dropped.
+fn shrinkRgb(gpa: std.mem.Allocator, rgb: []const u8, w: usize, h: usize, f: usize) ![]u8 {
+    const ow = w / f;
+    const oh = h / f;
+    const out = try gpa.alloc(u8, ow * oh * 3);
+    for (0..oh) |oy| for (0..ow) |ox| for (0..3) |ch| {
+        var sum: u32 = 0;
+        for (0..f) |dy| for (0..f) |dx| {
+            sum += rgb[((oy * f + dy) * w + ox * f + dx) * 3 + ch];
+        };
+        out[(oy * ow + ox) * 3 + ch] = @intCast((sum + @as(u32, @intCast(f * f / 2))) / @as(u32, @intCast(f * f)));
+    };
+    return out;
+}
+
+test "shrinkRgb averages each block per channel" {
+    const gpa = std.testing.allocator;
+    // 4x2, factor 2: two blocks.
+    const px = [_]u8{ 0, 10, 20, 2, 10, 20, 100, 0, 255, 100, 0, 255, 0, 10, 20, 2, 10, 20, 100, 0, 255, 100, 0, 255 };
+    const got = try shrinkRgb(gpa, &px, 4, 2, 2);
+    defer gpa.free(got);
+    try std.testing.expectEqualSlices(u8, &.{ 1, 10, 20, 100, 0, 255 }, got);
 }
 
 /// Box-average a planar [c][h][w] latent down by integer factor `f`

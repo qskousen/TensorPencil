@@ -10,6 +10,7 @@ pub const transformer = @import("models/transformer.zig");
 pub const transformer_gpu = @import("models/transformer_gpu.zig");
 pub const wan_vae = @import("models/wan_vae.zig");
 pub const taehv = @import("models/taehv.zig");
+pub const taesd = @import("models/taesd.zig");
 pub const taehv_cuda = @import("models/taehv_cuda.zig");
 pub const taehv_gpu = @import("models/taehv_gpu.zig");
 pub const vae_tiled = @import("models/vae_tiled.zig");
@@ -215,6 +216,7 @@ test {
     _ = transformer_gpu;
     _ = wan_vae;
     _ = taehv;
+    _ = taesd;
     _ = taehv_gpu;
     _ = vae_tiled;
     _ = qwen3;

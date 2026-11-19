@@ -28,10 +28,10 @@ pub inline fn flagNonFinite(e: Env, comptime dt: Dt) void {
     if (bits & 0x7f80_0000 == 0x7f80_0000) e.stW(.d, 0, 1);
 }
 
-/// a = max(0, a + b). u0 = n.
-pub inline fn addRelu(e: Env) void {
+/// a = max(0, a + b), both `dt`. u0 = n.
+pub inline fn addRelu(e: Env, comptime dt: Dt) void {
     const i = k.elem(e) orelse return;
-    e.st(.a, i, @max(0.0, e.ld(.a, i) + e.ld(.b, i)));
+    e.stT(.a, dt, i, @max(0.0, e.ldT(.a, dt, i) + e.ldT(.b, dt, i)));
 }
 
 /// Row-major f32 `[u3][u1]` into `[u1][u2]`, rows past u3 zeroed: the transposed,
@@ -50,10 +50,10 @@ pub inline fn addScaled(e: Env, comptime dt: Dt) void {
     e.stT(.a, dt, i, e.ldT(.a, dt, i) + e.f(0) * e.ld(.b, i));
 }
 
-/// a = max(0, a). u0 = n.
-pub inline fn relu(e: Env) void {
+/// a = max(0, a), `dt`. u0 = n.
+pub inline fn relu(e: Env, comptime dt: Dt) void {
     const i = k.elem(e) orelse return;
-    e.st(.a, i, @max(0.0, e.ld(.a, i)));
+    e.stT(.a, dt, i, @max(0.0, e.ldT(.a, dt, i)));
 }
 
 /// a = silu(a), `dt`. u0 = n.
@@ -1114,6 +1114,72 @@ inline fn im2colTo(e: Env, comptime dt: Dt, comptime bf: bool) void {
 }
 
 /// The source pixel output position `p` reads at `tap`, or null in the conv's padding.
+/// d = a's [0,1] values as bytes, four to a word: clamped, times 255, truncated, the
+/// way `preview_to_image` cuts a preview. u0 = words, u1 = values.
+pub inline fn rgb8Pack(e: Env) void {
+    const i = k.elem(e) orelse return;
+    var wd: u32 = 0;
+    inline for (0..4) |j| {
+        const at = 4 * i + @as(u32, j);
+        if (at < e.u(1)) {
+            const v: u32 = @intFromFloat(@min(@max(e.ld(.a, at), 0.0), 1.0) * 255.0);
+            wd |= v << (8 * j);
+        }
+    }
+    e.stW(.d, i, wd);
+}
+
+/// A 3x3 conv with at most four output channels, one thread per output position:
+/// `d[p][o] = sum over taps and c of a[tap(p)][c] * b[o][tap][c] + c_[o]`, the taps as
+/// `im2colSd`'s. A GEMM tile would pad so narrow a `co` out to 64 or more. a `in`, b
+/// and c f32, d `out`. u0 = positions, u1 = co (at most 4), u2 = ci, u3 = src w | grid
+/// extent << 16, u4 = OUT width, u5 = first position; f0 as `im2colSd`.
+pub inline fn conv3Narrow(e: Env, comptime in: Dt, comptime out: Dt) void {
+    const r = k.elem(e) orelse return;
+    const co = e.u(1);
+    const ci = e.u(2);
+    // Elements one 16-byte load of `a` carries; whole loads need `ci` a multiple of it.
+    const vec: u32 = if (in == .f32) 4 else 8;
+    var acc: [4]f32 = @splat(0);
+    var tap: u32 = 0;
+    while (tap < 9) : (tap += 1) {
+        const s = im2colSrc(e, e.u(5) + r, tap) orelse continue;
+        var c: u32 = 0;
+        if (ci % vec == 0) {
+            while (c < ci) : (c += vec) {
+                var v: [8]f32 = undefined;
+                const x = e.ld4(.a, if (in == .f32) s * ci + c else (s * ci + c) / 2);
+                inline for (0..4) |q| {
+                    if (in == .f32) {
+                        v[q] = x[q];
+                    } else {
+                        const wd: u32 = @bitCast(x[q]);
+                        v[2 * q] = if (in == .f16) k.h16(wd) else @bitCast(wd << 16);
+                        v[2 * q + 1] = if (in == .f16) k.h16(wd >> 16) else @bitCast(wd & 0xffff0000);
+                    }
+                }
+                inline for (0..4) |o| {
+                    if (o < co) {
+                        const wi = (@as(u32, o) * 9 + tap) * ci + c;
+                        inline for (0..vec / 4) |h| {
+                            const wv = e.ld4(.b, wi + 4 * @as(u32, h));
+                            inline for (0..4) |q| acc[o] += v[4 * h + q] * wv[q];
+                        }
+                    }
+                }
+            }
+        } else while (c < ci) : (c += 1) {
+            const v = e.ldT(.a, in, s * ci + c);
+            inline for (0..4) |o| {
+                if (o < co) acc[o] += v * e.ld(.b, (@as(u32, o) * 9 + tap) * ci + c);
+            }
+        }
+    }
+    inline for (0..4) |o| {
+        if (o < co) e.stT(.d, out, r * co + @as(u32, o), acc[o] + e.ld(.c, o));
+    }
+}
+
 inline fn im2colSrc(e: Env, p: u32, tap: u32) ?u32 {
     const sw = e.u(3) & 0xffff;
     const gh = e.u(3) >> 16;

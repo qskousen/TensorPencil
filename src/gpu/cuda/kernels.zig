@@ -588,6 +588,74 @@ pub const IgemmTile = struct {
     }
 };
 
+/// The registers `buildConvPipe` stages its A tile with: per staged row its tap
+/// origin (`y1`, `x1`) and whether it is in the band (`ok`), and the tap the next slab
+/// lies in (`r_dy`, `r_dx`, and `r_cb` bytes into its channels).
+const ConvRegs = struct {
+    y1: []const []const u8,
+    x1: []const []const u8,
+    ok: []const []const u8,
+    r_m: []const u8,
+    r_up: []const u8,
+    r_gh: []const u8,
+    r_gw: []const u8,
+    r_srcw: []const u8,
+    r_ci2: []const u8,
+    r_cb: []const u8,
+    r_dy: []const u8,
+    r_dx: []const u8,
+    rd_src: []const u8,
+    rd_cpos: []const u8,
+    r_ty: []const u8,
+    r_tx: []const u8,
+    r_sz: []const u8,
+    rd_tap: []const u8,
+    rd_p: []const u8,
+    p_v: []const u8,
+
+    fn init(b: *ptx.Builder, rows: usize) !ConvRegs {
+        var c: ConvRegs = undefined;
+        c.y1 = try b.regs(.b32, rows);
+        c.x1 = try b.regs(.b32, rows);
+        c.ok = try b.regs(.pred, rows);
+        inline for (.{ "r_m", "r_up", "r_gh", "r_gw", "r_srcw", "r_ci2", "r_cb", "r_dy", "r_dx", "r_ty", "r_tx", "r_sz" }) |f| @field(c, f) = try b.reg(.b32);
+        inline for (.{ "rd_src", "rd_cpos", "rd_tap", "rd_p" }) |f| @field(c, f) = try b.reg(.b64);
+        c.p_v = try b.reg(.pred);
+        return c;
+    }
+
+    /// One slab's A rows into shared at `r_dst`, then the tap of the slab after it. A
+    /// row whose tap is in the padding, or past the band, copies 0 bytes of 16, which
+    /// zero-fills, from a source address that is still in bounds.
+    fn stageA(c: ConvRegs, b: *ptx.Builder, r_dst: []const u8, rows: usize, stage_stride: usize, kstep: usize) !void {
+        try b.linef("cvt.u64.u32 {s}, {s};", .{ c.rd_tap, c.r_cb });
+        try b.linef("add.s64 {s}, {s}, {s};", .{ c.rd_tap, c.rd_tap, c.rd_cpos });
+        for (0..rows) |j| {
+            try b.linef("add.u32 {s}, {s}, {s};", .{ c.r_ty, c.y1[j], c.r_dy });
+            try b.linef("add.u32 {s}, {s}, {s};", .{ c.r_tx, c.x1[j], c.r_dx });
+            try b.linef("setp.lt.u32 {s}, {s}, {s};", .{ c.p_v, c.r_ty, c.r_gh });
+            try b.linef("setp.lt.and.u32 {s}, {s}, {s}, {s};", .{ c.p_v, c.r_tx, c.r_gw, c.p_v });
+            try b.linef("and.pred {s}, {s}, {s};", .{ c.p_v, c.p_v, c.ok[j] });
+            try b.linef("shr.u32 {s}, {s}, {s};", .{ c.r_ty, c.r_ty, c.r_up });
+            try b.linef("shr.u32 {s}, {s}, {s};", .{ c.r_tx, c.r_tx, c.r_up });
+            try b.linef("mad.lo.u32 {s}, {s}, {s}, {s};", .{ c.r_ty, c.r_ty, c.r_srcw, c.r_tx });
+            try b.linef("mul.wide.u32 {s}, {s}, {s};", .{ c.rd_p, c.r_ty, c.r_ci2 });
+            try b.linef("add.s64 {s}, {s}, {s};", .{ c.rd_p, c.rd_p, c.rd_tap });
+            try b.linef("add.s64 {s}, {s}, {s};", .{ c.rd_p, c.rd_p, c.rd_src });
+            try b.linef("selp.u32 {s}, 16, 0, {s};", .{ c.r_sz, c.p_v });
+            try b.linef("@!{s} mov.b64 {s}, {s};", .{ c.p_v, c.rd_p, c.rd_src });
+            try b.linef("cp.async.cg.shared.global [{s}+{d}], [{s}], 16, {s};", .{ r_dst, j * stage_stride, c.rd_p, c.r_sz });
+        }
+        try b.linef("add.u32 {s}, {s}, {d};", .{ c.r_cb, c.r_cb, kstep });
+        try b.linef("setp.eq.u32 {s}, {s}, {s};", .{ c.p_v, c.r_cb, c.r_ci2 });
+        try b.linef("@{s} mov.u32 {s}, 0;", .{ c.p_v, c.r_cb });
+        try b.linef("@{s} add.u32 {s}, {s}, 1;", .{ c.p_v, c.r_dx, c.r_dx });
+        try b.linef("setp.eq.u32 {s}, {s}, 3;", .{ c.p_v, c.r_dx });
+        try b.linef("@{s} mov.u32 {s}, 0;", .{ c.p_v, c.r_dx });
+        try b.linef("@{s} add.u32 {s}, {s}, 1;", .{ c.p_v, c.r_dy, c.r_dy });
+    }
+};
+
 /// `buildIgemmPipeTiled` at the default tile.
 pub fn buildIgemmPipe(alloc: std.mem.Allocator, kstep: usize, fuse: bool, kind: IgemmKind, use_ldmatrix: bool, out: Dt) ![:0]u8 {
     return buildIgemmPipeTiled(alloc, kstep, fuse, kind, use_ldmatrix, out, .{});
@@ -602,8 +670,28 @@ pub fn buildIgemmPipe(alloc: std.mem.Allocator, kstep: usize, fuse: bool, kind: 
 /// the raw s32 accumulators of every row. Every tile sums in the same order, so every
 /// tile stores the same bytes.
 pub fn buildIgemmPipeTiled(alloc: std.mem.Allocator, kstep: usize, fuse: bool, kind: IgemmKind, use_ldmatrix: bool, out: Dt, tile: IgemmTile) ![:0]u8 {
+    return buildPipe(alloc, kstep, fuse, kind, use_ldmatrix, out, tile, false);
+}
+
+/// The 16-bit `buildIgemmPipeTiled` as an implicit-GEMM 3x3 convolution: A is never
+/// materialized. Row r of a band is output position `p_first + r`, and its k-slab is
+/// 32 channels of the one tap the slab lies in, copied straight from the channel-last
+/// `p_a` source by `cp.async` with a zero fill where the tap falls in the padding.
+/// The tap math is `im2col_sd`'s (`p_stride` 1 or 2, `p_up` 1 for the fused nearest
+/// 2x upsample, `p_gh` x `p_gw` the grid the taps pad in). B is the `[co][3][3][ci]`
+/// weight. The epilogue is `acc * p_wsc + bias` (the conv passes 1), then `+ p_res[row][col]` when
+/// `p_res` is set and `max(0, .)` when `p_relu` is, stored at `out` into rows below
+/// `p_m`. Requires ci % 32 == 0 and co % tile.bn == 0; launch as
+/// `buildIgemmPipeTiled` with grid (co / bn, ceil(m / bm)).
+pub fn buildConvPipe(alloc: std.mem.Allocator, kind: IgemmKind, out: Dt, tile: IgemmTile) ![:0]u8 {
+    std.debug.assert(kind == .f16 or kind == .bf16);
+    return buildPipe(alloc, 64, true, kind, true, out, tile, true);
+}
+
+fn buildPipe(alloc: std.mem.Allocator, kstep: usize, fuse: bool, kind: IgemmKind, use_ldmatrix: bool, out: Dt, tile: IgemmTile, conv: bool) ![:0]u8 {
     std.debug.assert(out == .f32 or fuse);
     std.debug.assert(!kind.float() or fuse);
+    std.debug.assert(!conv or kind.bits() == 16);
     const bits = kind.bits();
     const ob: usize = if (fuse) out.bytes() else 4;
     // s8: one m16n8k32 per 32-byte substep (32 k). s4: one m16n8k64 per 32-byte
@@ -614,6 +702,8 @@ pub fn buildIgemmPipeTiled(alloc: std.mem.Allocator, kstep: usize, fuse: bool, k
         .s4 => "mma.sync.aligned.m16n8k64.row.col.s32.s4.s4.s32",
         .e4m3 => "mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32",
         .nvf4 => "mma.sync.aligned.kind::mxf4nvf4.block_scale.scale_vec::4X.m16n8k64.row.col.f32.e2m1.e2m1.f32.ue4m3",
+        .f16 => "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32",
+        .bf16 => "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32",
     };
     const scaled = kind == .nvf4;
     const MT = 4;
@@ -665,8 +755,9 @@ pub fn buildIgemmPipeTiled(alloc: std.mem.Allocator, kstep: usize, fuse: bool, k
     try b.linef("ld.param.u32 {s}, [p_n];", .{r_n});
     try b.linef("ld.param.u32 {s}, [p_k];", .{r_k});
     // r_k is used only as the global row byte-stride and the slab count divisor.
-    // s4 packs two elements per byte, so the byte stride is k/2.
+    // s4 packs two elements per byte, so the byte stride is k/2; a 16-bit one is 2k.
     if (bits == 4) try b.linef("shr.u32 {s}, {s}, 1;", .{ r_k, r_k });
+    if (bits == 16) try b.linef("shl.b32 {s}, {s}, 1;", .{ r_k, r_k });
     if (fuse) {
         try b.linef("ld.param.u64 {s}, [p_as];", .{rd_as});
         try b.linef("ld.param.u64 {s}, [p_ws];", .{rd_ws});
@@ -741,6 +832,46 @@ pub fn buildIgemmPipeTiled(alloc: std.mem.Allocator, kstep: usize, fuse: bool, k
 
     const r_smem = try b.reg(.b32);
     try b.linef("mov.u32 {s}, smem;", .{r_smem});
+
+    // conv: each staged row's tap origin, `oy * stride - 1` and `ox * stride - 1` (a
+    // tap at dy, dx is valid when origin + d is below the grid, unsigned), and whether
+    // the row is in the band. The tap a slab lies in advances one slab at a time.
+    const cv: ConvRegs = if (conv) try ConvRegs.init(&b, cpt_a) else undefined;
+    if (conv) {
+        const r_p = try b.reg(.b32);
+        const r_oy = try b.reg(.b32);
+        const r_first = try b.reg(.b32);
+        const r_outw = try b.reg(.b32);
+        const r_stride = try b.reg(.b32);
+        try b.linef("ld.param.u32 {s}, [p_m];", .{cv.r_m});
+        try b.linef("ld.param.u32 {s}, [p_first];", .{r_first});
+        try b.linef("ld.param.u32 {s}, [p_outw];", .{r_outw});
+        try b.linef("ld.param.u32 {s}, [p_stride];", .{r_stride});
+        try b.linef("ld.param.u32 {s}, [p_up];", .{cv.r_up});
+        try b.linef("ld.param.u32 {s}, [p_gh];", .{cv.r_gh});
+        try b.linef("ld.param.u32 {s}, [p_gw];", .{cv.r_gw});
+        try b.linef("ld.param.u32 {s}, [p_srcw];", .{cv.r_srcw});
+        try b.linef("ld.param.u32 {s}, [p_ci];", .{cv.r_ci2});
+        try b.linef("shl.b32 {s}, {s}, 1;", .{ cv.r_ci2, cv.r_ci2 });
+        try b.linef("cvt.u64.u32 {s}, {s};", .{ cv.rd_cpos, r_cpos });
+        try b.linef("mov.b64 {s}, {s};", .{ cv.rd_src, rd_a });
+        for (0..cpt_a) |j| {
+            try b.linef("add.u32 {s}, {s}, {s};", .{ r_p, r_row0, r_srow });
+            try b.linef("add.u32 {s}, {s}, {d};", .{ r_p, r_p, j * rps });
+            try b.linef("setp.lt.u32 {s}, {s}, {s};", .{ cv.ok[j], r_p, cv.r_m });
+            try b.linef("add.u32 {s}, {s}, {s};", .{ r_p, r_p, r_first });
+            try b.linef("div.u32 {s}, {s}, {s};", .{ r_oy, r_p, r_outw });
+            try b.linef("mul.lo.u32 {s}, {s}, {s};", .{ cv.x1[j], r_oy, r_outw });
+            try b.linef("sub.u32 {s}, {s}, {s};", .{ cv.x1[j], r_p, cv.x1[j] });
+            try b.linef("mul.lo.u32 {s}, {s}, {s};", .{ cv.x1[j], cv.x1[j], r_stride });
+            try b.linef("sub.u32 {s}, {s}, 1;", .{ cv.x1[j], cv.x1[j] });
+            try b.linef("mul.lo.u32 {s}, {s}, {s};", .{ cv.y1[j], r_oy, r_stride });
+            try b.linef("sub.u32 {s}, {s}, 1;", .{ cv.y1[j], cv.y1[j] });
+        }
+        try b.linef("mov.u32 {s}, 0;", .{cv.r_cb});
+        try b.linef("mov.u32 {s}, 0;", .{cv.r_dy});
+        try b.linef("mov.u32 {s}, 0;", .{cv.r_dx});
+    }
 
     // Staging global base pointers (k0 added per slab):
     const r_tmp = try b.reg(.b32);
@@ -858,7 +989,9 @@ pub fn buildIgemmPipeTiled(alloc: std.mem.Allocator, kstep: usize, fuse: bool, k
             try bb.linef("add.s64 {s}, {s}, {s};", .{ regs.rd_bp, regs.rd_bstg, regs.rd_koff });
             try bb.linef("add.u32 {s}, {s}, {s};", .{ regs.r_dst, regs.r_smem, off });
             try bb.linef("add.u32 {s}, {s}, {s};", .{ regs.r_dst, regs.r_dst, regs.r_stdst });
-            for (0..regs.cpt_a) |j| {
+            if (regs.conv) {
+                try regs.cv.stageA(bb, regs.r_dst, regs.cpt_a, regs.stage_stride, regs.kstep);
+            } else for (0..regs.cpt_a) |j| {
                 try bb.linef("cp.async.cg.shared.global [{s}+{d}], [{s}], 16;", .{ regs.r_dst, j * regs.stage_stride, regs.rd_ap });
                 if (j + 1 < regs.cpt_a) try bb.linef("add.s64 {s}, {s}, {s};", .{ regs.rd_ap, regs.rd_ap, regs.rd_rowstep_k });
             }
@@ -877,6 +1010,7 @@ pub fn buildIgemmPipeTiled(alloc: std.mem.Allocator, kstep: usize, fuse: bool, k
         .rd_bstg = rd_bstg,     .r_dst = r_dst,         .r_smem = r_smem,       .r_stdst = r_stdst,
         .cpt_a = cpt_a,         .cpt_b = cpt_b,         .stage_stride = stage_stride, .rd_rowstep_k = rd_rowstep_k,
         .ta = TA,
+        .conv = conv,                   .cv = cv,
     };
 
     const Frag = struct {
@@ -1073,18 +1207,41 @@ pub fn buildIgemmPipeTiled(alloc: std.mem.Allocator, kstep: usize, fuse: bool, k
             try b.linef("@{s} ld.global.v2.f32 {{{s}, {s}}}, [{s}+{d}];", .{ p_bias, b0, b1, rd_tmp, nj * 32 });
         }
     }
+    // conv: the residual at the store's offset from `p_res`, and the relu switch.
+    const rd_res = if (conv) try b.reg(.b64) else "";
+    const rd_qb = if (conv) try b.reg(.b64) else "";
+    const rd_qb8 = if (conv) try b.reg(.b64) else "";
+    const p_res = if (conv) try b.reg(.pred) else "";
+    const p_relu = if (conv) try b.reg(.pred) else "";
+    const p_q = if (conv) try b.reg(.pred) else "";
+    const r_q = if (conv) try b.reg(.b32) else "";
+    const f_q = if (conv) try b.regs(.f32, 2) else &[_][]const u8{};
+    const h_q = if (conv) try b.regs(.b16, 2) else &[_][]const u8{};
+    if (conv) {
+        try b.linef("ld.param.u64 {s}, [p_res];", .{rd_res});
+        try b.linef("setp.ne.u64 {s}, {s}, 0;", .{ p_res, rd_res });
+        try b.linef("cvta.to.global.u64 {s}, {s};", .{ rd_res, rd_res });
+        try b.linef("ld.param.u32 {s}, [p_relu];", .{r_q});
+        try b.linef("setp.ne.u32 {s}, {s}, 0;", .{ p_relu, r_q });
+    }
     for (0..MT) |mi2| {
         try b.linef("add.u32 {s}, {s}, {d};", .{ r_row_mi, r_crow, mi2 * 16 });
         try b.linef("mad.lo.u32 {s}, {s}, {s}, {s};", .{ r_tmp, r_row_mi, r_ldc, r_cin });
         try b.linef("mul.wide.u32 {s}, {s}, {d};", .{ rd_rb, r_tmp, ob });
+        if (conv) {
+            try b.linef("add.s64 {s}, {s}, {s};", .{ rd_qb, rd_res, rd_rb });
+            try b.linef("add.s64 {s}, {s}, {s};", .{ rd_qb8, rd_qb, rd_8n });
+        }
         try b.linef("add.s64 {s}, {s}, {s};", .{ rd_rb, rd_c, rd_rb });
         try b.linef("add.s64 {s}, {s}, {s};", .{ rd_rb8, rd_rb, rd_8n });
         if (fuse) {
-            // act_scale[row_mi] and act_scale[row_mi+8]
-            try b.linef("mul.wide.u32 {s}, {s}, 4;", .{ rd_sc, r_row_mi });
-            try b.linef("add.s64 {s}, {s}, {s};", .{ rd_sc, rd_as, rd_sc });
-            try b.linef("ld.global.f32 {s}, [{s}];", .{ f_as0, rd_sc });
-            try b.linef("ld.global.f32 {s}, [{s}+32];", .{ f_as8, rd_sc });
+            // act_scale[row_mi] and act_scale[row_mi+8]; a conv has none.
+            if (!conv) {
+                try b.linef("mul.wide.u32 {s}, {s}, 4;", .{ rd_sc, r_row_mi });
+                try b.linef("add.s64 {s}, {s}, {s};", .{ rd_sc, rd_as, rd_sc });
+                try b.linef("ld.global.f32 {s}, [{s}];", .{ f_as0, rd_sc });
+                try b.linef("ld.global.f32 {s}, [{s}+32];", .{ f_as8, rd_sc });
+            }
             try b.linef("add.u32 {s}, {s}, 8;", .{ r_row8, r_row_mi });
             try b.linef("setp.lt.u32 {s}, {s}, {s};", .{ p_row0, r_row_mi, r_m });
             try b.linef("setp.lt.u32 {s}, {s}, {s};", .{ p_row8, r_row8, r_m });
@@ -1098,9 +1255,9 @@ pub fn buildIgemmPipeTiled(alloc: std.mem.Allocator, kstep: usize, fuse: bool, k
                 continue;
             }
             // y = f32(acc) * act_scale[row] * weight_scale[col] (+ bias), two columns a store
-            const pairs = [2]struct { acc: [2][]const u8, as: []const u8, at: []const u8, row: []const u8 }{
-                .{ .acc = .{ a[0], a[1] }, .as = f_as0, .at = rd_rb, .row = p_row0 },
-                .{ .acc = .{ a[2], a[3] }, .as = f_as8, .at = rd_rb8, .row = p_row8 },
+            const pairs = [2]struct { acc: [2][]const u8, as: []const u8, at: []const u8, res: []const u8, row: []const u8 }{
+                .{ .acc = .{ a[0], a[1] }, .as = f_as0, .at = rd_rb, .res = rd_qb, .row = p_row0 },
+                .{ .acc = .{ a[2], a[3] }, .as = f_as8, .at = rd_rb8, .res = rd_qb8, .row = p_row8 },
             };
             for (pairs) |pr| {
                 for (0..2) |c| {
@@ -1109,9 +1266,29 @@ pub fn buildIgemmPipeTiled(alloc: std.mem.Allocator, kstep: usize, fuse: bool, k
                         try b.linef("mov.b32 {s}, {s};", .{ fy, pr.acc[c] })
                     else
                         try b.linef("cvt.rn.f32.s32 {s}, {s};", .{ fy, pr.acc[c] });
-                    try b.linef("mul.f32 {s}, {s}, {s};", .{ fy, fy, pr.as });
+                    if (!conv) try b.linef("mul.f32 {s}, {s}, {s};", .{ fy, fy, pr.as });
                     try b.linef("mul.f32 {s}, {s}, {s};", .{ fy, fy, fw[nj * 2 + c] });
                     try b.linef("@{s} add.rn.f32 {s}, {s}, {s};", .{ p_bias, fy, fy, fb[nj * 2 + c] });
+                }
+                if (conv) {
+                    try b.linef("and.pred {s}, {s}, {s};", .{ p_q, p_res, pr.row });
+                    switch (out) {
+                        .f32 => try b.linef("@{s} ld.global.v2.f32 {{{s}, {s}}}, [{s}+{d}];", .{ p_q, f_q[0], f_q[1], pr.res, off }),
+                        .f16 => {
+                            try b.linef("@{s} ld.global.b32 {s}, [{s}+{d}];", .{ p_q, r_q, pr.res, off });
+                            try b.linef("mov.b32 {{{s}, {s}}}, {s};", .{ h_q[0], h_q[1], r_q });
+                            for (0..2) |c| try b.linef("cvt.f32.f16 {s}, {s};", .{ f_q[c], h_q[c] });
+                        },
+                        .bf16 => {
+                            try b.linef("@{s} ld.global.b32 {s}, [{s}+{d}];", .{ p_q, r_q, pr.res, off });
+                            try b.linef("shl.b32 {s}, {s}, 16;", .{ f_q[0], r_q });
+                            try b.linef("and.b32 {s}, {s}, 0xffff0000;", .{ f_q[1], r_q });
+                        },
+                    }
+                    for (0..2) |c| {
+                        try b.linef("@{s} add.rn.f32 {s}, {s}, {s};", .{ p_q, f_y[c], f_y[c], f_q[c] });
+                        try b.linef("@{s} max.f32 {s}, {s}, 0f00000000;", .{ p_relu, f_y[c], f_y[c] });
+                    }
                 }
                 if (out == .f32) {
                     try b.linef("@{s} st.global.v2.f32 [{s}+{d}], {{{s}, {s}}};", .{ pr.row, pr.at, off, f_y[0], f_y[1] });
@@ -1129,21 +1306,18 @@ pub fn buildIgemmPipeTiled(alloc: std.mem.Allocator, kstep: usize, fuse: bool, k
         try alloc.print(".shared .align 16 .b8 smem[{d}];", .{SH_BYTES});
     defer alloc.free(shared_decl);
     const fused_params = "    .param .u64 p_a,\n    .param .u64 p_b,\n    .param .u64 p_c,\n    .param .u32 p_n,\n    .param .u32 p_k,\n    .param .u64 p_as,\n    .param .u64 p_ws,\n    .param .u64 p_bias,\n    .param .u32 p_m,\n    .param .f32 p_wsc,\n    .param .u64 p_c1,\n    .param .u64 p_c2,\n    .param .u32 p_split";
+    const conv_params = ",\n    .param .u32 p_first,\n    .param .u32 p_outw,\n    .param .u32 p_stride,\n    .param .u32 p_up,\n    .param .u32 p_gh,\n    .param .u32 p_gw,\n    .param .u32 p_srcw,\n    .param .u32 p_ci,\n    .param .u64 p_res,\n    .param .u32 p_relu";
     const params = if (scaled)
         fused_params ++ ",\n    .param .u64 p_sa,\n    .param .u64 p_sb"
+    else if (conv)
+        fused_params ++ conv_params
     else if (fuse)
         fused_params
     else
         "    .param .u64 p_a,\n    .param .u64 p_b,\n    .param .u64 p_c,\n    .param .u32 p_n,\n    .param .u32 p_k";
-    const entry = switch (kind) {
-        .s8 => if (fuse) "igemm_pipe_fused" else "igemm_pipe",
-        .s4 => if (fuse) "i4gemm_pipe_fused" else "i4gemm_pipe",
-        .e4m3 => "f8gemm_pipe_fused",
-        .nvf4 => "f4gemm_pipe_fused",
-    };
     if (kind == .e4m3) b.requires(fp8_need);
     if (kind == .nvf4) b.requires(fp4_need);
-    return b.build(entry, params, shared_decl);
+    return b.build(kind.entry(fuse, conv), params, shared_decl);
 }
 
 /// The most M tiles a `groupedTile` group spans.
@@ -1243,14 +1417,33 @@ pub const IgemmKind = enum {
     /// one row's four block scales for one k64 step, plus one more step of padding the
     /// last prefetch reads. Then `p_as` per row and `p_wsc`, as e4m3.
     nvf4,
+    /// f16 or bf16 both sides, f32 accumulators: what `buildConvPipe` multiplies.
+    f16,
+    bf16,
 
     pub fn bits(k: IgemmKind) usize {
-        return if (k == .s4 or k == .nvf4) 4 else 8;
+        return switch (k) {
+            .s4, .nvf4 => 4,
+            .s8, .e4m3 => 8,
+            .f16, .bf16 => 16,
+        };
     }
 
     /// Whether the accumulators are f32 rather than s32.
     fn float(k: IgemmKind) bool {
-        return k == .e4m3 or k == .nvf4;
+        return k != .s8 and k != .s4;
+    }
+
+    /// The entry a pipe kernel of this kind is built under.
+    pub fn entry(k: IgemmKind, fuse: bool, conv: bool) [:0]const u8 {
+        return switch (k) {
+            .s8 => if (fuse) "igemm_pipe_fused" else "igemm_pipe",
+            .s4 => if (fuse) "i4gemm_pipe_fused" else "i4gemm_pipe",
+            .e4m3 => "f8gemm_pipe_fused",
+            .nvf4 => "f4gemm_pipe_fused",
+            .f16 => if (conv) "hconv_pipe" else "hgemm_pipe",
+            .bf16 => if (conv) "bconv_pipe" else "bgemm_pipe",
+        };
     }
 };
 
@@ -4287,12 +4480,7 @@ fn fusedKindRates(ctx: *Context, stdout: anytype) !void {
         const ptx_src = try buildIgemmPipe(gpa, 64, true, kind, true, .f32);
         defer gpa.free(ptx_src);
         mods[i] = try ctx.loadModule(ptx_src);
-        fns[i] = try mods[i].getFunction(ctx, switch (kind) {
-            .s8 => "igemm_pipe_fused",
-            .s4 => "i4gemm_pipe_fused",
-            .e4m3 => "f8gemm_pipe_fused",
-            .nvf4 => "f4gemm_pipe_fused",
-        });
+        fns[i] = try mods[i].getFunction(ctx, kind.entry(true, false));
     }
     defer for (mods[0..n_kinds]) |*md| md.unload(ctx);
 

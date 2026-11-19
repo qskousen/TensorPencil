@@ -1,14 +1,13 @@
-//! Vulkan decode for the taew2_1 (TAEHV) approx VAE: the adapter for `taehv_dev.zig`.
-//! The conv is a banded im2col + GEMM (tensor cores via `opMatmulCoopF16W` for
-//! co >= 96, the f32 register-tile GEMM below that). Weights are read straight from the loaded
-//! `taehv.Decoder`; the packed [co][kh][kw][ci] layout is exactly the
-//! [rows][cols] the GEMM weight cache expects, so they upload/transpose lazily
-//! on first use and stay cached across preview steps.
+//! Vulkan decode for the approx VAEs: the adapter for `taehv_dev.zig` (taew2_1) and
+//! `taesd_dev.zig` (TAESD). Every conv goes through `conv_gpu.conv2dEpi`; the
+//! weights upload on first use and stay cached across preview steps.
 const std = @import("std");
 const wan_vae = @import("wan_vae.zig");
 const conv_gpu = @import("conv_gpu.zig");
 const taehv = @import("taehv.zig");
 const taehv_dev = @import("taehv_dev.zig");
+const taesd = @import("taesd.zig");
+const taesd_dev = @import("taesd_dev.zig");
 const sd_unet_gpu = @import("sd_unet_gpu.zig");
 const gpu_context = @import("tp_gpu").context;
 
@@ -17,36 +16,80 @@ const DeviceBuffer = gpu_context.DeviceBuffer;
 
 const none: DeviceBuffer = .{ .buf = .null_handle, .mem = .null_handle, .size = 0 };
 
-const Bufs = struct {
+/// A decoder's device buffers, kept across decodes so a live preview allocates
+/// them once; `init` with the activation width the decoder takes (`taehv_act`,
+/// `taesd_act`).
+pub const Scratch = struct {
+    act: gpu_context.Dt,
     x: DeviceBuffer = none,
     t: DeviceBuffer = none,
     u: DeviceBuffer = none,
+    /// The head's f32 RGB.
+    out: DeviceBuffer = none,
+    stage: DeviceBuffer = none,
     patch: DeviceBuffer = none,
+    /// The RGB8 image, four bytes a word.
+    rgb: DeviceBuffer = none,
 
-    fn deinit(self: *Bufs, ctx: *Context) void {
-        inline for (@typeInfo(Bufs).@"struct".field_names) |name| ctx.tensorDestroy(&@field(self, name));
+    pub fn init(act: gpu_context.Dt) Scratch {
+        var b: Scratch = .{ .act = act };
+        inline for (.{ "x", "t", "u" }) |f| @field(b, f).dt = act;
+        return b;
+    }
+
+    pub fn deinit(self: *Scratch, ctx: *Context) void {
+        inline for (.{ "x", "t", "u", "out", "stage", "patch", "rgb" }) |name| ctx.tensorDestroy(&@field(self, name));
     }
 };
 
-/// `taehv_dev.decode` on this backend. Caller frees.
-pub fn decode(dec: *const taehv.Decoder, ctx: *Context, gpa: std.mem.Allocator, z: []const f32, zh: usize, zw: usize) ![]u8 {
-    var bufs: Bufs = .{};
-    defer bufs.deinit(ctx);
-    return taehv_dev.decode(Dev{ .ctx = ctx, .bufs = &bufs }, dec, gpa, z, zh, zw);
+/// TAEHV's activation width.
+pub const taehv_act: gpu_context.Dt = .f32;
+/// TAESD's: the input clamp bounds its activations by the weights alone, which keep them
+/// under 140.
+pub const taesd_act: gpu_context.Dt = .f16;
+
+/// `taehv_dev.decode` on this backend, into a `taehv_act` scratch. Caller frees.
+pub fn decode(dec: *const taehv.Decoder, ctx: *Context, scratch: *Scratch, gpa: std.mem.Allocator, z: []const f32, zh: usize, zw: usize) ![]u8 {
+    std.debug.assert(scratch.act == taehv_act);
+    return taehv_dev.decode(Dev{ .ctx = ctx, .bufs = scratch }, dec, gpa, z, zh, zw);
 }
 
-/// The `taehv_dev` adapter.
+/// `taesd_dev.decode` on this backend, into a `taesd_act` scratch. Caller frees.
+pub fn decodeTaesd(dec: *const taesd.Decoder, ctx: *Context, scratch: *Scratch, gpa: std.mem.Allocator, z: []const f32, zh: usize, zw: usize) ![]u8 {
+    std.debug.assert(scratch.act == taesd_act);
+    return taesd_dev.decode(Dev{ .ctx = ctx, .bufs = scratch }, dec, gpa, z, zh, zw);
+}
+
+/// The `taehv_dev` and `taesd_dev` adapter.
 const Dev = struct {
     ctx: *Context,
-    bufs: *Bufs,
+    bufs: *Scratch,
 
-    pub fn upload(d: Dev, b: *DeviceBuffer, data: []const f32) !void {
-        try d.ctx.ensureDeviceBuffer(b, data.len * 4);
-        try d.ctx.tensorUpload(b.*, std.mem.sliceAsBytes(data));
+    /// Sizes `x`, `t` and `u` for `elems` activations, so no conv regrows one mid-batch.
+    pub fn reserve(d: Dev, elems: usize) !void {
+        inline for (.{ "x", "t", "u" }) |f| try d.ctx.ensureDeviceBuffer(&@field(d.bufs, f), elems * d.bufs.act.bytes());
     }
 
-    pub fn download(d: Dev, b: DeviceBuffer, dst: []f32) !void {
-        try d.ctx.tensorDownload(b, std.mem.sliceAsBytes(dst));
+    /// `data` into `b` at the activation width.
+    pub fn upload(d: Dev, b: *DeviceBuffer, data: []const f32) !void {
+        try d.ctx.ensureDeviceBuffer(&d.bufs.stage, data.len * 4);
+        try d.ctx.tensorUpload(d.bufs.stage, std.mem.sliceAsBytes(data));
+        try d.ctx.ensureDeviceBuffer(b, data.len * b.dt.bytes());
+        try d.ctx.opElt(gpu_context.eltCopy(.f32, b.dt), d.bufs.stage, b.*, null, null, .{ .u0 = @intCast(data.len) }, data.len, 1, 1);
+    }
+
+    /// `n` f32 [0,1] values of `src` as RGB8 bytes into `rgb`, in the batch.
+    pub fn packRgb8(d: Dev, src: DeviceBuffer, n: usize) !void {
+        try d.ctx.ensureDeviceBuffer(&d.bufs.rgb, (n + 3) / 4 * 4);
+        try d.ctx.opElt(.rgb8_pack, src, null, null, d.bufs.rgb, .{ .u0 = @intCast((n + 3) / 4), .u1 = @intCast(n) }, (n + 3) / 4, 1, 1);
+    }
+
+    /// The `n` bytes `packRgb8` wrote. Caller frees.
+    pub fn downloadRgb8(d: Dev, gpa: std.mem.Allocator, n: usize) ![]u8 {
+        const rgb = try gpa.alloc(u8, n);
+        errdefer gpa.free(rgb);
+        try d.ctx.tensorDownload(d.bufs.rgb, rgb);
+        return rgb;
     }
 
     pub fn beginBatch(d: Dev) !void {
@@ -61,25 +104,17 @@ const Dev = struct {
         if (d.ctx.batching) d.ctx.endBatch() catch {};
     }
 
-    pub fn conv(d: Dev, src: *const DeviceBuffer, dst: *DeviceBuffer, h: usize, w: usize, cv: wan_vae.Conv2d, up: bool) !void {
-        try convAt(d.ctx, d.bufs, src, dst, h, w, cv, up);
-    }
-
-    pub fn relu(d: Dev, x: DeviceBuffer, n: usize) !void {
-        try d.ctx.opElt(.relu, x, null, null, null, .{ .u0 = @intCast(n) }, n, 1, 1);
-    }
-
-    pub fn addRelu(d: Dev, x: DeviceBuffer, y: DeviceBuffer, n: usize) !void {
-        try d.ctx.opElt(.add_relu, x, y, null, null, .{ .u0 = @intCast(n) }, n, 1, 1);
+    pub fn conv(d: Dev, src: *const DeviceBuffer, dst: *DeviceBuffer, h: usize, w: usize, cv: wan_vae.Conv2d, up: bool, epi: conv_gpu.Epilogue) !void {
+        try convAt(d.ctx, d.bufs, src, dst, h, w, cv, up, epi);
     }
 };
 
 /// 3x3 (optionally with a fused nearest-2x upsample) or 1x1 conv, through the shared
-/// conv (`conv_gpu.conv2d`).
-fn convAt(ctx: *Context, bufs: *Bufs, src: *const DeviceBuffer, dst: *DeviceBuffer, h: usize, w: usize, cv: wan_vae.Conv2d, up: bool) !void {
+/// conv (`conv_gpu.conv2dEpi`).
+fn convAt(ctx: *Context, bufs: *Scratch, src: *const DeviceBuffer, dst: *DeviceBuffer, h: usize, w: usize, cv: wan_vae.Conv2d, up: bool, epi: conv_gpu.Epilogue) !void {
     const n_out = if (up) 4 * h * w else h * w;
-    try ctx.ensureDeviceBuffer(dst, n_out * cv.co * 4);
-    try conv_gpu.conv2d(ctx, &bufs.patch, dst, src, h, w, cv.asOps(), if (up) .upsample2x else .stride1, null, null, 1.0);
+    try ctx.ensureDeviceBuffer(dst, n_out * cv.co * dst.dt.bytes());
+    try conv_gpu.conv2dEpi(ctx, &bufs.patch, dst, src, h, w, cv.asOps(), if (up) .upsample2x else .stride1, null, 1.0, epi);
 }
 
 // --- tests -----------------------------------------------------------------
@@ -106,7 +141,9 @@ test "gpu taehv decode matches cpu reference" {
 
     const want = try dec.decode(io, gpa, z, zh, zw);
     defer gpa.free(want);
-    const got = try decode(&dec, ctx, gpa, z, zh, zw);
+    var scratch: Scratch = .init(taehv_act);
+    defer scratch.deinit(ctx);
+    const got = try decode(&dec, ctx, &scratch, gpa, z, zh, zw);
     defer gpa.free(got);
 
     try std.testing.expectEqual(want.len, got.len);
@@ -142,12 +179,12 @@ test "gpu single coop conv float parity" {
     for (in) |*x| x.* = rand.floatNorm(f32);
     const cv: wan_vae.Conv2d = .{ .w = .{ .krsc = wd }, .b = bd, .co = co, .ci = ci, .k = 3 };
 
-    var bufs: Bufs = .{};
+    var bufs: Scratch = .init(.f32);
     defer bufs.deinit(ctx);
     try ctx.ensureDeviceBuffer(&bufs.x, in.len * 4);
     try ctx.tensorUpload(bufs.x, std.mem.sliceAsBytes(in));
     try ctx.beginBatch();
-    try convAt(ctx, &bufs, &bufs.x, &bufs.t, h, w, cv, false);
+    try convAt(ctx, &bufs, &bufs.x, &bufs.t, h, w, cv, false, .{});
     try ctx.endBatch();
     const got = try gpa.alloc(f32, h * w * co);
     defer gpa.free(got);

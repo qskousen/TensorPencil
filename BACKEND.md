@@ -61,6 +61,10 @@ Legend: ✅ full · ⚠️ works but slow / limited · ❌ unsupported · — no
 | **LLM vision (ViT/mmproj)** | ✅ | ✅ | ✅ | ✅ |
 | **GPU init failure** | — | → CPU fallback | → CPU fallback | → CPU fallback |
 
+Checkpoint containers, all host-side and opened by magic (`core/container.zig`): safetensors
+(single, split, or a diffusers folder), GGUF, and PyTorch zips (`.pth` / `.pt`, `core/pth.zig`:
+the pickle is interpreted for a state dict, never run). A catalog scan skips `.ckpt`.
+
 ¹ A block-quant token embedding is host-gathered. The `Context.dequantOnly` formats have no
 transposed GEMV and prefill through the dequant GEMM: q4_0 / iq4_xs / q1_0 / q2_0 decode through
 the cooperative subgroup GEMV, q2_k / q3_k / iq2_xxs / iq2_xs / iq3_xxs / iq3_s through the dual
@@ -115,6 +119,7 @@ LDM UNets over CLIP-L (SD1.5) or CLIP-L + CLIP-G (SDXL), AutoencoderKL VAE.
 | **CLIP-L / CLIP-G** | ✅ ref | ✅ dense; integer weights on host | ✅ | ✅ | `clip_text{,_gpu,_cuda}.zig`. Every packed format loads through `quant_weight.load`. On CUDA every linear goes through `lin_cuda` (`clip_text_cuda.planFor`, `Plan.dense = .f16`; integer weights W8A8 under `auto`, weight-only at an explicit `--te-act`) |
 | **UNet** (LDM `UNetModel`) | ✅ ref | ✅ | ✅ | ✅ | `sd_unet{,_gpu,_cuda}.zig`. On CUDA every linear goes through `lin_cuda` (`Plan.dense = .f16`), so int8 convrot and GGUF block quants run. Convs stay in checkpoint order and dtype; see "Convolution weights" |
 | **VAE decode** (AutoencoderKL) | ✅ | ✅ | ✅ | ✅ | `sd_vae{,_gpu,_cuda}.zig` |
+| **TAESD preview** (`taesd_decoder` / `taesdxl_decoder`) | ✅ | ✅ | ✅ | ✅ | `taesd{,_dev}.zig` over the TAEHV adapters (`taehv_{gpu,cuda}.decodeTaesd`), f16 activations, the relus and residuals in the implicit-GEMM conv's epilogue. Whole latent, then the image shrunk. Gate: `taesd-test` |
 | **LoRA sidecar** (LoRA, LoCon, Tucker, LoHa, LoKr, DoRA, diffs; UNet and both towers) | ✅ | ✅ (`lora_gpu`) | ✅ | ✅ | §2J. |
 
 **UNet activation storage** (`sd_unet_cuda.streamDt`, `sd_unet_gpu.streamDt` → `Workspace.act`):
@@ -172,7 +177,7 @@ gather an f32 patch and run an f32 plan through `lin_cuda` / `lin_gpu`.
   Vulkan (`MageVae.repackConvs`). A CPU-tiled VAE decode uses a decode-scoped f32 copy.
 - ⚠️ A `conv1d` whose `dst` aliases `src` must fit one band; it refuses to split.
 
-Gates: `sd-cuda-test`; `lin-cuda-test` (the conv resolver through `conv_cuda.conv2d`, f32/f16/bf16/flat-block q4_k, both orders, both arms; `store f16` / `store bf16` arms); `lin-vk-test`; `lora-cuda-test`; `cuda-vae-test`; `velocity-diff <ckpt>`.
+Gates: `sd-cuda-test`; `lin-cuda-test` (the conv resolver through `conv_cuda.conv2d`, f32/f16/bf16/flat-block q4_k, both orders, both arms; `store f16` / `store bf16` arms); `lin-vk-test`; `lora-cuda-test`; `velocity-diff <ckpt>`.
 
 ### 2C. Z-Image ("zit", `NextDiT`)
 
@@ -184,6 +189,7 @@ NextDiT over a Qwen3-4B penultimate-layer conditioning, Flux AutoencoderKL.
 | **DiT** (30 blocks + 2+2 refiners) | ✅ bf16/f16/f32/fp8/GGUF | ✅ + nvfp4 | ✅ | ✅ | `zimage{,_gpu,_cuda}.zig` |
 | **VAE decode** (`AutoencoderKL`, 16-ch) | ✅ | ✅ | ✅ | ✅ | `sd_vae{,_gpu,_cuda}.zig` (`sd_vae.flux`) |
 | **latent2rgb preview** | ✅ | ✅ | ✅ | ✅ | `zimage.latentPreviewInto` (Flux factors + bias) |
+| **TAESD preview** (`taef1_decoder`) | ✅ | ✅ | ✅ | ✅ | as SD's. `taef2_decoder` (Flux 2) is refused: no device GroupNorm in the adapters |
 | **LoRA sidecar** | ✅ | ✅ (`lora_gpu`) | ✅ | ✅ | §2J; split `to_q/to_k/to_v` keys land on the fused `qkv` (`zimage.lora_keys`). |
 
 - **DiT activation default is f32** (`zimage_dev.streamDtFor`); explicit f16 and bf16 work. At f16
@@ -779,10 +785,13 @@ Gates: `zig build test` (SenseNova's layout offsets pinned against
 | SwiGLU / silu-mul | ✅ | `silu_mul{,16,_h16}` (dual) | ↤, and inside the int8 activation prep (`lin_cuda.linearSiluMul`) when nothing else reads the product | ↤ | f32/f16/bf16 |
 | sigmoid-gated add | ✅ | `sigmoid_mul` (dual) | ↤ | ↤ | f32 |
 | gated residual add | ✅ | `gated_add{,16}` (dual) | ↤ | ↤ | f32/f16 |
-| relu / add_relu | ✅ | `relu` / `add_relu` | `relu` / `add`+`relu` | ↤ | f32 |
+| relu / add_relu | ✅ | `relu` / `add_relu` | ↤ | ↤ | f32/f16/bf16 |
 | GroupNorm (Welford) | ✅ | `gn_stats`/`gn_combine`/`gn_apply` | ↤ same names | ↤ | f32/h16 |
 | im2col | ✅ | `im2col`, `im2col_sd` | ↤ | ↤ | f32/h16 |
 | 3x3 patch into 16-bit operand | | `im2col_h16`/`im2col_bf16` (`opConvCoop`) | `opConvGemm16` | ↤ | f16/bf16 |
+| 3x3 conv as an implicit GEMM (no patch; stride 1, 2 and the fused upsample) | | `coopmat.ConvGemm` (`opConvCoopFused`): whole 128-row tiles, bias and relu in the epilogue, the rest of the rows through `opConvCoop` | `hconv_pipe`/`bconv_pipe` (`opConvPipe`): bias, residual and relu in the epilogue | ↤ | a 16-bit source at the operand type, `ci % 32 == 0`, `co % 64 == 0`; out at it or f32 |
+| 3x3 conv with `co <= 4` | | `conv3_narrow` (dual) | ↤ | ↤ | any source, f32 repacked weight |
+| f32 [0,1] to RGB8 bytes | ✅ | `rgb8_pack` (dual) | ↤ | ↤ | the approx VAEs' last step |
 | nearest-2× upsample | explicit | fused into im2col | fused into im2col | ↤ | — |
 | convrot (Hadamard un-rotate) | `ops/convrot.zig` | `rotate`/`rotate_fwht` | `buildPrep` | ↤ | int8/int4, group 256 |
 | 4-bit decode | `ops/{w4a8,nvfp4,svdq}.zig` | `w4a8_decode_t`/`nvfp4_decode_t`/`i4_decode_t`/`svdq_decode_t`/`svdq_unpack*` | `w4a8_decode`/`nvfp4_decode` PTX, `svdq_decode`/`svdq_unpack*`/`i4_decode`/`nvfp4_e4m3`/`nvfp4_scale_words` dual | ↤ | per GEMM into scratch |

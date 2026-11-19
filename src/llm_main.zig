@@ -562,7 +562,7 @@ fn runQwen3(
             error.MissingTokenizer => try TensorPencil.tokenizer.Tokenizer.init(arena),
             else => return err,
         },
-        .safetensors, .sharded => try TensorPencil.tokenizer.Tokenizer.init(arena),
+        .safetensors, .sharded, .pth => try TensorPencil.tokenizer.Tokenizer.init(arena),
     };
     defer tok.deinit();
     llm.chat.applyTokenizer(&tok);
@@ -1760,7 +1760,7 @@ fn runQwen35(
     const qwen35 = TensorPencil.models.qwen35;
     var lm = switch (file.*) {
         .gguf => |*g| try qwen35.Model.load(arena, g),
-        .safetensors, .sharded => try qwen35.Model.loadHf(arena, file.store()),
+        .safetensors, .sharded, .pth => try qwen35.Model.loadHf(arena, file.store()),
     };
     defer lm.deinit();
     var tok = try llm.model_file.tokenizer(arena, file);

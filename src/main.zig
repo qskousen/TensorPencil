@@ -729,6 +729,13 @@ fn runCommand(arena: std.mem.Allocator, io: Io, args: []const [:0]const u8, gpa:
         try gemma4VitTest(arena, io, stdout, if (args.len >= 3) args[2] else "/mnt/watch/models/llm/mmproj-gemma-4-12b-it-qat-q4_0.gguf");
     } else if (args.len >= 2 and std.mem.eql(u8, args[1], "vit35-test")) {
         try vit35Test(arena, io, stdout, if (args.len >= 3) args[2] else "/mnt/watch/models/llm/llmfan46/Qwen3.6-27B-uncensored-heretic-v2-GGUF/mmproj-Qwen3.6-27B-BF16.gguf");
+    } else if (args.len >= 2 and std.mem.eql(u8, args[1], "taesd-test")) {
+        const dflt = [_][]const u8{
+            TensorPencil.model_root ++ "/vae_approx/taesd_decoder.pth",
+            TensorPencil.model_root ++ "/vae_approx/taesdxl_decoder.pth",
+            TensorPencil.model_root ++ "/vae_approx/taef1_decoder.pth",
+        };
+        try taesdTest(arena, io, stdout, if (args.len >= 3) args[2..] else &dflt);
     } else if (args.len >= 2 and std.mem.eql(u8, args[1], "taehv-test")) {
         try taehvTest(arena, io, stdout, if (args.len >= 3) args[2] else TensorPencil.model_root ++ "/vae_approx/taew2_1.safetensors");
     } else if (args.len >= 2 and std.mem.eql(u8, args[1], "wan-vae-test")) {
@@ -1278,6 +1285,7 @@ fn runCommand(arena: std.mem.Allocator, io: Io, args: []const [:0]const u8, gpa:
             \\  TensorPencil vit35-test [<mmproj gguf>]
             \\        the Qwen3.5/3.6 vision tower the same way, with a hash per arm
             \\  TensorPencil taehv-test [<taew2_1>]
+            \\  TensorPencil taesd-test [<taesd_decoder.pth>...]
             \\        the live-preview decoder on every GPU arm against the CPU one,
             \\        with a hash per arm for comparing two builds
             \\  TensorPencil mageflow-bench [<mage ckpt>] [--backend cuda|zig-cuda|vulkan]
@@ -8418,7 +8426,7 @@ fn taehvTest(arena: std.mem.Allocator, io: Io, stdout: *Io.Writer, path: []const
     };
     var st = try TensorPencil.SafeTensors.open(arena, io, path);
     defer st.deinit();
-    var dec = try taehv.Decoder.load(arena, &st);
+    var dec = try taehv.Decoder.load(arena, .{ .safetensors = &st });
     defer dec.deinit();
 
     const zh = 24;
@@ -8446,15 +8454,91 @@ fn taehvTest(arena: std.mem.Allocator, io: Io, stdout: *Io.Writer, path: []const
             continue;
         };
         defer be.deinit();
-        const got = try TensorPencil.models.taehv_cuda.decode(&dec, be, arena, z, zh, zw);
+        var cu_scratch: TensorPencil.models.taehv_cuda.Scratch = .init(TensorPencil.models.taehv_cuda.taehv_act);
+        defer cu_scratch.deinit(be);
+        const got = try TensorPencil.models.taehv_cuda.decode(&dec, be, &cu_scratch, arena, z, zh, zw);
         try report(stdout, if (libs) "cuda" else "zig-cuda", want, got, &bad);
     }
     if (TensorPencil.gpu.Context.init(arena, io)) |ctx| {
         defer ctx.deinit();
-        const got = try TensorPencil.models.taehv_gpu.decode(&dec, ctx, arena, z, zh, zw);
+        var vk_scratch: TensorPencil.models.taehv_gpu.Scratch = .init(TensorPencil.models.taehv_gpu.taehv_act);
+        defer vk_scratch.deinit(ctx);
+        const got = try TensorPencil.models.taehv_gpu.decode(&dec, ctx, &vk_scratch, arena, z, zh, zw);
         try report(stdout, "vulkan", want, got, &bad);
     } else |err| try stdout.print("vulkan: unavailable ({t})\n", .{err});
     try stdout.flush();
+    if (bad) std.process.exit(1);
+}
+
+/// `taehvTest` for each TAESD decoder in `paths`, plus each GPU arm's best of three
+/// at a 128x128 latent (a 1024x1024 preview), the size a full-latent preview decodes.
+fn taesdTest(arena: std.mem.Allocator, io: Io, stdout: *Io.Writer, paths: []const []const u8) !void {
+    const taesd = TensorPencil.models.taesd;
+    const cuda = TensorPencil.gpu.cuda;
+    var bad = false;
+    for (paths) |path| {
+        var c = TensorPencil.pipeline.Container.open(arena, io, path) catch |err| {
+            try stdout.print("{s}: cannot open ({t})\n", .{ path, err });
+            bad = true;
+            continue;
+        };
+        defer c.deinit();
+        var dec = try taesd.Decoder.load(arena, c.store());
+        defer dec.deinit();
+        // No stage is a whole number of 128-row tiles, so each GPU arm runs its
+        // partial-tile path.
+        const zh = 13;
+        const zw = 17;
+        var prng = std.Random.DefaultPrng.init(7);
+        const z = try arena.alloc(f32, dec.latent_channels * zh * zw);
+        for (z) |*v| v.* = prng.random().floatNorm(f32);
+        const big = try arena.alloc(f32, dec.latent_channels * 128 * 128);
+        for (big) |*v| v.* = prng.random().floatNorm(f32);
+        const want = try dec.decode(io, arena, z, zh, zw);
+        try stdout.print("{s} ({d} channels)\n  cpu       fnv {x:0>16}\n", .{ std.fs.path.basename(path), dec.latent_channels, std.hash.Fnv1a_64.hash(want) });
+
+        const report = struct {
+            fn f(out: *Io.Writer, name: []const u8, ref: []const u8, got: []const u8, fail: *bool) !void {
+                var worst: u32 = 0;
+                for (ref, got) |e, a| worst = @max(worst, @abs(@as(i32, e) - @as(i32, a)));
+                try out.print("  {s:<9} max_u8_diff {d}  fnv {x:0>16}\n", .{ name, worst, std.hash.Fnv1a_64.hash(got) });
+                if (worst > 3) fail.* = true;
+            }
+        }.f;
+        for ([_]bool{ false, true }) |libs| {
+            var be = (if (libs) cuda.Backend.initLibs(arena) else cuda.Backend.init(arena)) catch |err| {
+                try stdout.print("  {s}: unavailable ({t})\n", .{ if (libs) "cuda" else "zig-cuda", err });
+                continue;
+            };
+            defer be.deinit();
+            var cu_scratch: TensorPencil.models.taehv_cuda.Scratch = .init(TensorPencil.models.taehv_cuda.taesd_act);
+            defer cu_scratch.deinit(be);
+            const got = try TensorPencil.models.taehv_cuda.decodeTaesd(&dec, be, &cu_scratch, arena, z, zh, zw);
+            try report(stdout, if (libs) "cuda" else "zig-cuda", want, got, &bad);
+            var best: i96 = std.math.maxInt(i96);
+            for (0..3) |_| {
+                const t0 = std.Io.Clock.awake.now(io).nanoseconds;
+                arena.free(try TensorPencil.models.taehv_cuda.decodeTaesd(&dec, be, &cu_scratch, arena, big, 128, 128));
+                best = @min(best, std.Io.Clock.awake.now(io).nanoseconds - t0);
+            }
+            try stdout.print("            128x128 latent {d:.1} ms\n", .{@as(f64, @floatFromInt(best)) / 1e6});
+        }
+        if (TensorPencil.gpu.Context.init(arena, io)) |ctx| {
+            defer ctx.deinit();
+            var vk_scratch: TensorPencil.models.taehv_gpu.Scratch = .init(TensorPencil.models.taehv_gpu.taesd_act);
+            defer vk_scratch.deinit(ctx);
+            const got = try TensorPencil.models.taehv_gpu.decodeTaesd(&dec, ctx, &vk_scratch, arena, z, zh, zw);
+            try report(stdout, "vulkan", want, got, &bad);
+            var best: i96 = std.math.maxInt(i96);
+            for (0..3) |_| {
+                const t0 = std.Io.Clock.awake.now(io).nanoseconds;
+                arena.free(try TensorPencil.models.taehv_gpu.decodeTaesd(&dec, ctx, &vk_scratch, arena, big, 128, 128));
+                best = @min(best, std.Io.Clock.awake.now(io).nanoseconds - t0);
+            }
+            try stdout.print("            128x128 latent {d:.1} ms\n", .{@as(f64, @floatFromInt(best)) / 1e6});
+        } else |err| try stdout.print("  vulkan: unavailable ({t})\n", .{err});
+        try stdout.flush();
+    }
     if (bad) std.process.exit(1);
 }
 
@@ -9148,10 +9232,10 @@ fn dumpCoopSpv(arena: std.mem.Allocator, io: Io, stdout: *Io.Writer, dir: []cons
     }
     const Shader = struct { name: []const u8, code: []align(4) const u8 };
     const shaders = [_]Shader{
-        .{ .name = "coop", .code = try cm.buildGemmShared(arena, false, cm.coop_warps8, cm.coop_acc_h16, false, false, frag, frag, 64, 64) },
-        .{ .name = "coop_f16w", .code = try cm.buildGemmShared(arena, true, false, false, false, false, frag, frag, tile, tile) },
-        .{ .name = "coop_c16", .code = try cm.buildGemmShared(arena, false, cm.coop_warps8, true, true, false, frag, frag, 64, 64) },
-        .{ .name = "coop_bf16w", .code = try cm.buildGemmShared(arena, true, false, false, false, true, frag, frag, tile, tile) },
+        .{ .name = "coop", .code = try cm.buildGemmShared(arena, false, cm.coop_warps8, cm.coop_acc_h16, false, false, frag, frag, 64, 64, null) },
+        .{ .name = "coop_f16w", .code = try cm.buildGemmShared(arena, true, false, false, false, false, frag, frag, tile, tile, null) },
+        .{ .name = "coop_c16", .code = try cm.buildGemmShared(arena, false, cm.coop_warps8, true, true, false, frag, frag, 64, 64, null) },
+        .{ .name = "coop_bf16w", .code = try cm.buildGemmShared(arena, true, false, false, false, true, frag, frag, tile, tile, null) },
         .{ .name = "coop_i8", .code = try cm.buildGemmI8(arena, cm.i8_mt, cm.i8_nt) },
         .{ .name = "scores", .code = try cm.buildGemmScores(arena, 128, cm.scores_stage_k) },
         .{ .name = "attn_out", .code = try cm.buildGemmAttnOut(arena) },

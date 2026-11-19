@@ -928,7 +928,7 @@ test "workgroupBytes matches what the validation layer counts, per entry point" 
     const gpa = std.testing.allocator;
     const coopmat = @import("coopmat.zig");
     // The Khronos validation layer reported 49152 B for this module on a 16x16 device.
-    const coop = try coopmat.buildGemmShared(gpa, false, coopmat.coop_warps8, coopmat.coop_acc_h16, false, false, 16, 16, 64, 64);
+    const coop = try coopmat.buildGemmShared(gpa, false, coopmat.coop_warps8, coopmat.coop_acc_h16, false, false, 16, 16, 64, 64, null);
     defer gpa.free(coop);
     try std.testing.expectEqual(@as(u64, 49152), try workgroupBytes(gpa, coop));
     // A module of many kernels is charged its largest one, not their sum.
@@ -966,7 +966,7 @@ test "the weight-only pack tile woPackRows picks fits the shared memory it was p
 test "withFloatModes marks every entry point of an f16 module and leaves others alone" {
     const gpa = std.testing.allocator;
     const coopmat = @import("coopmat.zig");
-    const coop = try coopmat.buildGemmShared(gpa, true, false, false, false, false, 16, 16, 32, 32);
+    const coop = try coopmat.buildGemmShared(gpa, true, false, false, false, false, 16, 16, 32, 32, null);
     defer gpa.free(coop);
     const rte = try withFloatModes(gpa, coop, .{ .rte16 = true, .denorm16 = true });
     defer gpa.free(rte);
@@ -1019,7 +1019,7 @@ test "largestArrayBytes sees a 4 GiB buffer array that a runtime array avoids" {
     const gpa = std.testing.allocator;
     const coopmat = @import("coopmat.zig");
     // Every hand-written kernel declares its buffers runtime-sized.
-    const gemm = try coopmat.buildGemmShared(gpa, true, false, false, false, false, 16, 16, 32, 32);
+    const gemm = try coopmat.buildGemmShared(gpa, true, false, false, false, false, 16, 16, 32, 32, null);
     defer gpa.free(gemm);
     try std.testing.expect(try largestArrayBytes(gpa, gemm) < 1 << 32);
     // The fixed form this replaced: 2^28 uvec4 is exactly 2^32 bytes.

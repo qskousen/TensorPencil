@@ -287,16 +287,30 @@ fn encoderConfig(fam: Family) ?tp.models.qwen3.Config {
 }
 
 /// The tensor that says a file is the TAEHV (`taew2_1`) approx-VAE the preview
-/// ladder can load, and the families whose latent it decodes. Mirrors the
-/// `taehv_ok` test in the pipeline: a 16-channel Wan latent, which Krea2 and
-/// Anima share and Z-Image, a Flux latent of the same width, does not.
+/// ladder can load: a 16-channel Wan latent, which Krea2 and Anima share and
+/// Z-Image, a Flux latent of the same width, does not.
 pub const taehv_probe = "decoder.1.weight";
 
-pub fn previewFits(store: tp.weights.WeightStore, fam: Family) bool {
-    const v = store.get(taehv_probe) orelse return false;
-    const dims = v.info.shape.slice();
-    if (!(dims.len == 4 and dims[1] == tp.models.taehv.latent_channels)) return false;
-    return fam == .krea2 or fam == .anima;
+/// Whether the approx VAE in `store`, named `name`, decodes `fam`'s latent: TAEHV
+/// for the Wan families, TAESD for the rest. Two TAESD files of one shape can be
+/// trained on different latent scalings (`taesd_decoder` SD1.5 and
+/// `taesdxl_decoder` SDXL, `taef1_decoder` Flux and `taesd3_decoder` SD3), and the
+/// wrong one decodes plausible colours, so TAESD files go by ComfyUI's name prefix
+/// (`latent_format.taesd_decoder_name`) after their width.
+pub fn previewFits(store: tp.weights.WeightStore, fam: Family, name: []const u8) bool {
+    if (store.get(taehv_probe)) |v| {
+        const dims = v.info.shape.slice();
+        if (!(dims.len == 4 and dims[1] == tp.models.taehv.latent_channels)) return false;
+        return fam == .krea2 or fam == .anima;
+    }
+    const lc = tp.models.taesd.latentChannels(store) orelse return false;
+    const want: struct { []const u8, usize } = switch (fam) {
+        .sd15 => .{ "taesd_decoder", 4 },
+        .sdxl => .{ "taesdxl_decoder", 4 },
+        .zimage => .{ "taef1_decoder", 16 },
+        else => return false,
+    };
+    return lc == want[1] and std.mem.startsWith(u8, name, want[0]);
 }
 
 /// A fingerprint of the rules above, for a cache that stores what a file was

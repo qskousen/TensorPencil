@@ -586,6 +586,8 @@ pub const Backend = struct {
 
     // cached PTX modules / functions.
     prep_mods: std.AutoHashMapUnmanaged(usize, cu.CUfunction) = .empty, // keyed by cols
+    /// `kernels.buildConvPipe` per (operand, output) dtype pair, built on first use.
+    conv_pipe_fns: std.AutoHashMapUnmanaged(usize, cu.CUfunction) = .empty,
     prep_owned: std.ArrayList(ctxmod.Module) = .empty,
     /// The hand-PTX GEMMs with the rescale fused, per `kernels.IgemmKind` and output dtype.
     fused_mods: [n_igemm_kinds]std.EnumArray(Dt, ?ctxmod.Module) = @splat(.initFill(null)),
@@ -891,6 +893,7 @@ pub const Backend = struct {
         self.weights.deinit(self.gpa);
         self.weight_aliases.deinit(self.gpa);
         self.prep_mods.deinit(self.gpa);
+        self.conv_pipe_fns.deinit(self.gpa);
         for (self.prep_owned.items) |m| m.unload(self.ctx);
         self.prep_owned.deinit(self.gpa);
         self.bq_prep_mods.deinit(self.gpa);
@@ -2299,7 +2302,6 @@ pub const Backend = struct {
         return self.cachedWeightAt(@intFromPtr(bytes.ptr), bytes);
     }
 
-
     fn cachedWeightAt(self: *Backend, key: usize, bytes: []const u8) Error!DeviceBuffer {
         self.use_counter += 1;
         if (self.aliasWeight(key)) |db| return db;
@@ -2471,12 +2473,7 @@ pub const Backend = struct {
         const ptx = kernels.buildIgemmPipe(self.gpa, 64, true, kind, true, out) catch return error.OutOfMemory;
         defer self.gpa.free(ptx);
         var mod = self.ctx.loadModule(ptx) catch return error.CudaError;
-        const name = switch (kind) {
-            .s8 => "igemm_pipe_fused",
-            .s4 => "i4gemm_pipe_fused",
-            .e4m3 => "f8gemm_pipe_fused",
-            .nvf4 => "f4gemm_pipe_fused",
-        };
+        const name = kind.entry(true, false);
         const f = mod.getFunction(self.ctx, name) catch return error.CudaError;
         self.fused_mods[slot].set(out, mod);
         self.fused_fns[slot].set(out, f);
@@ -4459,6 +4456,95 @@ pub const Backend = struct {
             break :blk self.conv_w16;
         };
         try self.hgemmInto(dst, dst_off_elems, self.conv_a16, wt, m, m_pad, co, co_pad, k_pad, bias, act_div, op);
+    }
+
+    /// The tile `opConvPipe` runs: a 64-wide `co` tile, so the narrow decoders' 64-channel
+    /// convolutions waste none of it.
+    pub const conv_pipe_tile: kernels.IgemmTile = .{ .bm = 128, .bn = 64, .stages = 3 };
+
+    /// Whether `opConvPipe` takes a 3x3 convolution: a 16-bit source at the operand width,
+    /// whole 32-channel slabs, and whole `co` tiles.
+    pub fn convPipeFits(src: DeviceBuffer, op: Dt, ci: usize, co: usize) bool {
+        return src.dt == op and ci % 32 == 0 and co % conv_pipe_tile.bn == 0;
+    }
+
+    fn convPipeFn(self: *Backend, op: Dt, out: Dt) Error!cu.CUfunction {
+        const key = @as(usize, @intFromEnum(op)) * 8 + @intFromEnum(out);
+        if (self.conv_pipe_fns.get(key)) |f| return f;
+        const kind: kernels.IgemmKind = if (op == .bf16) .bf16 else .f16;
+        const ptx = kernels.buildConvPipe(self.gpa, kind, out, conv_pipe_tile) catch return error.OutOfMemory;
+        defer self.gpa.free(ptx);
+        var mod = self.ctx.loadModule(ptx) catch return error.CudaError;
+        const f = mod.getFunction(self.ctx, kind.entry(true, true)) catch return error.CudaError;
+        self.prep_owned.append(self.gpa, mod) catch return error.OutOfMemory;
+        self.conv_pipe_fns.put(self.gpa, key, f) catch return error.OutOfMemory;
+        self.logOccupancy(kind.entry(true, true), f, conv_pipe_tile.threads());
+        return f;
+    }
+
+    /// `m` output positions of a 3x3 convolution from `taps.first`, as an implicit GEMM
+    /// (`kernels.buildConvPipe`): `dst[p][co]` (from element `dst_off_elems`) =
+    /// conv(src) + bias, plus `res` at the same offset when set, then relu when `relu`. `w16` is the `[co][3][3][ci]` weight at `op`. Callers check
+    /// `convPipeFits`; `m` must stay under the grid's 65535 row tiles.
+    pub fn opConvPipe(self: *Backend, dst: DeviceBuffer, dst_off_elems: usize, src: DeviceBuffer, m: usize, w16: DeviceBuffer, co: usize, taps: dual_table.ConvTaps, bias: []const f32, op: Dt, res: ?DeviceBuffer, relu: bool) Error!void {
+        std.debug.assert(convPipeFits(src, op, taps.ci, co) and w16.dt == op);
+        std.debug.assert(res == null or res.?.dt == dst.dt);
+        const t = conv_pipe_tile;
+        const tiles_m = (m + t.bm - 1) / t.bm;
+        std.debug.assert(tiles_m <= 65535);
+        self.hold(w16);
+        defer self.unhold();
+        self.ptic();
+        defer self.ptoc(.matmul);
+        const f = try self.convPipeFn(op, dst.dt);
+        const b_db = try self.cachedWeight(std.mem.sliceAsBytes(bias));
+        const off = dst_off_elems * dst.dt.bytes();
+        const up = taps.mode == 1;
+        var pa = src.ptr();
+        var pb = w16.ptr();
+        var pc = dst.viewBytes(off).ptr();
+        var pn: u32 = @intCast(co);
+        var pk: u32 = @intCast(9 * taps.ci);
+        var pnull: u64 = 0;
+        var pbias = b_db.ptr();
+        var pm: u32 = @intCast(m);
+        var pwsc: f32 = 1.0;
+        var pfirst: u32 = @intCast(taps.first);
+        var poutw: u32 = @intCast(taps.out_w);
+        var pstride: u32 = if (taps.mode == 2) 2 else 1;
+        var pup: u32 = @intFromBool(up);
+        var pgh: u32 = @intCast(taps.extent_h);
+        var pgw: u32 = @intCast(if (up) taps.out_w else taps.src_w);
+        var psrcw: u32 = @intCast(taps.src_w);
+        var pci: u32 = @intCast(taps.ci);
+        var pres: u64 = if (res) |r| r.viewBytes(off).ptr() else 0;
+        var prelu: u32 = @intFromBool(relu);
+        var pg = [_]?*anyopaque{
+            @ptrCast(&pa),     @ptrCast(&pb),      @ptrCast(&pc),    @ptrCast(&pn),   @ptrCast(&pk),
+            @ptrCast(&pnull),  @ptrCast(&pnull),   @ptrCast(&pbias), @ptrCast(&pm),   @ptrCast(&pwsc),
+            @ptrCast(&pc),     @ptrCast(&pc),      @ptrCast(&pn),    @ptrCast(&pfirst), @ptrCast(&poutw),
+            @ptrCast(&pstride), @ptrCast(&pup),    @ptrCast(&pgh),   @ptrCast(&pgw),  @ptrCast(&psrcw),
+            @ptrCast(&pci),    @ptrCast(&pres),    @ptrCast(&prelu),
+        };
+        self.ctx.launch(f, .{ @intCast(co / t.bn), @intCast(tiles_m), 1 }, .{ @intCast(t.threads()), 1, 1 }, 0, &pg) catch return error.CudaError;
+    }
+
+    /// `m` output positions of a 3x3 convolution from `taps.first` with at most
+    /// `dual_table.conv3_narrow_max_co` outputs, one thread per position
+    /// (`conv3_narrow`). `w` is the f32 `[co][3][3][ci]` weight.
+    pub fn opConv3Narrow(self: *Backend, dst: DeviceBuffer, src: DeviceBuffer, m: usize, w: DeviceBuffer, bias: []const f32, co: usize, taps: dual_table.ConvTaps) Error!void {
+        std.debug.assert(co <= dual_table.conv3_narrow_max_co and taps.fits(8));
+        self.hold(w);
+        defer self.unhold();
+        self.ptic();
+        defer self.ptoc(.matmul);
+        const b_db = try self.cachedWeight(std.mem.sliceAsBytes(bias));
+        const u = [7]u32{ @intCast(m), @intCast(co), @intCast(taps.ci), @intCast(taps.src_w | taps.extent_h << 16), @intCast(taps.out_w), @intCast(taps.first), 0 };
+        switch (src.dt) {
+            inline else => |i| switch (dst.dt) {
+                inline else => |o| try self.dualElems(comptime dual_table.conv3NarrowName(i, o), src, w, b_db, dst, u, .{ @floatFromInt(taps.mode), 0 }, m),
+            },
+        }
     }
 
     /// The operand width `opConvGemm16` gathers a `k`-wide patch into for a `dst`.
@@ -6466,9 +6552,7 @@ pub const Backend = struct {
         try self.dualElems("rope_half", qk, null, freqs, null, .{ @intCast(total), @intCast(half), @intCast(sin_off), @intCast(n_heads), @intCast(pos0), 0, 0 }, .{ 0, 0 }, total);
     }
 
-    /// a += b, in place (plain residual add). total = element count.
-    /// `a += b` over two f16 activations, summed in f32.
-    /// a += b, both at `a`'s dtype.
+    /// a += b in place, both at `a`'s dtype, summed in f32.
     pub fn opAdd(self: *Backend, a: DeviceBuffer, b: DeviceBuffer, total: usize) Error!void {
         self.ptic();
         defer self.ptoc(.elt);
@@ -6527,11 +6611,27 @@ pub const Backend = struct {
         try self.dualElems("softplus_gate", a, gate, null, null, .{ @intCast(total), 0, 0, 0, 0, 0, 0 }, .{ 0, 0 }, total);
     }
 
-    /// ReLU in place: a[i] = max(0, a[i]).
+    /// `dst` = the f32 [0,1] `src` as RGB8 bytes, `n` of them (`rgb8_pack`).
+    pub fn opRgb8Pack(self: *Backend, src: DeviceBuffer, dst: DeviceBuffer, n: usize) Error!void {
+        self.ptic();
+        defer self.ptoc(.elt);
+        const words = (n + 3) / 4;
+        try self.dualElems("rgb8_pack", src, null, null, dst, .{ @intCast(words), @intCast(n), 0, 0, 0, 0, 0 }, .{ 0, 0 }, words);
+    }
+
+    /// a = max(0, a) in place, at `a`'s dtype.
     pub fn opRelu(self: *Backend, a: DeviceBuffer, total: usize) Error!void {
         self.ptic();
         defer self.ptoc(.elt);
-        try self.dualElems("relu", a, null, null, null, .{ @intCast(total), 0, 0, 0, 0, 0, 0 }, .{ 0, 0 }, total);
+        try self.dualElemsAt("relu", a.dt, a, null, null, null, .{ @intCast(total), 0, 0, 0, 0, 0, 0 }, .{ 0, 0 }, total);
+    }
+
+    /// a = max(0, a + b) in place, both at `a`'s dtype.
+    pub fn opAddRelu(self: *Backend, a: DeviceBuffer, b: DeviceBuffer, total: usize) Error!void {
+        self.ptic();
+        defer self.ptoc(.elt);
+        std.debug.assert(a.dt == b.dt);
+        try self.dualElemsAt("add_relu", a.dt, a, b, null, null, .{ @intCast(total), 0, 0, 0, 0, 0, 0 }, .{ 0, 0 }, total);
     }
 
     /// Top-k candidate selection over `logits` (device [vocab] f32): `topk_lanes`

@@ -11,6 +11,7 @@
 const std = @import("std");
 const safetensors = @import("safetensors.zig");
 const gguf = @import("gguf.zig");
+const pth = @import("pth.zig");
 const sharded = @import("sharded.zig");
 const dtypes = @import("dtype.zig");
 
@@ -19,6 +20,7 @@ pub const TensorView = safetensors.TensorView;
 pub const WeightStore = union(enum) {
     safetensors: *const safetensors.SafeTensors,
     gguf: *const gguf.Gguf,
+    pth: *const pth.Pth,
     sharded: *const sharded.Sharded,
     overlay: *const Overlay,
     prefixed: *const Prefixed,
@@ -28,6 +30,7 @@ pub const WeightStore = union(enum) {
         return switch (self) {
             .safetensors => |st| st.get(name),
             .gguf => |g| g.get(name),
+            .pth => |p| p.get(name),
             .sharded => |sh| sh.get(name),
             .overlay => |o| o.get(name),
             .prefixed => |pfx| pfx.get(name),
@@ -44,6 +47,7 @@ pub const WeightStore = union(enum) {
         return switch (self) {
             .safetensors => |st| st.count(),
             .gguf => |g| g.count(),
+            .pth => |p| p.count(),
             .sharded => |sh| sh.count(),
             .overlay => |o| o.base.count(),
             .prefixed => |pfx| pfx.stripped.len,
@@ -55,6 +59,7 @@ pub const WeightStore = union(enum) {
         return switch (self) {
             .safetensors => |st| st.names(),
             .gguf => |g| g.names(),
+            .pth => |p| p.names(),
             .sharded => |sh| sh.names(),
             // Exactly the base's names: a patch may only *substitute* a tensor the
             // base already has (`Overlay.put` enforces it), so the namespace is
@@ -80,6 +85,7 @@ pub const WeightStore = union(enum) {
                 break :blk if (v == .string) v.string else null;
             },
             .gguf => |g| g.getStr(key),
+            .pth => null,
             .sharded => |sh| blk: {
                 const m = sh.metadata() orelse break :blk null;
                 const v = m.get(key) orelse break :blk null;
@@ -97,6 +103,7 @@ pub const WeightStore = union(enum) {
         return switch (self) {
             .safetensors => |st| st.mapping,
             .gguf => |g| g.mapping,
+            .pth => |p| p.mapping,
             // A prefixed view relabels names only; every tensor's bytes are still the
             // base's, at the same offsets, so direct GPU streaming stays valid.
             .prefixed => |pfx| pfx.base.mapping(),

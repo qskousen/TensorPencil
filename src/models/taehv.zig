@@ -41,15 +41,10 @@ pub const Decoder = struct {
     stages: [3]Stage,
     head_conv: Conv2d, // decoder.22: 64 -> 3, 3x3
 
-    pub fn load(gpa: std.mem.Allocator, st: *const SafeTensors) !Decoder {
+    pub fn load(gpa: std.mem.Allocator, store: @import("tp_core").weights.WeightStore) !Decoder {
         var arena = std.heap.ArenaAllocator.init(gpa);
         errdefer arena.deinit();
         const a = arena.allocator();
-
-        // `wan_vae`'s loaders take a `WeightStore` now (so a component can be read
-        // through a prefix view of a bundled checkpoint); taehv's own container is a
-        // plain safetensors file, wrapped here once.
-        const store: @import("tp_core").weights.WeightStore = .{ .safetensors = st };
         const conv_in = try wan_vae.loadConv(a, store, "decoder.1", 16, 256, 3);
         // (n, first mem-block index, tgrow index, tgrow output ch, stage-conv
         // index, stage-conv out).

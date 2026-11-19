@@ -40,6 +40,14 @@ pub fn copyName(comptime in: Dt, comptime out: Dt) [:0]const u8 {
     return "copy_" ++ @tagName(in) ++ "_" ++ @tagName(out);
 }
 
+/// The `conv3_narrow` instance from an `in` source to an `out` result.
+pub fn conv3NarrowName(comptime in: Dt, comptime out: Dt) [:0]const u8 {
+    return "conv3_narrow_" ++ @tagName(in) ++ "_" ++ @tagName(out);
+}
+
+/// The widest `co` `conv3_narrow` takes.
+pub const conv3_narrow_max_co = 4;
+
 /// One `norm_rope` launch (`rows.normRope`), packed the same way by both backends.
 pub const NormRope = struct {
     /// positions * heads
@@ -565,6 +573,20 @@ pub const entries = [_]Entry{
     .{ .name = "scale_to", .wg = elem_wg },
     .{ .name = "scale_to_f16", .wg = elem_wg },
     .{ .name = "scale_to_bf16", .wg = elem_wg },
+    .{ .name = "relu_f16", .wg = elem_wg },
+    .{ .name = "relu_bf16", .wg = elem_wg },
+    .{ .name = "add_relu_f16", .wg = elem_wg },
+    .{ .name = "add_relu_bf16", .wg = elem_wg },
+    .{ .name = "rgb8_pack", .wg = elem_wg },
+    .{ .name = "conv3_narrow_f32_f32", .wg = elem_wg },
+    .{ .name = "conv3_narrow_f32_f16", .wg = elem_wg },
+    .{ .name = "conv3_narrow_f32_bf16", .wg = elem_wg },
+    .{ .name = "conv3_narrow_f16_f32", .wg = elem_wg },
+    .{ .name = "conv3_narrow_f16_f16", .wg = elem_wg },
+    .{ .name = "conv3_narrow_f16_bf16", .wg = elem_wg },
+    .{ .name = "conv3_narrow_bf16_f32", .wg = elem_wg },
+    .{ .name = "conv3_narrow_bf16_f16", .wg = elem_wg },
+    .{ .name = "conv3_narrow_bf16_bf16", .wg = elem_wg },
 };
 
 pub fn get(comptime name: []const u8) Entry {

@@ -49,6 +49,72 @@ fn convW16(be: *Backend, cv: Conv2d, op: Dt) !Buf {
     return weights16(be, cv.w, cv.co, cv.ci, cv.k, op);
 }
 
+/// What a convolution applies after its bias: `res` (`dst`'s shape and dtype) added,
+/// then a relu.
+pub const Epilogue = struct {
+    res: ?Buf = null,
+    relu: bool = false,
+};
+
+/// `conv2d` followed by `epi`, fused into the implicit-GEMM conv where it runs
+/// (`Backend.opConvPipe`), as elementwise passes otherwise.
+pub fn conv2dEpi(be: *Backend, patch: *Buf, dst: *Buf, src: *const Buf, h: usize, w: usize, cv: Conv2d, mode: SampleMode, out_hw: ?[2]usize, act_div: f32, epi: Epilogue) !void {
+    const oh, const ow = outGrid(h, w, mode, out_hw);
+    const n = oh * ow * cv.co;
+    if (try convPipe(be, dst, src, h, w, cv, mode, out_hw, epi)) return;
+    try conv2dUnfused(be, patch, dst, src, h, w, cv, mode, out_hw, act_div);
+    if (epi.res) |r| {
+        if (epi.relu) try be.opAddRelu(dst.*, r, n) else try be.opAdd(dst.*, r, n);
+    } else if (epi.relu) try be.opRelu(dst.*, n);
+}
+
+fn outGrid(h: usize, w: usize, mode: SampleMode, out_hw: ?[2]usize) [2]usize {
+    if (out_hw) |o| return o;
+    return switch (mode) {
+        .stride1 => .{ h, w },
+        .upsample2x => .{ 2 * h, 2 * w },
+        .stride2 => .{ (h + 1) / 2, (w + 1) / 2 },
+    };
+}
+
+/// The 3x3 conv as `Backend.opConvPipe` when it takes this one; false when it does not.
+/// It reads `src` at its own 16-bit type and casts nothing, so no `act_div` applies.
+fn convPipe(be: *Backend, dst: *Buf, src: *const Buf, h: usize, w: usize, cv: Conv2d, mode: SampleMode, out_hw: ?[2]usize, epi: Epilogue) !bool {
+    const op = Backend.operand16(src.*, dst.*);
+    if (cv.k != 3 or !Backend.convPipeFits(src.*, op, cv.ci, cv.co)) return false;
+    // An activation capture reads the patch matrix, which this path never builds.
+    if (ops.matmul.probe != null or dual_table.force_conv_patch or disable_conv_pipe) return false;
+    const cb = cv.b orelse return error.MissingConvBias;
+    const oh, const ow = outGrid(h, w, mode, out_hw);
+    const n_out = oh * ow;
+    const w16 = try convW16(be, cv, op);
+    be.hold(w16);
+    defer be.unhold();
+    var taps: dual_table.ConvTaps = .{
+        .ci = cv.ci,
+        .src_w = w,
+        .extent_h = if (mode == .upsample2x) oh else h,
+        .out_w = ow,
+        .first = 0,
+        .mode = @backingInt(mode),
+    };
+    const band = 65535 * Backend.conv_pipe_tile.bm;
+    while (taps.first < n_out) : (taps.first += band) {
+        try be.opConvPipe(dst.*, taps.first * cv.co, src.*, @min(band, n_out - taps.first), w16, cv.co, taps, cb, op, epi.res, epi.relu);
+    }
+    return true;
+}
+
+/// Whether `conv3_narrow` takes this 3x3 conv (`conv_gpu` asks the same).
+pub fn narrowFits(cv: Conv2d, taps: dual_table.ConvTaps) bool {
+    return cv.co <= dual_table.conv3_narrow_max_co and cv.w == .krsc and taps.fits(8) and ops.matmul.probe == null and !disable_conv_narrow;
+}
+
+/// Send every 3x3 conv `convPipe` or `conv3_narrow` would take down the older paths
+/// instead, for A/B measurement and isolation.
+pub var disable_conv_pipe = false;
+pub var disable_conv_narrow = false;
+
 /// One 2-D convolution, `src` read and `dst` written at their own dtypes; `patch` is
 /// the f32 im2col band the paths that still build one use, grown as needed. The GEMM is
 /// 16-bit operands with an f32 accumulator for a 16-bit chain or `co >= coop_min_co`,
@@ -72,6 +138,12 @@ pub fn conv2d(
     out_hw: ?[2]usize,
     act_div: f32,
 ) !void {
+    if (try convPipe(be, dst, src, h, w, cv, mode, out_hw, .{})) return;
+    return conv2dUnfused(be, patch, dst, src, h, w, cv, mode, out_hw, act_div);
+}
+
+/// `conv2d` on every path but the implicit-GEMM one.
+fn conv2dUnfused(be: *Backend, patch: *Buf, dst: *Buf, src: *const Buf, h: usize, w: usize, cv: Conv2d, mode: SampleMode, out_hw: ?[2]usize, act_div: f32) !void {
     std.debug.assert(src.dt != .f16 or act_div == 1.0);
     const op = Backend.operand16(src.*, dst.*);
     const cb = cv.b orelse return error.MissingConvBias;
@@ -108,6 +180,23 @@ pub fn conv2d(
     const n_out = oh * ow;
     const patch_len = 9 * cv.ci;
 
+    const taps: dual_table.ConvTaps = .{
+        .ci = cv.ci,
+        .src_w = w,
+        // `h` here is the tap EXTENT, not the source height: when upsampling the taps
+        // live in the output grid, and that is where the conv pads (see `im2col_sd`).
+        .extent_h = if (mode == .upsample2x) oh else h,
+        .out_w = ow,
+        .first = 0,
+        .mode = @backingInt(mode),
+    };
+    // Too narrow a `co` for any GEMM tile. Summed in f32 straight from `src`, so
+    // `act_div` has nothing to protect. It reads the f32 weight, which only a repacked
+    // one has.
+    if (narrowFits(cv, taps)) {
+        return be.opConv3Narrow(dst.*, src.*, n_out, try be.residentWeight(std.mem.sliceAsBytes(cv.krsc())), cb, cv.co, taps);
+    }
+
     // Library backend: a fused cuDNN NHWC convolution, which does the im2col
     // implicitly in shared memory. The banded path materializes a [n][9*ci] f32
     // patch and then converts it to f16, so it moves nine times the activation
@@ -138,14 +227,6 @@ pub fn conv2d(
     if (w16) |x| be.hold(x);
     defer if (w16 != null) be.unhold();
 
-    const taps: dual_table.ConvTaps = .{
-        .ci = cv.ci,
-        .src_w = w,
-        .extent_h = if (mode == .upsample2x) oh else h,
-        .out_w = ow,
-        .first = 0,
-        .mode = @backingInt(mode),
-    };
     // The patch gathered straight into the GEMM's 16-bit operand, unless an activation
     // capture needs the f32 patch the GEMM is equivalent to.
     if (coop and taps.fits(be.gatherKPad(patch_len, op, dst.dt)) and ops.matmul.probe == null and !dual_table.force_conv_patch) {
@@ -162,10 +243,7 @@ pub fn conv2d(
     var p0: usize = 0;
     while (p0 < n_out) : (p0 += band) {
         const bn = @min(band, n_out - p0);
-        // `h` here is the tap EXTENT, not the source height: when upsampling the taps
-        // live in the output grid, and that is where the conv pads (see `im2col_sd`).
-        const ext_h = if (mode == .upsample2x) oh else h;
-        try be.opIm2colSd(src.*, patch.*, bn, patch_len, cv.ci, w, ext_h, p0, ow, @backingInt(mode));
+        try be.opIm2colSd(src.*, patch.*, bn, patch_len, cv.ci, w, taps.extent_h, p0, ow, @backingInt(mode));
         // Per band, not per convolution: the accumulator sums over rows, so N banded
         // calls contribute exactly the rows one unbanded call would.
         try lin_cuda.probeInput(be, patch.*, bn, cv.gemmWeight());

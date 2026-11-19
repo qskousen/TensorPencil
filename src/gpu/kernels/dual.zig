@@ -617,10 +617,10 @@ fn Entry(comptime body: anytype) type {
 /// order. One body per name: NVPTX cannot export one kernel twice.
 const bodies = .{
     .{ "add", At(elt.add, .f32).run },
-    .{ "add_relu", elt.addRelu },
+    .{ "add_relu", At(elt.addRelu, .f32).run },
     .{ "add_scaled", At(elt.addScaled, .f32).run },
     .{ "compact_acc", At(elt.compactAcc, .f32).run },
-    .{ "relu", elt.relu },
+    .{ "relu", At(elt.relu, .f32).run },
     .{ "silu", At(elt.silu, .f32).run },
     .{ "silu_mul", At(elt.siluMul, .f32).run },
     .{ "sigmoid_mul", At(elt.sigmoidMul, .f32).run },
@@ -1050,6 +1050,20 @@ const bodies = .{
     .{ "scale_to", At(elt.scaleTo, .f32).run },
     .{ "scale_to_f16", At(elt.scaleTo, .f16).run },
     .{ "scale_to_bf16", At(elt.scaleTo, .bf16).run },
+    .{ "relu_f16", At(elt.relu, .f16).run },
+    .{ "relu_bf16", At(elt.relu, .bf16).run },
+    .{ "add_relu_f16", At(elt.addRelu, .f16).run },
+    .{ "add_relu_bf16", At(elt.addRelu, .bf16).run },
+    .{ "rgb8_pack", elt.rgb8Pack },
+    .{ "conv3_narrow_f32_f32", At2(elt.conv3Narrow, .f32, .f32).run },
+    .{ "conv3_narrow_f32_f16", At2(elt.conv3Narrow, .f32, .f16).run },
+    .{ "conv3_narrow_f32_bf16", At2(elt.conv3Narrow, .f32, .bf16).run },
+    .{ "conv3_narrow_f16_f32", At2(elt.conv3Narrow, .f16, .f32).run },
+    .{ "conv3_narrow_f16_f16", At2(elt.conv3Narrow, .f16, .f16).run },
+    .{ "conv3_narrow_f16_bf16", At2(elt.conv3Narrow, .f16, .bf16).run },
+    .{ "conv3_narrow_bf16_f32", At2(elt.conv3Narrow, .bf16, .f32).run },
+    .{ "conv3_narrow_bf16_f16", At2(elt.conv3Narrow, .bf16, .f16).run },
+    .{ "conv3_narrow_bf16_bf16", At2(elt.conv3Narrow, .bf16, .bf16).run },
 };
 
 comptime {

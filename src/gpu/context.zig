@@ -391,7 +391,7 @@ const fp8_table: [256]f32 = blk: {
 /// inline so a caller can pass it through `@call`.
 pub const FlashPass = enum { md, out };
 
-pub const Elt = enum(usize) { act_steer, rmsnorm, rms_apply_w, rms_partial, rms_combine, modulate, gated_add, add, silu_mul, sigmoid_mul, silu_mul_h16, sigmoid_mul_h16, rope_inter, gather_kmajor, gather_kmajor_h16, attn_scores, softmax_partial, softmax_combine, attn_out, f32_to_h16, pad_h16, vae_norm, im2col, bias_compact, gather_kmajor16, silu_mul16, sigmoid_mul_g16, gated_add16, rope_half, copy, rotate_fwht, rowmax_i8, rowscale_i8, quantize_i8, w4a8_decode_t, i4_decode_t, nvfp4_decode_t, scale_i32, scale_concat, gemv_partial, gemv_combine, gemv_partial4, gemv_combine4, l2norm_rows, deinterleave2, gdn_gates, gdn_conv_step, gdn_delta_step, gelu_mul, gelu, layernorm, attn_full, pad_bf16, relu, add_relu, argmax_reduce, argmax_final, topk_reduce, kv_store_f16, penalize, kv_store_q8_0, transpose_kmajor16, gn_stats, gn_combine, gn_apply, silu, geglu, concat_ch, attn_cross, head_pad_h16, head_unpad, im2col_sd, attn_causal_batched, gelu_quick, gelu_erf, scale_f32, add_scaled, gelu_quick_mul, softplus_gate, rope_half_pos, rope_half_part, deinterleave3, gdn_gates_batch, gdn_conv_batch, gdn_conv_state, head_pad, gather_head, gather_vt, scatter_head, gather_head_b, gather_vt_b, scatter_head_b, f16_to_f32, bias_add, add_bias_rows, gather_rows, scatter_add_rows, moe_combine, moe_route, gemv_rows_f32, rope_imrope, rope_imrope_pos, rope_vision, rope_vision_gemma4, im2col1d, im2col3d, aa_up_snake, aa_down, convt1d_ca, snake1d_ca, mean_heads_pool, dequant_fp8_f16, dequant_fp8_bf16, dequant_q8_0_f16, dequant_q8_0_bf16, dequant_q4_0_f16, dequant_q4_0_bf16, dequant_q1_0_f16, dequant_q1_0_bf16, dequant_q2_0_g64_f16, dequant_q2_0_g64_bf16, dequant_q2_0_g128_f16, dequant_q2_0_g128_bf16, dequant_iq4_nl_f16, dequant_iq4_nl_bf16, dequant_iq4_xs_f16, dequant_iq4_xs_bf16, dequant_q4_k_f16, dequant_q4_k_bf16, dequant_q5_k_f16, dequant_q5_k_bf16, dequant_q6_k_f16, dequant_q6_k_bf16, group_rmsnorm, rms_mod, rms_mod_h16, ln_mod, l2norm_rows_g, rope_half_span_pos, rope_inter_span_pos, pixel_shuffle, im2col_stride, dw_conv3, col_mean, mul_cols_sigmoid, nerf_feat, patch_scatter, win_gather, win_scatter, modulate_pr, gated_add_pr, dequant_q2_k_f16, dequant_q2_k_bf16, dequant_q3_k_f16, dequant_q3_k_bf16, dequant_iq2_xxs_f16, dequant_iq2_xxs_bf16, dequant_iq2_xs_f16, dequant_iq2_xs_bf16, dequant_iq3_xxs_f16, dequant_iq3_xxs_bf16, dequant_iq3_s_f16, dequant_iq3_s_bf16, gemv_dual_q2_k, gemv_dual_q2_k_q8, gemv_dual_q2_k_sdot, gemv_dual_q3_k, gemv_dual_q3_k_q8, gemv_dual_q3_k_sdot, gemv_dual_q4_k, gemv_dual_q4_k_q8, gemv_dual_q4_k_sdot, gemv_dual_q8_0, gemv_dual_q8_0_q8, gemv_dual_q8_0_sdot, gemv_dual_q4_0, gemv_dual_q4_0_q8, gemv_dual_q4_0_sdot, gemv_dual_iq4_nl, gemv_dual_iq4_nl_q8, gemv_dual_iq4_nl_sdot, gemv_dual_iq4_xs, gemv_dual_iq4_xs_q8, gemv_dual_iq4_xs_sdot, gemv_dual_q5_k, gemv_dual_q5_k_q8, gemv_dual_q5_k_sdot, gemv_dual_q6_k, gemv_dual_q6_k_q8, gemv_dual_q6_k_sdot, gemv_dual_q1_0, gemv_dual_q1_0_q8, gemv_dual_q1_0_sdot, gemv_dual_q2_0_g64, gemv_dual_q2_0_g64_q8, gemv_dual_q2_0_g64_sdot, gemv_dual_q2_0_g128, gemv_dual_q2_0_g128_q8, gemv_dual_q2_0_g128_sdot, gemv_dual_iq2_xxs, gemv_dual_iq2_xxs_q8, gemv_dual_iq2_xxs_sdot, gemv_dual_iq2_xs, gemv_dual_iq2_xs_q8, gemv_dual_iq2_xs_sdot, gemv_dual_iq3_xxs, gemv_dual_iq3_xxs_q8, gemv_dual_iq3_xxs_sdot, gemv_dual_iq3_s, gemv_dual_iq3_s_q8, gemv_dual_iq3_s_sdot, compact_acc, attn_rows_f32, attn_rows_f16, attn_rows_q8, attn_merge, gdn_delta_chunk_d64, gdn_delta_chunk_d128, quantize_q8_1, gemv4_dual_q2_k, gemv4_dual_q2_k_sdot, gemv4_dual_q3_k, gemv4_dual_q3_k_sdot, gemv4_dual_q4_k, gemv4_dual_q4_k_sdot, gemv4_dual_q8_0, gemv4_dual_q8_0_sdot, gemv4_dual_q4_0, gemv4_dual_q4_0_sdot, gemv4_dual_iq4_nl, gemv4_dual_iq4_nl_sdot, gemv4_dual_iq4_xs, gemv4_dual_iq4_xs_sdot, gemv4_dual_q5_k, gemv4_dual_q5_k_sdot, gemv4_dual_q6_k, gemv4_dual_q6_k_sdot, gemv4_dual_q1_0, gemv4_dual_q1_0_sdot, gemv4_dual_q2_0_g64, gemv4_dual_q2_0_g64_sdot, gemv4_dual_q2_0_g128, gemv4_dual_q2_0_g128_sdot, gemv4_dual_iq2_xxs, gemv4_dual_iq2_xxs_sdot, gemv4_dual_iq2_xs, gemv4_dual_iq2_xs_sdot, gemv4_dual_iq3_xxs, gemv4_dual_iq3_xxs_sdot, gemv4_dual_iq3_s, gemv4_dual_iq3_s_sdot, gemvx_dual_q2_k, gemvx_dual_q2_k_sdot, gemvx_dual_q3_k, gemvx_dual_q3_k_sdot, gemvx_dual_q4_k, gemvx_dual_q4_k_sdot, gemvx_dual_q8_0, gemvx_dual_q8_0_sdot, gemvx_dual_q4_0, gemvx_dual_q4_0_sdot, gemvx_dual_iq4_nl, gemvx_dual_iq4_nl_sdot, gemvx_dual_iq4_xs, gemvx_dual_iq4_xs_sdot, gemvx_dual_q5_k, gemvx_dual_q5_k_sdot, gemvx_dual_q6_k, gemvx_dual_q6_k_sdot, gemvx_dual_q1_0, gemvx_dual_q1_0_sdot, gemvx_dual_q2_0_g64, gemvx_dual_q2_0_g64_sdot, gemvx_dual_q2_0_g128, gemvx_dual_q2_0_g128_sdot, gemvx_dual_iq2_xxs, gemvx_dual_iq2_xxs_sdot, gemvx_dual_iq2_xs, gemvx_dual_iq2_xs_sdot, gemvx_dual_iq3_xxs, gemvx_dual_iq3_xxs_sdot, gemvx_dual_iq3_s, gemvx_dual_iq3_s_sdot, attn_rows_g2_f32, attn_rows_g2_f16, attn_rows_g2_q8, attn_rows_g4_f32, attn_rows_g4_f16, attn_rows_g4_q8, attn_rows_g8_f32, attn_rows_g8_f16, attn_rows_g8_q8, norm_rope, norm_rope_f16, norm_rope_bf16, norm_rope_f32_f16, norm_rope_f32_bf16, add_f16, add_bf16, geglu_f16, geglu_bf16, bias_compact_f16, bias_compact_bf16, add_bias_rows_f16, add_bias_rows_bf16, gn_apply_f16, gn_apply_bf16, im2col_sd_f16, im2col_sd_bf16, layernorm_f16, layernorm_bf16, gn_stats_f16, gn_stats_bf16, pad_h16_f16, pad_h16_bf16, pad_bf16_f16, pad_bf16_bf16, bias_add_f16, bias_add_bf16, scale_i32_f16, scale_i32_bf16, copy_f16, copy_bf16, copy_f32_f16, copy_f32_bf16, copy_f16_f32, copy_bf16_f32, concat_ch_f16, concat_ch_bf16, compact_acc_f16, compact_acc_bf16, silu_mul_f16, silu_mul_bf16, sigmoid_mul_f16, sigmoid_mul_bf16, gated_add_f16, gated_add_bf16, rope_inter_f16, rope_inter_bf16, act_steer_f16, act_steer_bf16, rmsnorm_f16, rmsnorm_bf16, rms_mod_f16, rms_mod_bf16, rms_mod_h16_f16, rms_mod_h16_bf16, modulate_f16, modulate_bf16, gelu_erf_f16, gelu_erf_bf16, ln_mod_f16, ln_mod_bf16, gelu_f16, gelu_bf16, flag_nonfinite, flag_nonfinite_f16, flag_nonfinite_bf16, add_scaled_f16, add_scaled_bf16, gated_add_scaled, gated_add_scaled_f16, gated_add_scaled_bf16, wo_unpack_f32, transpose_pad_f32, vae_norm_f16, vae_norm_bf16, im2col_h16, im2col_h16_f16, im2col_h16_bf16, im2col_bf16, im2col_bf16_f16, im2col_bf16_bf16, silu_f16, silu_bf16, modulate_pr_f16, modulate_pr_bf16, gated_add_pr_f16, gated_add_pr_bf16, dw_conv3_f16, dw_conv3_bf16, col_mean_f16, col_mean_bf16, mul_cols_sigmoid_f16, mul_cols_sigmoid_bf16, nerf_feat_f16, nerf_feat_bf16, layernorm_f32_f16, layernorm_f32_bf16, kron_mix, kron_mix_f16, kron_mix_bf16, kron_stack, kron_stack_f16, kron_stack_bf16, dora_rows, dora_rows_f16, dora_rows_bf16, dora_cols, dora_cols_f16, dora_cols_bf16, situ, situ_f16, situ_bf16, dup_up_add, dup_up_add_f16, dup_up_add_bf16, w6a8_decode, w6a8_decode_t, attn_bounded, mul_cols, mul_cols_f16, mul_cols_bf16, svdq_decode, svdq_decode_t, svdq_unpack, svdq_unpack_f16, svdq_unpack_bf16, act_rot_direct, adaln_table, adaln_table_f16, adaln_table_bf16, silu_mul_scaled, silu_mul_scaled_f16, silu_mul_scaled_bf16, scale_to, scale_to_f16, scale_to_bf16 };
+pub const Elt = enum(usize) { act_steer, rmsnorm, rms_apply_w, rms_partial, rms_combine, modulate, gated_add, add, silu_mul, sigmoid_mul, silu_mul_h16, sigmoid_mul_h16, rope_inter, gather_kmajor, gather_kmajor_h16, attn_scores, softmax_partial, softmax_combine, attn_out, f32_to_h16, pad_h16, vae_norm, im2col, bias_compact, gather_kmajor16, silu_mul16, sigmoid_mul_g16, gated_add16, rope_half, copy, rotate_fwht, rowmax_i8, rowscale_i8, quantize_i8, w4a8_decode_t, i4_decode_t, nvfp4_decode_t, scale_i32, scale_concat, gemv_partial, gemv_combine, gemv_partial4, gemv_combine4, l2norm_rows, deinterleave2, gdn_gates, gdn_conv_step, gdn_delta_step, gelu_mul, gelu, layernorm, attn_full, pad_bf16, relu, add_relu, argmax_reduce, argmax_final, topk_reduce, kv_store_f16, penalize, kv_store_q8_0, transpose_kmajor16, gn_stats, gn_combine, gn_apply, silu, geglu, concat_ch, attn_cross, head_pad_h16, head_unpad, im2col_sd, attn_causal_batched, gelu_quick, gelu_erf, scale_f32, add_scaled, gelu_quick_mul, softplus_gate, rope_half_pos, rope_half_part, deinterleave3, gdn_gates_batch, gdn_conv_batch, gdn_conv_state, head_pad, gather_head, gather_vt, scatter_head, gather_head_b, gather_vt_b, scatter_head_b, f16_to_f32, bias_add, add_bias_rows, gather_rows, scatter_add_rows, moe_combine, moe_route, gemv_rows_f32, rope_imrope, rope_imrope_pos, rope_vision, rope_vision_gemma4, im2col1d, im2col3d, aa_up_snake, aa_down, convt1d_ca, snake1d_ca, mean_heads_pool, dequant_fp8_f16, dequant_fp8_bf16, dequant_q8_0_f16, dequant_q8_0_bf16, dequant_q4_0_f16, dequant_q4_0_bf16, dequant_q1_0_f16, dequant_q1_0_bf16, dequant_q2_0_g64_f16, dequant_q2_0_g64_bf16, dequant_q2_0_g128_f16, dequant_q2_0_g128_bf16, dequant_iq4_nl_f16, dequant_iq4_nl_bf16, dequant_iq4_xs_f16, dequant_iq4_xs_bf16, dequant_q4_k_f16, dequant_q4_k_bf16, dequant_q5_k_f16, dequant_q5_k_bf16, dequant_q6_k_f16, dequant_q6_k_bf16, group_rmsnorm, rms_mod, rms_mod_h16, ln_mod, l2norm_rows_g, rope_half_span_pos, rope_inter_span_pos, pixel_shuffle, im2col_stride, dw_conv3, col_mean, mul_cols_sigmoid, nerf_feat, patch_scatter, win_gather, win_scatter, modulate_pr, gated_add_pr, dequant_q2_k_f16, dequant_q2_k_bf16, dequant_q3_k_f16, dequant_q3_k_bf16, dequant_iq2_xxs_f16, dequant_iq2_xxs_bf16, dequant_iq2_xs_f16, dequant_iq2_xs_bf16, dequant_iq3_xxs_f16, dequant_iq3_xxs_bf16, dequant_iq3_s_f16, dequant_iq3_s_bf16, gemv_dual_q2_k, gemv_dual_q2_k_q8, gemv_dual_q2_k_sdot, gemv_dual_q3_k, gemv_dual_q3_k_q8, gemv_dual_q3_k_sdot, gemv_dual_q4_k, gemv_dual_q4_k_q8, gemv_dual_q4_k_sdot, gemv_dual_q8_0, gemv_dual_q8_0_q8, gemv_dual_q8_0_sdot, gemv_dual_q4_0, gemv_dual_q4_0_q8, gemv_dual_q4_0_sdot, gemv_dual_iq4_nl, gemv_dual_iq4_nl_q8, gemv_dual_iq4_nl_sdot, gemv_dual_iq4_xs, gemv_dual_iq4_xs_q8, gemv_dual_iq4_xs_sdot, gemv_dual_q5_k, gemv_dual_q5_k_q8, gemv_dual_q5_k_sdot, gemv_dual_q6_k, gemv_dual_q6_k_q8, gemv_dual_q6_k_sdot, gemv_dual_q1_0, gemv_dual_q1_0_q8, gemv_dual_q1_0_sdot, gemv_dual_q2_0_g64, gemv_dual_q2_0_g64_q8, gemv_dual_q2_0_g64_sdot, gemv_dual_q2_0_g128, gemv_dual_q2_0_g128_q8, gemv_dual_q2_0_g128_sdot, gemv_dual_iq2_xxs, gemv_dual_iq2_xxs_q8, gemv_dual_iq2_xxs_sdot, gemv_dual_iq2_xs, gemv_dual_iq2_xs_q8, gemv_dual_iq2_xs_sdot, gemv_dual_iq3_xxs, gemv_dual_iq3_xxs_q8, gemv_dual_iq3_xxs_sdot, gemv_dual_iq3_s, gemv_dual_iq3_s_q8, gemv_dual_iq3_s_sdot, compact_acc, attn_rows_f32, attn_rows_f16, attn_rows_q8, attn_merge, gdn_delta_chunk_d64, gdn_delta_chunk_d128, quantize_q8_1, gemv4_dual_q2_k, gemv4_dual_q2_k_sdot, gemv4_dual_q3_k, gemv4_dual_q3_k_sdot, gemv4_dual_q4_k, gemv4_dual_q4_k_sdot, gemv4_dual_q8_0, gemv4_dual_q8_0_sdot, gemv4_dual_q4_0, gemv4_dual_q4_0_sdot, gemv4_dual_iq4_nl, gemv4_dual_iq4_nl_sdot, gemv4_dual_iq4_xs, gemv4_dual_iq4_xs_sdot, gemv4_dual_q5_k, gemv4_dual_q5_k_sdot, gemv4_dual_q6_k, gemv4_dual_q6_k_sdot, gemv4_dual_q1_0, gemv4_dual_q1_0_sdot, gemv4_dual_q2_0_g64, gemv4_dual_q2_0_g64_sdot, gemv4_dual_q2_0_g128, gemv4_dual_q2_0_g128_sdot, gemv4_dual_iq2_xxs, gemv4_dual_iq2_xxs_sdot, gemv4_dual_iq2_xs, gemv4_dual_iq2_xs_sdot, gemv4_dual_iq3_xxs, gemv4_dual_iq3_xxs_sdot, gemv4_dual_iq3_s, gemv4_dual_iq3_s_sdot, gemvx_dual_q2_k, gemvx_dual_q2_k_sdot, gemvx_dual_q3_k, gemvx_dual_q3_k_sdot, gemvx_dual_q4_k, gemvx_dual_q4_k_sdot, gemvx_dual_q8_0, gemvx_dual_q8_0_sdot, gemvx_dual_q4_0, gemvx_dual_q4_0_sdot, gemvx_dual_iq4_nl, gemvx_dual_iq4_nl_sdot, gemvx_dual_iq4_xs, gemvx_dual_iq4_xs_sdot, gemvx_dual_q5_k, gemvx_dual_q5_k_sdot, gemvx_dual_q6_k, gemvx_dual_q6_k_sdot, gemvx_dual_q1_0, gemvx_dual_q1_0_sdot, gemvx_dual_q2_0_g64, gemvx_dual_q2_0_g64_sdot, gemvx_dual_q2_0_g128, gemvx_dual_q2_0_g128_sdot, gemvx_dual_iq2_xxs, gemvx_dual_iq2_xxs_sdot, gemvx_dual_iq2_xs, gemvx_dual_iq2_xs_sdot, gemvx_dual_iq3_xxs, gemvx_dual_iq3_xxs_sdot, gemvx_dual_iq3_s, gemvx_dual_iq3_s_sdot, attn_rows_g2_f32, attn_rows_g2_f16, attn_rows_g2_q8, attn_rows_g4_f32, attn_rows_g4_f16, attn_rows_g4_q8, attn_rows_g8_f32, attn_rows_g8_f16, attn_rows_g8_q8, norm_rope, norm_rope_f16, norm_rope_bf16, norm_rope_f32_f16, norm_rope_f32_bf16, add_f16, add_bf16, geglu_f16, geglu_bf16, bias_compact_f16, bias_compact_bf16, add_bias_rows_f16, add_bias_rows_bf16, gn_apply_f16, gn_apply_bf16, im2col_sd_f16, im2col_sd_bf16, layernorm_f16, layernorm_bf16, gn_stats_f16, gn_stats_bf16, pad_h16_f16, pad_h16_bf16, pad_bf16_f16, pad_bf16_bf16, bias_add_f16, bias_add_bf16, scale_i32_f16, scale_i32_bf16, copy_f16, copy_bf16, copy_f32_f16, copy_f32_bf16, copy_f16_f32, copy_bf16_f32, concat_ch_f16, concat_ch_bf16, compact_acc_f16, compact_acc_bf16, silu_mul_f16, silu_mul_bf16, sigmoid_mul_f16, sigmoid_mul_bf16, gated_add_f16, gated_add_bf16, rope_inter_f16, rope_inter_bf16, act_steer_f16, act_steer_bf16, rmsnorm_f16, rmsnorm_bf16, rms_mod_f16, rms_mod_bf16, rms_mod_h16_f16, rms_mod_h16_bf16, modulate_f16, modulate_bf16, gelu_erf_f16, gelu_erf_bf16, ln_mod_f16, ln_mod_bf16, gelu_f16, gelu_bf16, flag_nonfinite, flag_nonfinite_f16, flag_nonfinite_bf16, add_scaled_f16, add_scaled_bf16, gated_add_scaled, gated_add_scaled_f16, gated_add_scaled_bf16, wo_unpack_f32, transpose_pad_f32, vae_norm_f16, vae_norm_bf16, im2col_h16, im2col_h16_f16, im2col_h16_bf16, im2col_bf16, im2col_bf16_f16, im2col_bf16_bf16, silu_f16, silu_bf16, modulate_pr_f16, modulate_pr_bf16, gated_add_pr_f16, gated_add_pr_bf16, dw_conv3_f16, dw_conv3_bf16, col_mean_f16, col_mean_bf16, mul_cols_sigmoid_f16, mul_cols_sigmoid_bf16, nerf_feat_f16, nerf_feat_bf16, layernorm_f32_f16, layernorm_f32_bf16, kron_mix, kron_mix_f16, kron_mix_bf16, kron_stack, kron_stack_f16, kron_stack_bf16, dora_rows, dora_rows_f16, dora_rows_bf16, dora_cols, dora_cols_f16, dora_cols_bf16, situ, situ_f16, situ_bf16, dup_up_add, dup_up_add_f16, dup_up_add_bf16, w6a8_decode, w6a8_decode_t, attn_bounded, mul_cols, mul_cols_f16, mul_cols_bf16, svdq_decode, svdq_decode_t, svdq_unpack, svdq_unpack_f16, svdq_unpack_bf16, act_rot_direct, adaln_table, adaln_table_f16, adaln_table_bf16, silu_mul_scaled, silu_mul_scaled_f16, silu_mul_scaled_bf16, scale_to, scale_to_f16, scale_to_bf16, relu_f16, relu_bf16, add_relu_f16, add_relu_bf16, rgb8_pack, conv3_narrow_f32_f32, conv3_narrow_f32_f16, conv3_narrow_f32_bf16, conv3_narrow_f16_f32, conv3_narrow_f16_f16, conv3_narrow_f16_bf16, conv3_narrow_bf16_f32, conv3_narrow_bf16_f16, conv3_narrow_bf16_bf16 };
 const elt_entry_sizes = [_]EntrySize{
     dualEntry("act_steer"),
     dualEntry("rmsnorm"),
@@ -823,6 +823,20 @@ const elt_entry_sizes = [_]EntrySize{
     dualEntry("scale_to"),
     dualEntry("scale_to_f16"),
     dualEntry("scale_to_bf16"),
+    dualEntry("relu_f16"),
+    dualEntry("relu_bf16"),
+    dualEntry("add_relu_f16"),
+    dualEntry("add_relu_bf16"),
+    dualEntry("rgb8_pack"),
+    dualEntry("conv3_narrow_f32_f32"),
+    dualEntry("conv3_narrow_f32_f16"),
+    dualEntry("conv3_narrow_f32_bf16"),
+    dualEntry("conv3_narrow_f16_f32"),
+    dualEntry("conv3_narrow_f16_f16"),
+    dualEntry("conv3_narrow_f16_bf16"),
+    dualEntry("conv3_narrow_bf16_f32"),
+    dualEntry("conv3_narrow_bf16_f16"),
+    dualEntry("conv3_narrow_bf16_bf16"),
 };
 
 // A pipeline is found by `Elt` ordinal, so a slot out of order launches another kernel.
@@ -842,6 +856,15 @@ pub fn eltAt(comptime base: []const u8, dt: Dt) Elt {
 
 /// The `copy` from `in` to `out` (u0 = n, u2 = dst offset, u3 = src offset). Only one
 /// side may be 16-bit when they differ.
+/// The `conv3_narrow` instance from an `in` source to an `out` result.
+pub fn eltConv3Narrow(in: Dt, out: Dt) Elt {
+    return switch (in) {
+        inline else => |i| switch (out) {
+            inline else => |o| @field(Elt, dual_table.conv3NarrowName(i, o)),
+        },
+    };
+}
+
 pub fn eltCopy(in: Dt, out: Dt) Elt {
     std.debug.assert(in == out or in == .f32 or out == .f32);
     return switch (in) {
@@ -1783,6 +1806,10 @@ pub const Context = struct {
     pipe_coop_f16w: vk.Pipeline = .null_handle,
     shader_coop_bf16w: vk.ShaderModule = .null_handle,
     pipe_coop_bf16w: vk.Pipeline = .null_handle, // native bf16 A/B coop GEMM (null = use f16 fallback)
+    /// `coopmat.ConvGemm` per [bf16 operands][f32 output], built at first use at the
+    /// live warp tile; a re-tile drops them.
+    conv_coop_pipes: [2][2]vk.Pipeline = @splat(@splat(.null_handle)),
+    conv_coop_shaders: [2][2]vk.ShaderModule = @splat(@splat(.null_handle)),
     /// int8 tensor-core GEMM s8*s8->s32 (present iff coop_i8_m != 0).
     shader_coop_i8: vk.ShaderModule = .null_handle,
     pipe_coop_i8: vk.Pipeline = .null_handle,
@@ -1832,6 +1859,8 @@ pub const Context = struct {
     y_buf: HostBuffer = .{},
     bias_buf: HostBuffer = .{},
     staging: HostBuffer = .{},
+    /// `tensorDownloadAt`'s landing area, host-cached (`ensureReadBuffer`).
+    readback: HostBuffer = .{},
     /// `uploadRecorded`'s ring, written from `batch_up_off` and free again once a
     /// submission has waited; `downloadMany`'s landing area.
     batch_up: HostBuffer = .{},
@@ -2612,7 +2641,7 @@ pub const Context = struct {
         const coop_warp_tile_n = want_n;
         // The fp8 GEMM's preferred 8 warps when this device holds their shared memory.
         const fp8_warps8 = coop_shape_ok and coopmat.coop_warps8 and fits: {
-            const probe = try coopmat.buildGemmShared(gpa, false, true, coopmat.coop_acc_h16, false, false, coop_m, coop_n, 64, 64);
+            const probe = try coopmat.buildGemmShared(gpa, false, true, coopmat.coop_acc_h16, false, false, coop_m, coop_n, 64, 64, null);
             defer gpa.free(probe);
             break :fits try spv.workgroupBytes(gpa, probe) <= rules.max_shared;
         };
@@ -2625,7 +2654,7 @@ pub const Context = struct {
                 // coopF16WDispatch, which is the dispatch that derives its grid from the
                 // tile. The fp8 variant has its own 8-warp geometry and its own dispatch,
                 // so it stays at 64 until that one is parameterized too.
-                const code = try coopmat.buildGemmShared(gpa, v[0], v[1], v[2], v[3], false, coop_m, coop_n, if (v[0]) coop_warp_tile else 64, if (v[0]) coop_warp_tile_n else 64);
+                const code = try coopmat.buildGemmShared(gpa, v[0], v[1], v[2], v[3], false, coop_m, coop_n, if (v[0]) coop_warp_tile else 64, if (v[0]) coop_warp_tile_n else 64, null);
                 defer gpa.free(code);
                 v[4].* = try batch.module(gpa, &d, device, rules, v[5], code) orelse .null_handle;
             }
@@ -2634,13 +2663,13 @@ pub const Context = struct {
             // Intel Alchemist advertises f32/s32 accumulate only, so asking for an
             // f16 accumulator there requests a config the driver never offered.
             if (coopmat.coop_acc_h16 and coop_acc_f16) {
-                const code = try coopmat.buildGemmShared(gpa, false, fp8_warps8, true, true, false, coop_m, coop_n, 64, 64);
+                const code = try coopmat.buildGemmShared(gpa, false, fp8_warps8, true, true, false, coop_m, coop_n, 64, 64, null);
                 defer gpa.free(code);
                 shader_coop_c16 = try batch.module(gpa, &d, device, rules, "coop GEMM, f16 C", code) orelse .null_handle;
             }
             // Native bf16 f16-weight-style GEMM (f16-weight path with bf16 A/B).
             if (coop_bf16) {
-                const code = try coopmat.buildGemmShared(gpa, true, false, false, false, true, coop_m, coop_n, coop_warp_tile, coop_warp_tile_n);
+                const code = try coopmat.buildGemmShared(gpa, true, false, false, false, true, coop_m, coop_n, coop_warp_tile, coop_warp_tile_n, null);
                 defer gpa.free(code);
                 shader_coop_bf16w = try batch.module(gpa, &d, device, rules, "coop GEMM, bf16", code) orelse .null_handle;
             }
@@ -3054,7 +3083,7 @@ pub const Context = struct {
                 self.freeDeviceBuffer(db.*);
             }
         }
-        for ([_]*HostBuffer{ &self.x_buf, &self.y_buf, &self.bias_buf, &self.staging, &self.batch_up, &self.batch_down }) |hb| {
+        for ([_]*HostBuffer{ &self.x_buf, &self.y_buf, &self.bias_buf, &self.staging, &self.readback, &self.batch_up, &self.batch_down }) |hb| {
             self.destroyHostBuffer(hb);
         }
         self.d.DestroyDescriptorPool(self.device, self.batch_pool, null);
@@ -3103,6 +3132,7 @@ pub const Context = struct {
         if (self.shader_coop_f16w != .null_handle) self.d.DestroyShaderModule(self.device, self.shader_coop_f16w, null);
         if (self.pipe_coop_bf16w != .null_handle) self.d.DestroyPipeline(self.device, self.pipe_coop_bf16w, null);
         if (self.shader_coop_bf16w != .null_handle) self.d.DestroyShaderModule(self.device, self.shader_coop_bf16w, null);
+        self.dropConvCoop();
         if (self.pipe_scores != .null_handle) self.d.DestroyPipeline(self.device, self.pipe_scores, null);
         if (self.shader_scores != .null_handle) self.d.DestroyShaderModule(self.device, self.shader_scores, null);
         if (self.pipe_scores_vae != .null_handle) self.d.DestroyPipeline(self.device, self.pipe_scores_vae, null);
@@ -3490,14 +3520,26 @@ pub const Context = struct {
 
     /// Grow-on-demand mapped host-visible storage buffer.
     fn ensureHostBuffer(self: *Context, hb: *HostBuffer, size: u64) Error![*]u8 {
+        return self.ensureHostBufferAs(hb, size, false);
+    }
+
+    /// `ensureHostBuffer` for a buffer the host READS: host-cached memory where the
+    /// device has it. The uncached kind every write goes through reads at a fraction
+    /// of a GB/s on the CPU side (a 12.6 MB download took 23 ms on NVIDIA).
+    fn ensureReadBuffer(self: *Context, hb: *HostBuffer, size: u64) Error![*]u8 {
+        return self.ensureHostBufferAs(hb, size, true);
+    }
+
+    fn ensureHostBufferAs(self: *Context, hb: *HostBuffer, size: u64, cached: bool) Error![*]u8 {
         if (hb.size >= size) return hb.mapped.?;
         self.destroyHostBuffer(hb);
         const alloc_size = std.math.ceilPowerOfTwo(u64, @max(size, 1 << 16)) catch return error.OutOfMemory;
-        const db = try self.createBuffer(
-            alloc_size,
-            vk.BufferUsage.storage_buffer | vk.BufferUsage.transfer_src | vk.BufferUsage.transfer_dst,
-            vk.MemoryProperty.host_visible | vk.MemoryProperty.host_coherent,
-        );
+        const usage = vk.BufferUsage.storage_buffer | vk.BufferUsage.transfer_src | vk.BufferUsage.transfer_dst;
+        const coherent = vk.MemoryProperty.host_visible | vk.MemoryProperty.host_coherent;
+        const db = (if (cached) self.createBuffer(alloc_size, usage, coherent | vk.MemoryProperty.host_cached) catch |err| switch (err) {
+            error.NoSuitableDevice => null,
+            else => return err,
+        } else null) orelse try self.createBuffer(alloc_size, usage, coherent);
         var mapped: ?*anyopaque = null;
         try check(self.d.MapMemory(self.device, db.mem, 0, vk.WHOLE_SIZE, 0, &mapped));
         hb.* = .{ .buf = db.buf, .mem = db.mem, .size = alloc_size, .mapped = @ptrCast(mapped.?) };
@@ -3854,7 +3896,7 @@ pub const Context = struct {
         }
         var total: u64 = 0;
         for (parts) |p| total += std.mem.alignForward(u64, p.out.len, 16);
-        const mapped = try self.ensureHostBuffer(&self.batch_down, total);
+        const mapped = try self.ensureReadBuffer(&self.batch_down, total);
         const before: vk.MemoryBarrier = .{ .src_access_mask = vk.Access.shader_write, .dst_access_mask = vk.Access.transfer_read };
         self.d.CmdPipelineBarrier(self.cmd, vk.PipelineStage.compute_shader, vk.PipelineStage.transfer, 0, 1, @ptrCast(&before), 0, null, 0, null);
         var at: u64 = 0;
@@ -3923,17 +3965,17 @@ pub const Context = struct {
         if (self.batching) try self.flushBatch();
         const cb = self.nowCmd();
         const chunk: u64 = 256 << 20;
-        const mapped = try self.ensureHostBuffer(&self.staging, @min(@as(u64, out.len), chunk));
+        const mapped = try self.ensureReadBuffer(&self.readback, @min(@as(u64, out.len), chunk));
         var off: u64 = 0;
         while (off < out.len) {
             const n: u64 = @min(chunk, out.len - off);
             try self.beginCmdBuf(cb);
             const region: vk.BufferCopy = .{ .src_offset = db.off + src_off + off, .dst_offset = 0, .size = n };
-            self.d.CmdCopyBuffer(cb, db.buf, self.staging.buf, 1, @ptrCast(&region));
+            self.d.CmdCopyBuffer(cb, db.buf, self.readback.buf, 1, @ptrCast(&region));
             const to_host: vk.BufferMemoryBarrier = .{
                 .src_access_mask = vk.Access.transfer_write,
                 .dst_access_mask = vk.Access.host_read,
-                .buffer = self.staging.buf,
+                .buffer = self.readback.buf,
                 .offset = 0,
                 .size = vk.WHOLE_SIZE,
             };
@@ -5282,7 +5324,7 @@ pub const Context = struct {
 
     /// Whether a coop GEMM from `x` to `y` runs bf16 operands: when either side is bf16,
     /// since a bf16 chain carries values an f16 operand cannot hold.
-    fn coopOperandBf16(self: *const Context, x: DeviceBuffer, y: DeviceBuffer) Error!bool {
+    pub fn coopOperandBf16(self: *const Context, x: DeviceBuffer, y: DeviceBuffer) Error!bool {
         const bf = x.dt == .bf16 or y.dt == .bf16;
         if (bf and self.pipe_coop_bf16w == .null_handle) return error.UnsupportedDType;
         std.debug.assert(bf or self.pipe_coop_f16w != .null_handle);
@@ -5539,13 +5581,13 @@ pub const Context = struct {
         }
         const sg: ?u32 = if (self.coop_pinned_subgroup != 0) self.coop_pinned_subgroup else null;
         {
-            const code = try coopmat.buildGemmShared(gpa, true, false, false, false, false, self.coop_m, self.coop_n, wm, wn);
+            const code = try coopmat.buildGemmShared(gpa, true, false, false, false, false, self.coop_m, self.coop_n, wm, wn, null);
             defer gpa.free(code);
             new_f16w = try createModule(gpa, &self.d, self.device, self.module_rules, "coop GEMM, f16 weights", code) orelse return error.KernelExceedsDevice;
             _ = try createCoopPipe(self.io, &self.d, self.device, self.pipe_cache, self.has_feedback, new_f16w, self.pipeline_layout, sg, &new_f16w_pipe);
         }
         if (self.pipe_coop_bf16w != .null_handle) {
-            const code = try coopmat.buildGemmShared(gpa, true, false, false, false, true, self.coop_m, self.coop_n, wm, wn);
+            const code = try coopmat.buildGemmShared(gpa, true, false, false, false, true, self.coop_m, self.coop_n, wm, wn, null);
             defer gpa.free(code);
             new_bf16w = try createModule(gpa, &self.d, self.device, self.module_rules, "coop GEMM, bf16", code) orelse return error.KernelExceedsDevice;
             _ = try createCoopPipe(self.io, &self.d, self.device, self.pipe_cache, self.has_feedback, new_bf16w, self.pipeline_layout, sg, &new_bf16w_pipe);
@@ -5561,6 +5603,7 @@ pub const Context = struct {
             self.pipe_coop_bf16w = new_bf16w_pipe;
             self.shader_coop_bf16w = new_bf16w;
         }
+        self.dropConvCoop();
         // The padded extents move with the tile, and every k-major weight already
         // cached was laid out for the OLD coopNPad. Drop the cache so each is rebuilt.
         self.coop_wg_m = 2 * wm;
@@ -6137,6 +6180,70 @@ pub const Context = struct {
         self.d.CmdPushConstants(self.cmd, self.pipeline_layout, vk.ShaderStage.compute, 0, 16, &push);
         self.dispatch(@intCast(n_pad / self.coop_wg_n), @intCast(m_pad / self.coop_wg_m), 1);
         try self.opEnd();
+    }
+
+    fn dropConvCoop(self: *Context) void {
+        for (&self.conv_coop_pipes, &self.conv_coop_shaders) |*pr, *sr| for (pr, sr) |*p, *s| {
+            if (p.* != .null_handle) self.d.DestroyPipeline(self.device, p.*, null);
+            if (s.* != .null_handle) self.d.DestroyShaderModule(self.device, s.*, null);
+            p.* = .null_handle;
+            s.* = .null_handle;
+        };
+    }
+
+    /// The output columns one `opConvCoopFused` workgroup covers.
+    pub const conv_coop_wgn: u32 = 64;
+
+    /// The implicit-GEMM conv pipeline (`coopmat.ConvGemm`), or null where the device
+    /// has no coop GEMM for these operands or cannot build it.
+    fn convCoopPipe(self: *Context, bf: bool, out_f32: bool) Error!?vk.Pipeline {
+        const base = if (bf) self.pipe_coop_bf16w else self.pipe_coop_f16w;
+        if (base == .null_handle) return null;
+        const slot = &self.conv_coop_pipes[@intFromBool(bf)][@intFromBool(out_f32)];
+        if (slot.* != .null_handle) return slot.*;
+        const wm = self.coop_wg_m / 2;
+        const wn = conv_coop_wgn / 2;
+        if (!coopTileFits(wm, wn, self.coop_m, self.coop_n, self.max_shared_bytes, self.max_wg_invocations)) return null;
+        const gpa = transient;
+        const code = try coopmat.buildGemmShared(gpa, true, false, false, false, bf, self.coop_m, self.coop_n, wm, wn, .{ .out_f32 = out_f32 });
+        defer gpa.free(code);
+        const sh = &self.conv_coop_shaders[@intFromBool(bf)][@intFromBool(out_f32)];
+        sh.* = try createModule(gpa, &self.d, self.device, self.module_rules, "coop implicit-GEMM conv", code) orelse return null;
+        const sg: ?u32 = if (self.coop_pinned_subgroup != 0) self.coop_pinned_subgroup else null;
+        _ = try createCoopPipe(self.io, &self.d, self.device, self.pipe_cache, self.has_feedback, sh.*, self.pipeline_layout_e, sg, slot);
+        return slot.*;
+    }
+
+    /// The first `m` output positions of a 3x3 convolution from `taps.first` (a whole
+    /// number of `coop_wg_m` tiles) as an implicit GEMM (`coopmat.ConvGemm`): `y[p][co]`
+    /// = conv(src) + bias, then relu when `relu`. `src` is at the coop operand type, `y`
+    /// at it or f32. False when the device has no pipeline for it; nothing ran then.
+    pub fn opConvCoopFused(self: *Context, y: DeviceBuffer, src: DeviceBuffer, m: usize, cv: ops.conv.Conv2d, taps: dual_table.ConvTaps, bias_buf: vk.Buffer, relu: bool) Error!bool {
+        const bf = try self.coopOperandBf16(src, y);
+        std.debug.assert(src.dt == (if (bf) Dt.bf16 else Dt.f16) and (y.dt == src.dt or y.dt == .f32));
+        std.debug.assert(m % self.coop_wg_m == 0 and cv.co % conv_coop_wgn == 0 and cv.ci % 32 == 0);
+        const pipe = (try self.convCoopPipe(bf, y.dt == .f32)) orelse return false;
+        const w_buf = try self.convWeight16(cv, bf);
+        const up = taps.mode == 1;
+        const C = coopmat.ConvGemm;
+        const flags: u32 = (if (up) C.flag_up else 0) | (if (taps.mode == 2) C.flag_stride2 else 0) | (if (relu) C.flag_relu else 0);
+        const push: EltPush = .{
+            .u0 = @intCast(cv.co | self.coopNPad(cv.co) << 16),
+            .u1 = @intCast(std.mem.alignForward(usize, 9 * cv.ci, 64)),
+            .u2 = @intCast(cv.ci | taps.src_w << 16),
+            .u3 = @intCast(taps.extent_h | (if (up) taps.out_w else taps.src_w) << 16),
+            .u4 = @intCast(taps.out_w),
+            .u5 = @intCast(taps.first),
+            .u6 = flags,
+        };
+        try self.opBegin();
+        const set = self.bindViews(.{ src, raw(bias_buf), y, raw(w_buf) });
+        try self.bind(self.cmd, pipe);
+        self.bindSet(self.pipeline_layout_e, set);
+        self.d.CmdPushConstants(self.cmd, self.pipeline_layout_e, vk.ShaderStage.compute, 0, @sizeOf(EltPush), &push);
+        self.dispatch(@intCast(cv.co / conv_coop_wgn), @intCast(m / self.coop_wg_m), 1);
+        try self.opEnd();
+        return true;
     }
 
     /// A band of `m` output positions of a 3x3 convolution on the f16 (or bf16) coop
@@ -7608,6 +7715,10 @@ pub const Context = struct {
                 if (@field(self, name) == p) return name;
             } else if (@typeInfo(FieldType) == .array and @typeInfo(FieldType).array.child == vk.Pipeline) {
                 for (@field(self, name), 0..) |e, i| if (e == p) return std.mem.print(buf, "{s}[{d}]", .{ name, i }) catch name;
+            } else if (@typeInfo(FieldType) == .array and @typeInfo(FieldType).array.child == [2]vk.Pipeline) {
+                for (@field(self, name), 0..) |row, i| for (row, 0..) |e, j| {
+                    if (e == p) return std.mem.print(buf, "{s}[{d}][{d}]", .{ name, i, j }) catch name;
+                };
             }
         }
         return "?";
