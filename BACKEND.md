@@ -789,7 +789,7 @@ Gates: `zig build test` (SenseNova's layout offsets pinned against
 | GroupNorm (Welford) | ✅ | `gn_stats`/`gn_combine`/`gn_apply` | ↤ same names | ↤ | f32/h16 |
 | im2col | ✅ | `im2col`, `im2col_sd` | ↤ | ↤ | f32/h16 |
 | 3x3 patch into 16-bit operand | | `im2col_h16`/`im2col_bf16` (`opConvCoop`) | `opConvGemm16` | ↤ | f16/bf16 |
-| 3x3 conv as an implicit GEMM (no patch; stride 1, 2 and the fused upsample) | | `coopmat.ConvGemm` (`opConvCoopFused`): whole 128-row tiles, 128 columns where `co` allows (64 else), bias and relu in the epilogue, the rest of the rows through `opConvCoop` | `hconv_pipe`/`bconv_pipe` (`opConvPipe`): bias, residual and relu in the epilogue | ↤ | a 16-bit source at the operand type, `ci % 32 == 0`, `co % 64 == 0`; out at it or f32 |
+| 3x3 conv as an implicit GEMM (no patch; stride 1, 2 and the fused upsample) | | `coopmat.ConvGemm` (`opConvCoopFused`): `ci % 8 == 0`, a 16-bit source at the operand type or f32 (cast on load with `act_div`), out at it or f32; whole 128-row tiles, the rest through `opConvCoop`; 128 columns where `co` allows, 64 else, and any other `co` over the padded width into `y_pad` + `bias_compact`; bias and relu in the epilogue | `hconv_pipe`/`bconv_pipe` (`opConvPipe`): a 16-bit source at the operand type, `ci % 32 == 0`, `co % 64 == 0`; bias, residual and relu in the epilogue | ↤ | |
 | 3x3 conv with `co <= 4` | | `conv3_narrow` (dual) | ↤ | ↤ | any source, f32 repacked weight |
 | f32 [0,1] to RGB8 bytes | ✅ | `rgb8_pack` (dual) | ↤ | ↤ | the approx VAEs' last step |
 | nearest-2× upsample | explicit | fused into im2col | fused into im2col | ↤ | — |

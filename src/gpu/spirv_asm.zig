@@ -124,6 +124,8 @@ const opcodes = std.StaticStringMap(OpInfo).initComptime(.{
     .{ "OpFSub", OpInfo{ .opcode = 131, .result = .typed } },
     .{ "OpIMul", OpInfo{ .opcode = 132, .result = .typed } },
     .{ "OpFMul", OpInfo{ .opcode = 133, .result = .typed } },
+    .{ "OpVectorTimesScalar", OpInfo{ .opcode = 142, .result = .typed } },
+    .{ "OpMatrixTimesScalar", OpInfo{ .opcode = 143, .result = .typed } },
     .{ "OpUDiv", OpInfo{ .opcode = 134, .result = .typed } },
     .{ "OpSDiv", OpInfo{ .opcode = 135, .result = .typed } },
     .{ "OpFDiv", OpInfo{ .opcode = 136, .result = .typed } },

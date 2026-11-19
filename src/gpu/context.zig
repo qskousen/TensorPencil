@@ -1810,8 +1810,8 @@ pub const Context = struct {
     pipe_coop_bf16w: vk.Pipeline = .null_handle, // native bf16 A/B coop GEMM (null = use f16 fallback)
     /// `coopmat.ConvGemm` per bf16 operands, f32 output and column tile
     /// (`convCoopSlot`), built at first use at the live warp tile; a re-tile drops them.
-    conv_coop_pipes: [8]vk.Pipeline = @splat(.null_handle),
-    conv_coop_shaders: [8]vk.ShaderModule = @splat(.null_handle),
+    conv_coop_pipes: [16]vk.Pipeline = @splat(.null_handle),
+    conv_coop_shaders: [16]vk.ShaderModule = @splat(.null_handle),
     /// int8 tensor-core GEMM s8*s8->s32 (present iff coop_i8_m != 0).
     shader_coop_i8: vk.ShaderModule = .null_handle,
     pipe_coop_i8: vk.Pipeline = .null_handle,
@@ -6220,23 +6220,23 @@ pub const Context = struct {
         return if (co % 128 == 0) 128 else conv_coop_wgn_min;
     }
 
-    fn convCoopSlot(bf: bool, out_f32: bool, wgn: u32) usize {
-        return @as(usize, @intFromBool(bf)) * 4 + @as(usize, @intFromBool(out_f32)) * 2 + @intFromBool(wgn != conv_coop_wgn_min);
+    fn convCoopSlot(bf: bool, out_f32: bool, wgn: u32, src_f32: bool) usize {
+        return @as(usize, @intFromBool(src_f32)) * 8 + @as(usize, @intFromBool(bf)) * 4 + @as(usize, @intFromBool(out_f32)) * 2 + @intFromBool(wgn != conv_coop_wgn_min);
     }
 
     /// The implicit-GEMM conv pipeline (`coopmat.ConvGemm`) at column tile `wgn`, or null
     /// where the device has no coop GEMM for these operands or cannot build it.
-    fn convCoopPipe(self: *Context, bf: bool, out_f32: bool, wgn: u32) Error!?vk.Pipeline {
+    fn convCoopPipe(self: *Context, bf: bool, out_f32: bool, wgn: u32, src_f32: bool) Error!?vk.Pipeline {
         const base = if (bf) self.pipe_coop_bf16w else self.pipe_coop_f16w;
         if (base == .null_handle) return null;
-        const at = convCoopSlot(bf, out_f32, wgn);
+        const at = convCoopSlot(bf, out_f32, wgn, src_f32);
         const slot = &self.conv_coop_pipes[at];
         if (slot.* != .null_handle) return slot.*;
         const wm = self.coop_wg_m / 2;
         const wn = wgn / 2;
         if (!coopTileFits(wm, wn, self.coop_m, self.coop_n, self.max_shared_bytes, self.max_wg_invocations)) return null;
         const gpa = transient;
-        const code = try coopmat.buildGemmShared(gpa, true, false, false, false, bf, self.coop_m, self.coop_n, wm, wn, .{ .out_f32 = out_f32 });
+        const code = try coopmat.buildGemmShared(gpa, true, false, false, false, bf, self.coop_m, self.coop_n, wm, wn, .{ .out_f32 = out_f32, .src_f32 = src_f32 });
         defer gpa.free(code);
         const sh = &self.conv_coop_shaders[at];
         sh.* = try createModule(gpa, &self.d, self.device, self.module_rules, "coop implicit-GEMM conv", code) orelse return null;
@@ -6248,35 +6248,78 @@ pub const Context = struct {
 
     /// The first `m` output positions of a 3x3 convolution from `taps.first` (a whole
     /// number of `coop_wg_m` tiles) as an implicit GEMM (`coopmat.ConvGemm`): `y[p][co]`
-    /// = conv(src) + bias, then relu when `relu`. `src` is at the coop operand type, `y`
-    /// at it or f32. False when the device has no pipeline for it; nothing ran then.
-    pub fn opConvCoopFused(self: *Context, y: DeviceBuffer, src: DeviceBuffer, m: usize, cv: ops.conv.Conv2d, taps: dual_table.ConvTaps, bias_buf: vk.Buffer, relu: bool) Error!bool {
+    /// = conv(src) + bias, then relu when `relu`. `src` is at the coop operand type or
+    /// f32 (cast on load, divided by `act_div` and multiplied back), `y` at the operand
+    /// type or f32. False when the device has no pipeline for it; nothing ran then.
+    pub fn opConvCoopFused(self: *Context, y: DeviceBuffer, src: DeviceBuffer, m: usize, cv: ops.conv.Conv2d, taps: dual_table.ConvTaps, bias_buf: vk.Buffer, relu: bool, act_div: f32) Error!bool {
         const bf = try self.coopOperandBf16(src, y);
-        std.debug.assert(src.dt == (if (bf) Dt.bf16 else Dt.f16) and (y.dt == src.dt or y.dt == .f32));
-        std.debug.assert(m % self.coop_wg_m == 0 and cv.co % conv_coop_wgn_min == 0 and cv.ci % 32 == 0);
-        const wgn = convCoopWgn(cv.co);
-        const pipe = (try self.convCoopPipe(bf, y.dt == .f32, wgn)) orelse return false;
+        const op: Dt = if (bf) .bf16 else .f16;
+        const src32 = src.dt == .f32;
+        std.debug.assert((src.dt == op or (src32 and !bf)) and (y.dt == op or y.dt == .f32));
+        std.debug.assert(src32 or act_div == 1.0);
+        std.debug.assert(m % self.coop_wg_m == 0 and cv.ci % 8 == 0);
+        const n_pad = self.coopNPad(cv.co);
+        // A `co` that is not whole column tiles runs over the weight's zero-padded
+        // width into `y_pad`, in bands, and `bias_compact` adds the bias and compacts it.
+        const padded = cv.co % conv_coop_wgn_min != 0;
+        std.debug.assert(!(padded and relu));
+        const width = if (padded) n_pad else cv.co;
+        const wgn = convCoopWgn(width);
+        const out32 = padded or y.dt == .f32;
+        const pipe = (try self.convCoopPipe(bf, out32, wgn, src32)) orelse return false;
         const w_buf = try self.convWeight16(cv, bf);
         const up = taps.mode == 1;
         const C = coopmat.ConvGemm;
         const flags: u32 = (if (up) C.flag_up else 0) | (if (taps.mode == 2) C.flag_stride2 else 0) | (if (relu) C.flag_relu else 0);
-        const push: EltPush = .{
-            .u0 = @intCast(cv.co | self.coopNPad(cv.co) << 16),
+        var push: EltPush = .{
+            .u0 = @intCast(width | n_pad << 16),
             .u1 = @intCast(std.mem.alignForward(usize, 9 * cv.ci, 64)),
             .u2 = @intCast(cv.ci | taps.src_w << 16),
             .u3 = @intCast(taps.extent_h | (if (up) taps.out_w else taps.src_w) << 16),
             .u4 = @intCast(taps.out_w),
             .u5 = @intCast(taps.first),
             .u6 = flags,
+            .f0 = act_div,
         };
+        if (!padded) {
+            try self.convCoopDispatch(pipe, src, raw(bias_buf), y, w_buf, push, width / wgn, m / self.coop_wg_m);
+            return true;
+        }
+        std.debug.assert(n_pad <= conv_zero_bias.len);
+        const zeros = try self.smallBuffer(std.mem.sliceAsBytes(&conv_zero_bias));
+        const band = @min(m, @max(self.coop_wg_m, (conv_pad_band_bytes / (n_pad * 4)) / self.coop_wg_m * self.coop_wg_m));
+        try self.ensureDeviceBuffer(&self.y_pad, band * n_pad * 4);
+        var r0: usize = 0;
+        while (r0 < m) : (r0 += band) {
+            const rows = @min(band, m - r0);
+            push.u5 = @intCast(taps.first + r0);
+            try self.convCoopDispatch(pipe, src, raw(zeros), self.y_pad, w_buf, push, width / wgn, rows / self.coop_wg_m);
+            try self.opElt(eltAt("bias_compact", y.dt), self.y_pad, raw(bias_buf), null, y, .{
+                .u0 = @intCast(rows * cv.co),
+                .u1 = @intCast(cv.co),
+                .u2 = @intCast(n_pad),
+                .u3 = @intCast(r0 * cv.co),
+                .u4 = 0,
+                .f0 = 1.0,
+            }, rows * cv.co, 1, 1);
+        }
+        return true;
+    }
+
+    /// A bias of zeros for `opConvCoopFused`'s padded columns. Always handed over whole:
+    /// `smallBuffer` keys on the pointer, so a shorter slice would be served this one.
+    const conv_zero_bias: [8192]f32 = @splat(0);
+    /// `y_pad`'s cap per band of `opConvCoopFused`'s padded columns.
+    const conv_pad_band_bytes: usize = 256 << 20;
+
+    fn convCoopDispatch(self: *Context, pipe: vk.Pipeline, src: DeviceBuffer, bias: DeviceBuffer, y: DeviceBuffer, w_buf: vk.Buffer, push: EltPush, gx: usize, gy: usize) Error!void {
         try self.opBegin();
-        const set = self.bindViews(.{ src, raw(bias_buf), y, raw(w_buf) });
+        const set = self.bindViews(.{ src, bias, y, raw(w_buf) });
         try self.bind(self.cmd, pipe);
         self.bindSet(self.pipeline_layout_e, set);
         self.d.CmdPushConstants(self.cmd, self.pipeline_layout_e, vk.ShaderStage.compute, 0, @sizeOf(EltPush), &push);
-        self.dispatch(@intCast(cv.co / wgn), @intCast(m / self.coop_wg_m), 1);
+        self.dispatch(@intCast(gx), @intCast(gy), 1);
         try self.opEnd();
-        return true;
     }
 
     /// A band of `m` output positions of a 3x3 convolution on the f16 (or bf16) coop

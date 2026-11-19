@@ -2351,9 +2351,9 @@ pub fn coopWgn(warps8: bool) u32 {
 pub const subgroup_lanes: u32 = 32;
 
 /// `buildGemmShared` as an implicit-GEMM 3x3 convolution: A is never materialized,
-/// each 32-deep sub-slab of a row is 32 channels of the one tap it lies in, read
-/// from the channel-last source (binding 0) at the row's output position,
-/// `im2col_sd`'s tap math, zero in the padding. B is the conv's k-major coop weight
+/// each 8-channel quad of a row's sub-slab is read from the one tap it lies in, from
+/// the channel-last source (binding 0) at the row's output position, `im2col_sd`'s
+/// tap math, zero in the padding and past the patch. B is the conv's k-major coop weight
 /// (binding 3), binding 1 the f32 bias, binding 2 the `[m][co]` output. The epilogue
 /// adds the bias, applies the relu when asked, and stores at the output's type with
 /// no padding, which is why a launch covers whole wg tiles only.
@@ -2361,21 +2361,31 @@ pub const subgroup_lanes: u32 = 32;
 /// Pushes `EltPush`: u0 = co | n_pad << 16 (the weight's row stride), u1 = k_pad,
 /// u2 = ci | src w << 16, u3 = grid h | grid w << 16 (where the taps pad: the output
 /// grid when upsampling), u4 = out w, u5 = first position, u6 = flags (1 fused
-/// nearest-2x upsample, 2 stride 2, 4 relu). Requires ci % 32 == 0.
+/// nearest-2x upsample, 2 stride 2, 4 relu). Requires ci % 8 == 0.
 pub const ConvGemm = struct {
     /// The output is f32 rather than the operand's 16-bit type.
     out_f32: bool,
+    /// The source is f32: divided by `act_div` (push f0) as it is cast to the f16
+    /// operand, and the accumulators multiplied back before the bias, so a value past
+    /// f16's range survives the cast.
+    src_f32: bool = false,
 
     pub const flag_up: u32 = 1;
     pub const flag_stride2: u32 = 2;
     pub const flag_relu: u32 = 4;
 };
 
-/// One output fragment of the conv epilogue: `acc` plus the bias tile's columns at
+/// One output fragment of the conv epilogue: `acc` (times `act_div` for an f32 source)
+/// plus the bias tile's columns at
 /// `wn + coln`, floored at `%pfloor` (0 for a relu, -inf otherwise) element by
 /// element through a Function variable, since a fragment's element order is the
 /// driver's. Returns the fragment to store, converted to the output's type.
-fn convEpilogue(em: *Emit, kp: anytype, nm: anytype, acc: u32, wn: u32, coln: []const u8, wgn: u32, out_f32: bool, block: *[]const u8) !u32 {
+fn convEpilogue(em: *Emit, kp: anytype, nm: anytype, acc_in: u32, wn: u32, coln: []const u8, wgn: u32, out_f32: bool, src_f32: bool, block: *[]const u8) !u32 {
+    var acc = acc_in;
+    if (src_f32) {
+        acc = em.id();
+        try em.line("%t{d} = OpMatrixTimesScalar %mat_c %t{d} %pdiv", .{ acc, acc_in });
+    }
     const boff = em.id();
     try em.line("%t{d} = OpIAdd %u32 %t{d} %{s}", .{ boff, wn, coln });
     const bptr = em.id();
@@ -2470,6 +2480,8 @@ pub fn buildGemmShared(
     std.debug.assert(!c_h16 or acc_h16);
     std.debug.assert(conv == null or (b_f16 and !warps8 and !acc_h16 and !c_h16));
     const cv_f32 = if (conv) |c| c.out_f32 else false;
+    const cv_src32 = if (conv) |c| c.src_f32 else false;
+    std.debug.assert(!cv_src32 or !bf16);
     // A slab geometry: A_ROWS rows x 32 k f16 per sub-slab at base A_BASE of
     // the shared array. The row stride can carry padding to spread shared-
     // memory banks, but stride 34 measured neutral vs 32 (the driver's coop
@@ -2672,6 +2684,12 @@ pub fn buildGemmShared(
         try em.line("%vbiassh = OpVariable %ptr_wg_biassh Workgroup", .{});
         try em.line("%c_f32_ninf = OpConstant %f32 {d}", .{@as(u32, 0xff800000)});
         try em.line("%c_v4u_0 = OpConstantNull %v4u32", .{});
+        if (cv_src32) {
+            try em.line("%v4f32 = OpTypeVector %f32 4", .{});
+            try em.line("%v4f16 = OpTypeVector %f16 4", .{});
+            try em.line("%v2u32 = OpTypeVector %u32 2", .{});
+            try em.line("%c_f32_1 = OpConstant %f32 {d}", .{@as(u32, 0x3f800000)});
+        }
         // `Emit.openLoop`'s counter constants.
         try em.line("%cu_0 = OpConstant %u32 0", .{});
         try em.line("%cu_1 = OpConstant %u32 1", .{});
@@ -2775,6 +2793,10 @@ pub fn buildGemmShared(
         try em.line("%t{d} = OpINotEqual %bool %t{d} %c_u0", .{ rlb, rl });
         try em.line("%pfloor = OpSelect %f32 %t{d} %c_f32_0 %c_f32_ninf", .{rlb});
         try em.line("%pk9 = OpIMul %u32 %pci %{s}", .{try kp.get(9)});
+        if (cv_src32) {
+            try em.line("%pdiv = OpBitcast %f32 %pw6", .{});
+            try em.line("%pinvdiv = OpFDiv %f32 %c_f32_1 %pdiv", .{});
+        }
     }
 
     const warp_m = em.id();
@@ -3039,6 +3061,7 @@ pub fn buildGemmShared(
         c_j: [8][]const u8,
         a_inv: [4]u32,
         conv: bool,
+        src_f32: bool,
         y1: [4]u32,
         x1: [4]u32,
 
@@ -3064,22 +3087,26 @@ pub fn buildGemmShared(
         /// or past the patch. The load index of a zero is 0, so it stays in bounds.
         fn gather(st: @This(), kb: []const u8) ![4]u32 {
             const e = st.em;
-            const tap = e.id();
-            try e.line("%t{d} = OpUDiv %u32 %{s} %pci", .{ tap, kb });
-            const tci = e.id();
-            try e.line("%t{d} = OpIMul %u32 %t{d} %pci", .{ tci, tap });
-            const cb = e.id();
-            try e.line("%t{d} = OpISub %u32 %{s} %t{d}", .{ cb, kb, tci });
-            const dy = e.id();
-            try e.line("%t{d} = OpUDiv %u32 %t{d} %c_u3", .{ dy, tap });
-            const dy3 = e.id();
-            try e.line("%t{d} = OpIMul %u32 %t{d} %c_u3", .{ dy3, dy });
-            const dx = e.id();
-            try e.line("%t{d} = OpISub %u32 %t{d} %t{d}", .{ dx, tap, dy3 });
-            const kin = e.id();
-            try e.line("%t{d} = OpULessThan %bool %{s} %pk9", .{ kin, kb });
             var quads: [4]u32 = undefined;
             for (0..st.aq) |i| {
+                // The quad's own tap: with ci a multiple of 8 a quad never straddles
+                // one, where a whole 32-deep slab may.
+                const kq = e.id();
+                try e.line("%t{d} = OpIAdd %u32 %{s} %t{d}", .{ kq, kb, st.a_inv[i] });
+                const tap = e.id();
+                try e.line("%t{d} = OpUDiv %u32 %t{d} %pci", .{ tap, kq });
+                const tci = e.id();
+                try e.line("%t{d} = OpIMul %u32 %t{d} %pci", .{ tci, tap });
+                const cq = e.id();
+                try e.line("%t{d} = OpISub %u32 %t{d} %t{d}", .{ cq, kq, tci });
+                const dy = e.id();
+                try e.line("%t{d} = OpUDiv %u32 %t{d} %c_u3", .{ dy, tap });
+                const dy3 = e.id();
+                try e.line("%t{d} = OpIMul %u32 %t{d} %c_u3", .{ dy3, dy });
+                const dx = e.id();
+                try e.line("%t{d} = OpISub %u32 %t{d} %t{d}", .{ dx, tap, dy3 });
+                const kin = e.id();
+                try e.line("%t{d} = OpULessThan %bool %t{d} %pk9", .{ kin, kq });
                 const ty = e.id();
                 try e.line("%t{d} = OpIAdd %u32 %t{d} %t{d}", .{ ty, st.y1[i], dy });
                 const tx = e.id();
@@ -3102,10 +3129,44 @@ pub fn buildGemmShared(
                 try e.line("%t{d} = OpIAdd %u32 %t{d} %t{d}", .{ pix, row, sx });
                 const pc = e.id();
                 try e.line("%t{d} = OpIMul %u32 %t{d} %pci", .{ pc, pix });
-                const pcb = e.id();
-                try e.line("%t{d} = OpIAdd %u32 %t{d} %t{d}", .{ pcb, pc, cb });
                 const el = e.id();
-                try e.line("%t{d} = OpIAdd %u32 %t{d} %t{d}", .{ el, pcb, st.a_inv[i] });
+                try e.line("%t{d} = OpIAdd %u32 %t{d} %t{d}", .{ el, pc, cq });
+                if (st.src_f32) {
+                    // Eight f32 in two loads, scaled and cast to the eight f16 a quad holds.
+                    const q = e.id();
+                    try e.line("%t{d} = OpShiftRightLogical %u32 %t{d} %c_u2", .{ q, el });
+                    const qs = e.id();
+                    try e.line("%t{d} = OpSelect %u32 %t{d} %t{d} %c_u0", .{ qs, ok, q });
+                    var words: [4]u32 = undefined;
+                    for (0..2) |half| {
+                        var qi = qs;
+                        if (half == 1) {
+                            qi = e.id();
+                            try e.line("%t{d} = OpIAdd %u32 %t{d} %c_u1", .{ qi, qs });
+                        }
+                        const qptr = e.id();
+                        try e.line("%t{d} = OpAccessChain %ptr_sb4_v4 %va4 %c_u0 %t{d}", .{ qptr, qi });
+                        const ld = e.id();
+                        try e.line("%t{d} = OpLoad %v4u32 %t{d}", .{ ld, qptr });
+                        const f = e.id();
+                        try e.line("%t{d} = OpBitcast %v4f32 %t{d}", .{ f, ld });
+                        const sc = e.id();
+                        try e.line("%t{d} = OpVectorTimesScalar %v4f32 %t{d} %pinvdiv", .{ sc, f });
+                        const hv = e.id();
+                        try e.line("%t{d} = OpFConvert %v4f16 %t{d}", .{ hv, sc });
+                        const pw = e.id();
+                        try e.line("%t{d} = OpBitcast %v2u32 %t{d}", .{ pw, hv });
+                        for (0..2) |c| {
+                            words[half * 2 + c] = e.id();
+                            try e.line("%t{d} = OpCompositeExtract %u32 %t{d} {d}", .{ words[half * 2 + c], pw, c });
+                        }
+                    }
+                    const packed_q = e.id();
+                    try e.line("%t{d} = OpCompositeConstruct %v4u32 %t{d} %t{d} %t{d} %t{d}", .{ packed_q, words[0], words[1], words[2], words[3] });
+                    quads[i] = e.id();
+                    try e.line("%t{d} = OpSelect %v4u32 %t{d} %t{d} %c_v4u_0", .{ quads[i], ok, packed_q });
+                    continue;
+                }
                 const q = e.id();
                 try e.line("%t{d} = OpShiftRightLogical %u32 %t{d} %c_u3", .{ q, el });
                 const qs = e.id();
@@ -3153,6 +3214,7 @@ pub fn buildGemmShared(
         .c_j = .{ "c_u0", "c_u1", "c_u2", "c_u3", "c_u4", "c_u5", "c_u6", "c_u7" },
         .a_inv = a_inv_t,
         .conv = conv != null,
+        .src_f32 = cv_src32,
         .y1 = ay1_t,
         .x1 = ax1_t,
     };
@@ -3320,7 +3382,7 @@ pub fn buildGemmShared(
                 cval = cv;
             }
             if (conv != null) {
-                cval = try convEpilogue(&em, kp, nm, cval, wn64, c_coln[nt], WGN, cv_f32, &epi_block);
+                cval = try convEpilogue(&em, kp, nm, cval, wn64, c_coln[nt], WGN, cv_f32, cv_src32, &epi_block);
             }
             try em.line("OpCooperativeMatrixStoreKHR %t{d} %t{d} %c_u0 %pn", .{ cptr, cval });
         }
@@ -5064,9 +5126,10 @@ test "the implicit-GEMM conv assembles at every operand, output and fragment sha
     const ta = std.testing.allocator;
     for ([_]bool{ false, true }) |bf| for ([_]bool{ false, true }) |out_f32| for ([_][2]u32{ .{ 16, 16 }, .{ 8, 8 } }) |fr| {
         errdefer std.debug.print("conv coop bf16={} out_f32={} frag={any}\n", .{ bf, out_f32, fr });
-        for ([_]u32{ 32, 64 }) |wn| {
-            const code = try buildGemmShared(ta, true, false, false, false, bf, fr[0], fr[1], 64, wn, .{ .out_f32 = out_f32 });
+        for ([_]u32{ 32, 64 }) |wn| for ([_]bool{ false, true }) |src32| {
+            if (src32 and bf) continue;
+            const code = try buildGemmShared(ta, true, false, false, false, bf, fr[0], fr[1], 64, wn, .{ .out_f32 = out_f32, .src_f32 = src32 });
             ta.free(code);
-        }
+        };
     };
 }

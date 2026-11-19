@@ -135,13 +135,15 @@
   would remove ~10 GB/step of traffic, ESTIMATED not measured), and the per-block
   text q/k/v copies. The codec is not where to look: its warm decode ties ComfyUI's
   (49 ms at 1024x1024)
-- VAE decode on Vulkan trails CUDA on every family (warm, 1024x1024, `generate
-  --decode-bench`): Z-Image 321 vs 260, SDXL 482 vs 370, SD1.5
-  327 vs 261, Mage-VAE 104 vs 49, Qwen-Image 2.1 830 vs 645, krea2 268 vs 145 (Z-Image,
-  SDXL and SD1.5 measured after the implicit-GEMM conv and the tensor-core mid-block
-  attention; the rest predate both; H3-Image has its own item below). On Z-Image the 3x3 convs are now ~75% of the Vulkan
-  decode, ~200 ms against CUDA's 156. SDXL's VAE runs f32 activations, which the
-  implicit-GEMM conv does not take (`--conv-path gather` A/Bs it).
+- VAE decode on Vulkan against CUDA (warm, 1024x1024, `generate --decode-bench`): SDXL 378
+  vs 370 ms, SD1.5 327 vs 261, Z-Image 321 vs 260, krea2 182 vs 134, Qwen-Image 2.1 670
+  vs 547, Mage-VAE 95 vs 47. Mage is the widest ratio and is unprofiled. On CUDA the
+  implicit-GEMM conv still takes only a 16-bit source with `ci % 32` and `co % 64`
+  (Vulkan's takes f32 sources, `ci % 8` and any `co`), so the f32-chain VAEs (SDXL,
+  Qwen-Image 2.1) and the 144/288-wide Wan 2.2 levels gather a patch there: about 80 ms
+  of Qwen-Image 2.1's CUDA decode. An f32 source wants a cast pass to f16 ahead of the
+  existing kernel (its epilogue already multiplies `act_div` back); any `co` wants
+  zero-filled B rows past `co` and column-masked stores
 - H3-Image VAE decode at 1024x1024: Vulkan 306 ms, CUDA 205 (they were 1278 and 280
   before its attention batched heads and its spatial tiles batched into one pass,
   `minimax_h3_vae.windowsFitting`). A smaller f16 coop tile for small-m GEMMs was

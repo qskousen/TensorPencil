@@ -40,8 +40,9 @@ pub const Epilogue = struct {
 };
 
 /// `conv2d` followed by `epi`. The implicit-GEMM conv (`Context.opConvCoopFused`)
-/// takes the whole tiles of a conv it fits, with the relu fused when there is no
-/// residual; the rest, and every residual, are the older path and elementwise passes.
+/// takes the whole row tiles of a conv it fits, with the relu fused when there is no
+/// residual and `co` is whole column tiles; the rest, and every residual, are the
+/// older path and elementwise passes.
 pub fn conv2dEpi(ctx: *Context, patch: *DeviceBuffer, dst: *DeviceBuffer, src: *const DeviceBuffer, h: usize, w: usize, cv: Conv2d, mode: SampleMode, out_hw: ?[2]usize, act_div: f32, epi: Epilogue) !void {
     const oh, const ow = if (out_hw) |o| o else switch (mode) {
         .stride1 => [2]usize{ h, w },
@@ -49,15 +50,17 @@ pub fn conv2dEpi(ctx: *Context, patch: *DeviceBuffer, dst: *DeviceBuffer, src: *
         .stride2 => [2]usize{ (h + 1) / 2, (w + 1) / 2 },
     };
     const n_out = oh * ow;
-    const fused = try convFused(ctx, dst, src, h, w, cv, mode, oh, ow, epi.res == null and epi.relu);
-    const relu_done = fused == n_out and epi.res == null;
+    // The relu fuses only into whole column tiles (`Context.opConvCoopFused`).
+    const fuse_relu = epi.res == null and epi.relu and cv.co % Context.conv_coop_wgn_min == 0;
+    const fused = try convFused(ctx, dst, src, h, w, cv, mode, oh, ow, fuse_relu, act_div);
+    const relu_done = fused == n_out and epi.res == null and (fuse_relu or !epi.relu);
     if (fused == 0) {
         try conv2dUnfused(ctx, patch, dst, src, h, w, cv, mode, out_hw, null, act_div);
     } else if (fused < n_out) {
         // The rows past the last whole tile: their own band of the older path.
         const tail = n_out - fused;
         var d_tail = try ctx.view(dst.*, fused * cv.co * dst.dt.bytes(), tail * cv.co * dst.dt.bytes());
-        try conv2dRows(ctx, &d_tail, src, h, w, cv, mode, oh, ow, fused, tail);
+        try conv2dRows(ctx, &d_tail, src, h, w, cv, mode, oh, ow, fused, tail, act_div);
     }
     if (relu_done) return;
     const n = n_out * cv.co;
@@ -73,27 +76,30 @@ pub fn conv2dEpi(ctx: *Context, patch: *DeviceBuffer, dst: *DeviceBuffer, src: *
 /// The whole `coop_wg_m` tiles of a 3x3 conv through `Context.opConvCoopFused`, with
 /// the relu fused when `relu`; returns how many output positions it wrote, 0 when the
 /// conv does not fit it.
-fn convFused(ctx: *Context, dst: *DeviceBuffer, src: *const DeviceBuffer, h: usize, w: usize, cv: Conv2d, mode: SampleMode, oh: usize, ow: usize, relu: bool) !usize {
-    if (cv.k != 3 or cv.co % Context.conv_coop_wgn_min != 0 or cv.ci % 32 != 0) return 0;
+fn convFused(ctx: *Context, dst: *DeviceBuffer, src: *const DeviceBuffer, h: usize, w: usize, cv: Conv2d, mode: SampleMode, oh: usize, ow: usize, relu: bool, act_div: f32) !usize {
+    if (cv.k != 3 or cv.ci % 8 != 0) return 0;
     if (ops.matmul.probe != null or dual_table.force_conv_patch or conv_cuda.disable_conv_pipe) return 0;
-    if (src.dt == .f32 or (dst.dt != src.dt and dst.dt != .f32)) return 0;
-    if (try ctx.coopOperandBf16(src.*, dst.*) != (src.dt == .bf16)) return 0;
+    // A 16-bit source at the operand type, or f32 cast to an f16 operand; out at the
+    // operand type or f32.
+    const bf = try ctx.coopOperandBf16(src.*, dst.*);
+    const op: gpu_context.Dt = if (bf) .bf16 else .f16;
+    if (!(src.dt == op or (src.dt == .f32 and !bf)) or !(dst.dt == op or dst.dt == .f32)) return 0;
     const cb = cv.b orelse return error.MissingConvBias;
     const n_whole = oh * ow / ctx.coop_wg_m * ctx.coop_wg_m;
     if (n_whole == 0) return 0;
     const taps: dual_table.ConvTaps = .{ .ci = cv.ci, .src_w = w, .extent_h = if (mode == .upsample2x) oh else h, .out_w = ow, .first = 0, .mode = @backingInt(mode) };
     if (!taps.fits(8) or cv.ci > 0xffff or cv.co > 0xffff) return 0;
     const bias_buf = try ctx.smallBuffer(std.mem.sliceAsBytes(cb));
-    if (!try ctx.opConvCoopFused(dst.*, src.*, n_whole, cv, taps, bias_buf, relu)) return 0;
+    if (!try ctx.opConvCoopFused(dst.*, src.*, n_whole, cv, taps, bias_buf, relu, act_div)) return 0;
     return n_whole;
 }
 
 /// Output positions `first .. first + m` of a 3x3 conv into `dst` (their rows only),
 /// through `Context.opConvCoop`, the older gather + GEMM.
-fn conv2dRows(ctx: *Context, dst: *DeviceBuffer, src: *const DeviceBuffer, h: usize, w: usize, cv: Conv2d, mode: SampleMode, oh: usize, ow: usize, first: usize, m: usize) !void {
+fn conv2dRows(ctx: *Context, dst: *DeviceBuffer, src: *const DeviceBuffer, h: usize, w: usize, cv: Conv2d, mode: SampleMode, oh: usize, ow: usize, first: usize, m: usize, act_div: f32) !void {
     const cb = cv.b orelse return error.MissingConvBias;
     const taps: dual_table.ConvTaps = .{ .ci = cv.ci, .src_w = w, .extent_h = if (mode == .upsample2x) oh else h, .out_w = ow, .first = first, .mode = @backingInt(mode) };
-    try ctx.opConvCoop(dst.*, 0, src.*, m, cv, taps, try ctx.smallBuffer(std.mem.sliceAsBytes(cb)), 0, 1.0);
+    try ctx.opConvCoop(dst.*, 0, src.*, m, cv, taps, try ctx.smallBuffer(std.mem.sliceAsBytes(cb)), 0, act_div);
 }
 
 /// One 2-D convolution, `src` read and `dst` written at their own `dt`; the twin of
