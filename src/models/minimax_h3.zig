@@ -519,6 +519,20 @@ pub const Config = struct {
 
 pub const max_pdd_steps = 16;
 
+/// The trunk both releases (video and image) ship, for a caller with no
+/// checkpoint open. A loaded checkpoint's own is `DiT.cfg`.
+pub const release_trunk: struct {
+    hidden: usize,
+    n_layers: usize,
+    n_heads: usize,
+    head_dim: usize,
+
+    /// Output rows of the fused `qkv_proj`.
+    pub fn qkvDim(self: @This()) usize {
+        return 3 * self.n_heads * self.head_dim;
+    }
+} = .{ .hidden = 5376, .n_layers = 50, .n_heads = 56, .head_dim = 128 };
+
 /// The MiniMax-H3-Image release's grid, ASCENDING in f32 as the reference's sigma
 /// table holds it, for a schedule wanted before a checkpoint is open. A loaded
 /// checkpoint's own is `DiT.pdd_grid`.
@@ -3675,6 +3689,50 @@ test "every condition restarts the noise stream" {
     try std.testing.expectError(error.CondLengthMismatch, packCondRows(gpa, out[1..], &.{ &a, &b }, 11));
 }
 
+test "a LoRA on the fused qkv attaches in both spellings the GUI accepts" {
+    // The shipped turbo LoRA's `diffusion_model.` + `lora_A`/`lora_B`, and kohya's
+    // flattened stem. `model_spec.loraSpec` offers a file by this same target.
+    const gpa = std.testing.allocator;
+    var st = try tp_core.safetensors.SafeTensors.initFromSlice(gpa, forward_fixture);
+    defer st.deinit();
+    const store: WeightStore = .{ .safetensors = &st };
+    var dit = try DiT.load(gpa, store);
+    defer dit.deinit();
+
+    const rank = 2;
+    const qkv_rows = 3 * dit.cfg.n_heads * dit.cfg.head_dim;
+    const a = try gpa.alloc(f32, rank * dit.cfg.hidden);
+    defer gpa.free(a);
+    const b = try gpa.alloc(f32, qkv_rows * rank);
+    defer gpa.free(b);
+    @memset(a, 0.5);
+    @memset(b, 0.25);
+
+    const Spelling = struct { a: []const u8, b: []const u8 };
+    for ([_]Spelling{
+        .{ .a = "diffusion_model.blocks.0.attn.qkv_proj.lora_A.weight", .b = "diffusion_model.blocks.0.attn.qkv_proj.lora_B.weight" },
+        .{ .a = "lora_unet_blocks_0_attn_qkv_proj.lora_down.weight", .b = "lora_unet_blocks_0_attn_qkv_proj.lora_up.weight" },
+    }) |sp| {
+        errdefer std.debug.print("spelling {s}\n", .{sp.a});
+        const blob = try lora_mod.safetensorsBlob(gpa, &.{
+            .{ sp.a, "F32", &.{ rank, dit.cfg.hidden }, std.mem.sliceAsBytes(a) },
+            .{ sp.b, "F32", &.{ qkv_rows, rank }, std.mem.sliceAsBytes(b) },
+        });
+        defer gpa.free(blob);
+        var lst = try tp_core.safetensors.SafeTensors.initFromSlice(gpa, blob);
+        defer lst.deinit();
+
+        var stack: lora_mod.Stack = .{};
+        defer stack.deinit(gpa);
+        // What `Session.loraKeys` hands H3: no renames, the denoiser's names.
+        _ = try stack.add(gpa, .{ .safetensors = &lst }, 1.0, "toy", .{ .names = store.names() });
+        try std.testing.expectEqual(@as(usize, 1), try dit.attachLora(gpa, &stack));
+        try std.testing.expectEqual(@as(usize, 1), dit.blocks[0].attn.qkv.lora.len);
+        try std.testing.expectEqual(@as(usize, 0), dit.blocks[1].attn.qkv.lora.len);
+        dit.detachLora();
+    }
+}
+
 test "PDD head intervals index every span once" {
     for (1..max_pdd_steps + 1) |n| {
         var seen: [HeadSpan.count(max_pdd_steps)]bool = @splat(false);
@@ -3812,11 +3870,11 @@ test "config is read off the checkpoint's own shapes" {
     defer st.deinit();
     const cfg = try Config.detect(.{ .safetensors = &st });
 
-    try std.testing.expectEqual(@as(usize, 5376), cfg.hidden);
-    try std.testing.expectEqual(@as(usize, 50), cfg.n_layers);
+    try std.testing.expectEqual(release_trunk.hidden, cfg.hidden);
+    try std.testing.expectEqual(release_trunk.n_layers, cfg.n_layers);
     try std.testing.expectEqual(@as(usize, 2), cfg.refiner_layers);
-    try std.testing.expectEqual(@as(usize, 56), cfg.n_heads);
-    try std.testing.expectEqual(@as(usize, 128), cfg.head_dim);
+    try std.testing.expectEqual(release_trunk.n_heads, cfg.n_heads);
+    try std.testing.expectEqual(release_trunk.head_dim, cfg.head_dim);
     try std.testing.expectEqual(@as(usize, 14336), cfg.ffn);
     try std.testing.expectEqual(@as(usize, 5120), cfg.text_dim);
     try std.testing.expectEqual(@as(usize, 16), cfg.rope_inv_freq_len);
@@ -3848,8 +3906,10 @@ test "the image release's config: no audio, a 6-head PDD bank on its own grid" {
     defer st.deinit();
     const cfg = try Config.detect(.{ .safetensors = &st });
     try std.testing.expect(!cfg.audio);
-    try std.testing.expectEqual(@as(usize, 5376), cfg.hidden);
-    try std.testing.expectEqual(@as(usize, 50), cfg.n_layers);
+    try std.testing.expectEqual(release_trunk.hidden, cfg.hidden);
+    try std.testing.expectEqual(release_trunk.n_layers, cfg.n_layers);
+    try std.testing.expectEqual(release_trunk.n_heads, cfg.n_heads);
+    try std.testing.expectEqual(release_trunk.head_dim, cfg.head_dim);
     try std.testing.expectEqual(@as(usize, 6), cfg.pdd_steps);
     const grid = cfg.pddSigmas();
     try std.testing.expectEqual(@as(usize, 7), grid.len);

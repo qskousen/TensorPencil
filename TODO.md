@@ -17,8 +17,16 @@
     without its condition noise, on the Ref2VA checkpoint, the only video one here.
     Unknown whether that checkpoint ignores keyframes or our keyframe path is wrong;
     ComfyUI with the same keyframe tells.
-  - The GUI still lists H3 (video) as CPU-only behind a comment saying no trunk exists,
-    and `model_spec.loraSpec` offers no LoRA for either H3 family.
+  - The GUI cannot render H3 (video) at all: `engine/diffuser.zig` only calls
+    `Session.generate`, which returns `error.FamilyNotImplemented` for `.minimax_h3`. It
+    needs a clip path (`Session.generateClip`) through driver, serve and client, with
+    frames and audio out, before the menu entry and its backends and LoRAs do anything.
+  - A LoRA step schedule on H3 video is refused (`error.LoraScheduleUnsupported`:
+    `clipDenoiser` caches its sessions without `Denoiser.syncLora`'s rebuild). The GUI
+    should not offer one until the clip path rebuilds per step.
+  - `loraFits` offers H3-Image a LoRA that also patches the PDD head bank
+    (`final_layer.video_out`), which `DiT.attachLora` refuses with
+    `error.UnsupportedLora`. Refuse it at scan time, or support the bank.
   - A PDD video checkpoint (a head bank on the runtime shift's grid) is refused by name.
   - The 40 GB bf16 H3-Image release has not been rendered.
 - ComfyUI's int8 attention (`ops/sage_attn.zig`, `gpu/cuda/sage.zig`) covers head dim 128

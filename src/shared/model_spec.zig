@@ -480,9 +480,9 @@ const LoraSpec = struct {
 };
 
 /// The one linear every sidecar LoRA for a family patches, and its widths: the
-/// first block's query projection. H3 is absent because nothing here renders it.
-/// Anima's width is the 2B trunk's, and its depth is left unbounded because the
-/// trunk ships at more than one.
+/// first block's query projection. Anima's width is the 2B trunk's, and its depth
+/// is left unbounded because the trunk ships at more than one. H3's projection is
+/// the fused `qkv_proj`, the only spelling its sidecar resolves.
 fn loraSpec(fam: Family) ?LoraSpec {
     const m = tp.models;
     return switch (fam) {
@@ -514,7 +514,11 @@ fn loraSpec(fam: Family) ?LoraSpec {
         },
         .fibo2 => .{ .probe = "layers.0.attention.to_q", .in_dim = m.fibo2.release.dim, .out_dim = m.fibo2.release.dim, .layers = m.fibo2.release.n_layers },
         .fibo => .{ .probe = "transformer_blocks.0.attn.to_q", .in_dim = m.fibo.release.dim, .out_dim = m.fibo.release.dim, .layers = m.fibo.release.n_double },
-        .sd15, .sdxl, .minimax_h3, .minimax_h3_image => null,
+        .minimax_h3, .minimax_h3_image => blk: {
+            const t = m.minimax_h3.release_trunk;
+            break :blk .{ .probe = "blocks.0.attn.qkv_proj", .in_dim = t.hidden, .out_dim = t.qkvDim(), .layers = @intCast(t.n_layers) };
+        },
+        .sd15, .sdxl => null,
     };
 }
 
@@ -555,15 +559,10 @@ pub const Traits = struct {
     /// The name a menu or chip uses ("Krea 2"): the architecture alone, no
     /// explanation, because it sits next to a file name that is already long.
     short: []const u8,
-    /// Backends the engine has kernels for.
-    ///
-    /// Every family now runs on all four. The field exists because each new
-    /// architecture starts life CPU-first and offering a device it has no kernels for
-    /// reads as a hang rather than as a fallback: SD was `cpu` only until
-    /// `sd_unet{,_gpu,_cuda}` landed, Z-Image until `zimage_gpu` did, and Anima until
-    /// `anima_{gpu,cuda}` did. Advisory, `Session.denoiser` is what actually decides,
-    /// and it warns by name when a checkpoint's dtype or a device leaves the trunk on
-    /// the host.
+    /// Backends the engine has kernels for. A family still CPU-only lists just
+    /// `.cpu`: offering a device with no kernels reads as a hang, not a fallback.
+    /// Advisory; the session decides, and warns by name when a checkpoint's dtype
+    /// leaves the trunk on the host.
     backends: []const Backend,
     /// Whether this architecture has a SECOND text tower (SDXL's OpenCLIP bigG).
     /// Drives the extra path row and the readiness check; the pipeline resolves
@@ -646,9 +645,7 @@ pub fn traits(fam: Family) Traits {
         .minimax_h3 => .{
             .label = "MiniMax H3 (joint audio-video DiT)",
             .short = "MiniMax H3",
-            // CPU only until the trunk exists at all, let alone its GPU twins.
-            // Offering a device with no kernels reads as a hang, not a fallback.
-            .backends = &.{.cpu},
+            .backends = &all_backends,
             .dual_decoder = true,
             .width = 1344,
             .height = 768,
@@ -691,7 +688,7 @@ pub fn traits(fam: Family) Traits {
         .mageflow => .{
             .label = "Mage-Flow (double-stream MMDiT)",
             .short = "Mage-Flow",
-            .backends = &.{ .cpu, .vulkan, .zig_cuda, .cuda },
+            .backends = &all_backends,
             .width = 1024,
             .height = 1024,
             .steps = 30,
@@ -924,9 +921,7 @@ test "traits: every family runs on the CPU, and the GPU list is per family" {
     // has kernels for: the GUI hides the rest, so a too-generous entry is a backend
     // it offers and the render then fails on. Add a row, do not edit the loop.
     const Narrowed = struct { fam: Family, devices: []const Backend };
-    const narrowed = [_]Narrowed{
-        .{ .fam = .minimax_h3, .devices = &.{} },
-    };
+    const narrowed = [_]Narrowed{};
     inline for (@typeInfo(Family).@"enum".field_values) |value| {
         const fam: Family = @fromBackingInt(value);
         const t = traits(fam);
@@ -1143,6 +1138,50 @@ test "a partial-depth LoRA fits, a DoRA fits, and a reshaped pad is refused" {
         try std.testing.expect(loraFits(store, .sd15));
         try std.testing.expect(!loraFits(store, .sdxl));
         try std.testing.expect(!loraFits(store, .sensenova));
+    }
+}
+
+test "loraFits offers an H3 trunk LoRA to both H3 families and to no other" {
+    const gpa = std.testing.allocator;
+    const t = tp.models.minimax_h3.release_trunk;
+    const r: usize = 4;
+    const qa = "diffusion_model.blocks.0.attn.qkv_proj.lora_A.weight";
+    const qb = "diffusion_model.blocks.0.attn.qkv_proj.lora_B.weight";
+    const Case = struct { name: []const u8, specs: []const StTensor, fits: bool };
+    const cases = [_]Case{
+        // The shipped turbo LoRA's spelling (`lora_A`/`lora_B`) and widths.
+        .{ .name = "turbo", .fits = true, .specs = &.{
+            .{ .name = qa, .dims = &.{ r, t.hidden } },
+            .{ .name = qb, .dims = &.{ t.qkvDim(), r } },
+        } },
+        .{ .name = "kohya", .fits = true, .specs = &.{
+            .{ .name = "lora_unet_blocks_0_attn_qkv_proj.lora_down.weight", .dims = &.{ r, t.hidden } },
+            .{ .name = "lora_unet_blocks_0_attn_qkv_proj.lora_up.weight", .dims = &.{ t.qkvDim(), r } },
+        } },
+        // A narrower trunk's: the right names, factors into the wrong columns.
+        .{ .name = "narrow", .fits = false, .specs = &.{
+            .{ .name = qa, .dims = &.{ r, t.hidden / 2 } },
+            .{ .name = qb, .dims = &.{ t.qkvDim(), r } },
+        } },
+        // One block past the trunk's last: a deeper variant.
+        .{ .name = "deep", .fits = false, .specs = &.{
+            .{ .name = qa, .dims = &.{ r, t.hidden } },
+            .{ .name = qb, .dims = &.{ t.qkvDim(), r } },
+            .{ .name = std.fmt.comptimePrint("diffusion_model.blocks.{d}.attn.qkv_proj.lora_A.weight", .{t.n_layers}), .dims = &.{ r, t.hidden } },
+            .{ .name = std.fmt.comptimePrint("diffusion_model.blocks.{d}.attn.qkv_proj.lora_B.weight", .{t.n_layers}), .dims = &.{ t.qkvDim(), r } },
+        } },
+    };
+    for (cases) |c| {
+        const bytes = try stFile(gpa, c.specs);
+        defer gpa.free(bytes);
+        var st = try tp.safetensors.SafeTensors.initFromSlice(gpa, bytes);
+        defer st.deinit();
+        const store: tp.weights.WeightStore = .{ .safetensors = &st };
+        for (std.enums.values(Family)) |f| {
+            const want = c.fits and (f == .minimax_h3 or f == .minimax_h3_image);
+            errdefer std.debug.print("case {s}: loraFits({t}) = {}\n", .{ c.name, f, !want });
+            try std.testing.expectEqual(want, loraFits(store, f));
+        }
     }
 }
 
