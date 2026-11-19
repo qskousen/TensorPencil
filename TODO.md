@@ -532,7 +532,9 @@
   bf16/f16-source cases differ), and the int8 linear cases log "[200, 1024] i8; this
   backend's int8 GEMM cannot take that shape". Find which libs route changed, or whether
   the expectation is stale
-- `sd-cuda-test` needs more than 12 GB of host RAM (OOM at the 96x64 VAE decode cases):
-  bound its CPU reference, or state its footprint in its usage
+- `sd_unet.forward` / `sd_unet_cuda.forward` leave ~2.3 GB in the scratch allocator they are
+  handed per call (seen in `sd-cuda-test` at a 16x16 latent). Which forward, and whether a
+  production caller passes one arena across steps (a per-step leak in real renders), is
+  unmeasured
 - SD LoRA `dropLoras` still calls `gpu_ctx.evictWeights()` (the whole Vulkan cache) where
   `evictLoraStack` now range-evicts every factor; switch it and measure the re-upload saved

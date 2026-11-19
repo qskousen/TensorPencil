@@ -221,7 +221,7 @@ fn runCommand(arena: std.mem.Allocator, io: Io, args: []const [:0]const u8, gpa:
         for (args[2..]) |a| {
             if (std.mem.eql(u8, a, "libs")) libs = true else ckpt = a;
         }
-        try sdCudaTest(arena, io, stdout, ckpt, libs);
+        try sdCudaTest(gpa, io, stdout, ckpt, libs);
     } else if (args.len >= 2 and std.mem.eql(u8, args[1], "sd-vae-repeat")) {
         // `sd-vae-repeat <ckpt> [libs] [--reps N] [--same] [--sizes HxW,HxW]`: the
         // device decode of one latent size over and over in one process, counting
@@ -2843,7 +2843,7 @@ fn sdVaeRepeat(arena: std.mem.Allocator, io: Io, stdout: *Io.Writer, ckpt: []con
     try stdout.flush();
 }
 
-fn sdCudaTest(arena: std.mem.Allocator, io: Io, stdout: *Io.Writer, ckpt: []const u8, libs: bool) !void {
+fn sdCudaTest(gpa: std.mem.Allocator, io: Io, stdout: *Io.Writer, ckpt: []const u8, libs: bool) !void {
     const cuda = TensorPencil.gpu.cuda;
     const ops = TensorPencil.ops;
     const sd_unet = TensorPencil.models.sd_unet;
@@ -2852,11 +2852,17 @@ fn sdCudaTest(arena: std.mem.Allocator, io: Io, stdout: *Io.Writer, ckpt: []cons
     const sd_vae_cuda = TensorPencil.models.sd_vae_cuda;
     const Buf = cuda.backend.DeviceBuffer;
 
-    var be = (if (libs) cuda.Backend.initLibs(arena) else cuda.Backend.init(arena)) catch |err| {
+    var be = (if (libs) cuda.Backend.initLibs(gpa) else cuda.Backend.init(gpa)) catch |err| {
         try stdout.print("cuda unavailable: {t}\n", .{err});
         return;
     };
     defer be.deinit();
+    // The kernel checks allocate from this and never free; it is emptied before the
+    // whole stages, which must not run on top of each other's leftovers (a UNet case
+    // leaves ~2.3 GB of forward scratch in whatever arena it is handed).
+    var scratch: std.heap.ArenaAllocator = .init(gpa);
+    defer scratch.deinit();
+    const arena = scratch.allocator();
     try stdout.print("== sd-cuda-test ==\ncuda device: {s} (kernels: {t})\n\n", .{ be.deviceName(), be.kernels });
 
     var prng = std.Random.DefaultPrng.init(4242);
@@ -3557,7 +3563,8 @@ fn sdCudaTest(arena: std.mem.Allocator, io: Io, stdout: *Io.Writer, ckpt: []cons
         try summarize(stdout, failures);
         return;
     };
-    var st = try TensorPencil.SafeTensors.open(arena, io, ckpt);
+    _ = scratch.reset(.free_all);
+    var st = try TensorPencil.SafeTensors.open(gpa, io, ckpt);
     defer st.deinit();
     const store: TensorPencil.weights.WeightStore = .{ .safetensors = &st };
     try stdout.print("\nwhole stages against the CPU forward ({s}):\n", .{ckpt});
@@ -3608,7 +3615,10 @@ fn sdCudaTest(arena: std.mem.Allocator, io: Io, stdout: *Io.Writer, ckpt: []cons
             .krea2, .zimage, .anima, .minimax_h3, .minimax_h3_image, .sensenova, .mageflow, .moss_image, .qwen_image21, .fibo2, .fibo => &.{},
         };
         for (towers) |tw| {
-            var enc = clip_text.TextEncoder.load(arena, store, tw.cfg, tw.prefix) catch |err| {
+            var tower_arena: std.heap.ArenaAllocator = .init(gpa);
+            defer tower_arena.deinit();
+            const ta = tower_arena.allocator();
+            var enc = clip_text.TextEncoder.load(gpa, store, tw.cfg, tw.prefix) catch |err| {
                 try stdout.print("{s:<44} load failed: {t}\n", .{ tw.name, err });
                 failures += 1;
                 continue;
@@ -3618,7 +3628,7 @@ fn sdCudaTest(arena: std.mem.Allocator, io: Io, stdout: *Io.Writer, ckpt: []cons
             // Two chunks with a mix of weighted and unweighted rows, so the chunk
             // batching, the causal mask per chunk and `applyWeights` are all live.
             const clen = clip_tok.context_length;
-            const tokens = try arena.alloc(clip_tok.Weighted, 2 * clen);
+            const tokens = try ta.alloc(clip_tok.Weighted, 2 * clen);
             for (tokens, 0..) |*t, i| {
                 const slot = i % clen;
                 t.* = .{
@@ -3628,8 +3638,8 @@ fn sdCudaTest(arena: std.mem.Allocator, io: Io, stdout: *Io.Writer, ckpt: []cons
             }
             const p: clip_tok.Prompt = .{ .tokens = tokens, .chunks = 2 };
 
-            const want = try arena.alloc(f32, p.seq() * tw.cfg.hidden);
-            const got = try arena.alloc(f32, p.seq() * tw.cfg.hidden);
+            const want = try ta.alloc(f32, p.seq() * tw.cfg.hidden);
+            const got = try ta.alloc(f32, p.seq() * tw.cfg.hidden);
             // Separate caches: each side must compute its own `z_empty`, or the device
             // arm is handed the host's and that half goes unchecked.
             var cache_cpu: ?[]f32 = null;
@@ -3639,7 +3649,7 @@ fn sdCudaTest(arena: std.mem.Allocator, io: Io, stdout: *Io.Writer, ckpt: []cons
                 .pad_id = tw.pad,
                 .capture_layer = tw.capture,
             };
-            try enc.encodePrompt(io, arena, want, &p, run);
+            try enc.encodePrompt(io, ta, want, &p, run);
             // Both integer modes: on an int8 tower they differ by the activation
             // quantization alone, which is the isolation for whatever gap W8A8 shows.
             const lin_cuda = TensorPencil.models.lin_cuda;
@@ -3648,11 +3658,11 @@ fn sdCudaTest(arena: std.mem.Allocator, io: Io, stdout: *Io.Writer, ckpt: []cons
             // Every encoder dial width on each integer mode.
             for ([_]cuda.backend.Dt{ .f32, .f16, .bf16 }) |act| for ([_]lin_cuda.IntGemm{ .weight_only, .w8a8 }) |mode| {
                 TensorPencil.models.dual_lin.encoder_int8 = mode;
-                if (cache_dev) |c| arena.free(c);
+                if (cache_dev) |c| ta.free(c);
                 cache_dev = null;
                 var dev_run = run;
                 dev_run.empty_cache = &cache_dev;
-                try clip_text_cuda.encodePrompt(&enc, be, io, arena, got, &p, dev_run, act);
+                try clip_text_cuda.encodePrompt(&enc, be, io, ta, got, &p, dev_run, act);
 
                 var name_buf: [96]u8 = undefined;
                 const name = try std.mem.print(&name_buf, "clip_text_cuda {s} {t} {t} (2 chunks, weighted)", .{ tw.name, act, mode });
@@ -3664,10 +3674,11 @@ fn sdCudaTest(arena: std.mem.Allocator, io: Io, stdout: *Io.Writer, ckpt: []cons
         }
     }
     if (family == .sd15) {
-        var unet = try sd_unet.UNet.load(arena, store, sd_unet.sd15, "model.diffusion_model.");
+        var unet = try sd_unet.UNet.load(gpa, store, sd_unet.sd15, "model.diffusion_model.");
         defer unet.deinit();
         const ctx_seq = 77;
-        const context = try arena.alloc(f32, ctx_seq * 768);
+        const context = try gpa.alloc(f32, ctx_seq * 768);
+        defer gpa.free(context);
         for (context) |*v| v.* = rnd.floatNorm(f32) * 0.5;
         const t: f32 = 481;
         if (test_act) |a| unet.act = switch (a) {
@@ -3675,7 +3686,7 @@ fn sdCudaTest(arena: std.mem.Allocator, io: Io, stdout: *Io.Writer, ckpt: []cons
             .f16 => .f16,
             .bf16 => .bf16,
         };
-        var sess = try sd_unet_cuda.Session.init(arena, be, &unet, context, ctx_seq, null);
+        var sess = try sd_unet_cuda.Session.init(gpa, be, &unet, context, ctx_seq, null);
         defer sess.deinit(be);
 
         // 16x16 halves cleanly at every level; 22x18 does not (22 -> 11 -> 6 -> 3 and
@@ -3690,18 +3701,21 @@ fn sdCudaTest(arena: std.mem.Allocator, io: Io, stdout: *Io.Writer, ckpt: []cons
             const lat_h = lat[0];
             const lat_w = lat[1];
             const n = lat_h * lat_w;
-            const x = try arena.alloc(f32, n * 4);
+            var case_arena: std.heap.ArenaAllocator = .init(gpa);
+            defer case_arena.deinit();
+            const ca = case_arena.allocator();
+            const x = try ca.alloc(f32, n * 4);
             for (x) |*v| v.* = rnd.floatNorm(f32);
 
-            var cpu_ws = try sd_unet.Workspace.init(arena, &unet, lat_h, lat_w, ctx_seq);
+            var cpu_ws = try sd_unet.Workspace.init(gpa, &unet, lat_h, lat_w, ctx_seq);
             defer cpu_ws.deinit();
-            const want = try arena.alloc(f32, n * 4);
-            try sd_unet.forward(&unet, io, arena, &cpu_ws, want, x, lat_h, lat_w, t, context, ctx_seq, null);
+            const want = try ca.alloc(f32, n * 4);
+            try sd_unet.forward(&unet, io, ca, &cpu_ws, want, x, lat_h, lat_w, t, context, ctx_seq, null);
 
-            var ws = try sd_unet_cuda.Workspace.init(arena, be, &unet, lat_h, lat_w, ctx_seq);
+            var ws = try sd_unet_cuda.Workspace.init(gpa, be, &unet, lat_h, lat_w, ctx_seq);
             defer ws.deinit(be);
-            const got = try arena.alloc(f32, n * 4);
-            try sd_unet_cuda.forward(&unet, be, &sess, &ws, io, arena, got, x, lat_h, lat_w, t, null);
+            const got = try ca.alloc(f32, n * 4);
+            try sd_unet_cuda.forward(&unet, be, &sess, &ws, io, ca, got, x, lat_h, lat_w, t, null);
             // A whole UNet of f16 GEMMs; the per-kernel checks above are what pin the
             // arithmetic, this pins the wiring.
             var name: [64]u8 = undefined;
@@ -3715,7 +3729,7 @@ fn sdCudaTest(arena: std.mem.Allocator, io: Io, stdout: *Io.Writer, ckpt: []cons
     }
 
     {
-        var dec = try sd_vae.Decoder.load(arena, store, if (family == .sdxl) sd_vae.sdxl else sd_vae.sd15, "first_stage_model.");
+        var dec = try sd_vae.Decoder.load(gpa, store, if (family == .sdxl) sd_vae.sdxl else sd_vae.sd15, "first_stage_model.");
         defer dec.deinit();
         // A SWEEP, not one size, and that is the point: this check passed at
         // 12x10 for months while a 96x96 latent (a 768-square render) decoded to a
@@ -3733,12 +3747,8 @@ fn sdCudaTest(arena: std.mem.Allocator, io: Io, stdout: *Io.Writer, ckpt: []cons
             .{ 96, 96 }, // 768² render
             .{ 128, 128 }, // 1024² render
         };
-        // NOT `arena`: the CPU reference frees every intermediate it allocates,
-        // but an arena only returns memory at scope exit, so the sweep accumulates
-        // every buffer of every size and the OOM killer takes the process at 128²
-        // (~2 GB per activation there). A freeing allocator keeps the peak at the
-        // few live buffers the decoder actually holds.
-        const ref_gpa = std.heap.page_allocator;
+        // Both decoders free every intermediate they allocate, so they take `gpa`
+        // directly: an arena would hold every buffer of every size until the end.
         // The MAGNITUDE arm is as load-bearing as the size arm. `decode` is
         // handed `z / scaling_factor`, so a real latent arrives ~5.5x (SD1.5) to
         // ~7.7x (SDXL) wider than the unit gaussian a fixture naturally uses, and
@@ -3749,13 +3759,13 @@ fn sdCudaTest(arena: std.mem.Allocator, io: Io, stdout: *Io.Writer, ckpt: []cons
             for (mags) |mag| {
                 const lat_h = s[0];
                 const lat_w = s[1];
-                const z = try ref_gpa.alloc(f32, lat_h * lat_w * 4);
-                defer ref_gpa.free(z);
+                const z = try gpa.alloc(f32, lat_h * lat_w * 4);
+                defer gpa.free(z);
                 for (z) |*v| v.* = rnd.floatNorm(f32) * mag;
-                const want = try dec.decode(io, ref_gpa, z, lat_h, lat_w);
-                defer ref_gpa.free(want);
-                const got = try sd_vae_cuda.decode(&dec, be, ref_gpa, z, lat_h, lat_w, null, test_act);
-                defer ref_gpa.free(got);
+                const want = try dec.decode(io, gpa, z, lat_h, lat_w);
+                defer gpa.free(want);
+                const got = try sd_vae_cuda.decode(&dec, be, gpa, z, lat_h, lat_w, null, test_act);
+                defer gpa.free(got);
                 var name_buf: [80]u8 = undefined;
                 const name = try std.mem.print(&name_buf, "sd_vae_cuda.decode ({d}x{d} latent, z x{d:.1})", .{ lat_h, lat_w, mag });
                 try rep.check(name, want, got, checkTol(5e-3));
