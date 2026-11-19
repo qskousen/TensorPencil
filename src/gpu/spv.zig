@@ -463,6 +463,7 @@ const op_type_matrix: u16 = 24;
 const op_type_runtime_array: u16 = 29;
 const op_function_parameter: u16 = 55;
 const op_load: u16 = 61;
+const op_store: u16 = 62;
 const op_access_chain: u16 = 65;
 const op_in_bounds_access_chain: u16 = 66;
 const op_ptr_access_chain: u16 = 67;
@@ -563,61 +564,134 @@ fn isAccessChain(op: u16) bool {
     return op == op_access_chain or op == op_in_bounds_access_chain or op == op_ptr_access_chain or op == op_in_bounds_ptr_access_chain;
 }
 
-/// Give every access chain the pointer type its indices reach. Zig 0.17's backend
-/// types a chain that indexes an array by a comptime-known value as a pointer to
-/// the ARRAY, which a driver rejects (NVIDIA: "NVVM compilation failed"). A
-/// missing pointer type is declared before the first function.
-pub fn fixAccessChainTypes(gpa: std.mem.Allocator, spv: []const u8) Error![]align(4) u8 {
-    if (spv.len % 4 != 0 or spv.len < 20) return error.InvalidSpirv;
-    const out = try gpa.alignedAlloc(u8, .of(u32), spv.len);
-    defer gpa.free(out);
-    @memcpy(out, spv);
-    const w: []u32 = std.mem.bytesAsSlice(u32, out);
-    if (w[0] != magic) return error.InvalidSpirv;
-    var t = try typeTable(gpa, w);
-    defer t.deinit(gpa);
+const op_member_decorate: u16 = 72;
+const decoration_block: u32 = 2;
 
-    var added: std.ArrayList(u32) = .empty;
-    defer added.deinit(gpa);
-    var bound = w[3];
-    var first_fn: ?usize = null;
+/// The structs holding a runtime array, and whether each is decorated Block (or
+/// BufferBlock), which Vulkan requires of every one.
+fn runtimeArrayStructs(gpa: std.mem.Allocator, w: []align(1) const u32) Error!std.AutoArrayHashMapUnmanaged(u32, bool) {
+    var arrays: std.AutoHashMapUnmanaged(u32, void) = .empty;
+    defer arrays.deinit(gpa);
+    var structs: std.AutoArrayHashMapUnmanaged(u32, bool) = .empty;
+    errdefer structs.deinit(gpa);
     var i: usize = 5;
     while (i < w.len) {
         const op: u16 = @truncate(w[i] & 0xffff);
         const wc: usize = w[i] >> 16;
-        if (op == op_function and first_fn == null) first_fn = i;
-        if (isAccessChain(op) and wc >= 4) if (t.reached(w, w[i .. i + wc])) |want| {
-            const ptr = t.pointers.get(want) orelse ptr: {
-                const id = bound;
-                bound += 1;
-                try added.appendSlice(gpa, &.{ (4 << 16) | @as(u32, op_type_pointer), id, want[0], want[1] });
-                try t.addPointer(gpa, want, id);
-                break :ptr id;
-            };
-            w[i + 1] = ptr;
-            // A later chain based on this one walks from the corrected type.
-            t.value_type[w[i + 2]] = ptr;
-        };
+        if (wc == 0 or i + wc > w.len) return error.InvalidSpirv;
+        const a = w[i .. i + wc];
+        switch (op) {
+            op_type_runtime_array => if (wc >= 3) try arrays.put(gpa, a[1], {}),
+            op_type_struct => for (a[2..]) |m| {
+                if (arrays.contains(m)) try structs.put(gpa, a[1], false);
+            },
+            else => {},
+        }
         i += wc;
     }
-    if (added.items.len == 0) {
-        const same = try gpa.alignedAlloc(u8, .of(u32), out.len);
-        @memcpy(same, out);
-        return same;
+    // Decorations come before the types, so a second walk marks them.
+    i = 5;
+    while (i < w.len) {
+        const wc: usize = w[i] >> 16;
+        // BufferBlock is 3.
+        if (@as(u16, @truncate(w[i])) == op_decorate and wc == 3 and (w[i + 2] == decoration_block or w[i + 2] == 3)) {
+            if (structs.getPtr(w[i + 1])) |blocked| blocked.* = true;
+        }
+        i += wc;
     }
-    const at = first_fn orelse return error.InvalidSpirv;
-    w[3] = bound;
-    const result = try gpa.alignedAlloc(u8, .of(u32), out.len + added.items.len * 4);
-    @memcpy(result[0 .. at * 4], out[0 .. at * 4]);
-    @memcpy(result[at * 4 ..][0 .. added.items.len * 4], std.mem.sliceAsBytes(added.items));
-    @memcpy(result[(at + added.items.len) * 4 ..], out[at * 4 ..]);
-    return result;
+    return structs;
 }
 
-/// Access chains whose result type is not the pointer their indices reach, and
-/// integer divisions whose operands are not of the result type (signedness
-/// included, which SPIR-V requires of these and of no add or multiply).
-pub const TypeErrors = struct { access_chains: usize = 0, divisions: usize = 0 };
+/// Remove the struct types holding a runtime array that nothing uses and that lack
+/// Block, with their unused pointer types. Zig 0.17's backend declares a buffer's
+/// struct type several times and decorates Block only the one its variable points
+/// to; Vulkan rejects a runtime array in any struct without it. A Block-less struct
+/// something still uses is left for `typeErrors` to count.
+pub fn dropUnusedRuntimeArrayStructs(gpa: std.mem.Allocator, spv: []const u8) Error![]align(4) u8 {
+    if (spv.len % 4 != 0 or spv.len < 20) return error.InvalidSpirv;
+    const w: []align(1) const u32 = std.mem.bytesAsSlice(u32, spv);
+    if (w[0] != magic) return error.InvalidSpirv;
+    var structs = try runtimeArrayStructs(gpa, w);
+    defer structs.deinit(gpa);
+
+    // Uses of each type, read only where an operand can name one, so no literal is
+    // mistaken for an id: a type's operand types, and an instruction's result type.
+    const uses = try gpa.alloc(u32, w[3]);
+    defer gpa.free(uses);
+    @memset(uses, 0);
+    var pointee: std.AutoHashMapUnmanaged(u32, u32) = .empty; // pointer type -> struct
+    defer pointee.deinit(gpa);
+    var i: usize = 5;
+    while (i < w.len) {
+        const op: u16 = @truncate(w[i] & 0xffff);
+        const wc: usize = w[i] >> 16;
+        const a = w[i .. i + wc];
+        const types: [2]usize = switch (op) {
+            // Debug, annotation and mode-setting instructions, and the scalar and
+            // opaque types, name no type.
+            2...8, 10, 11, 14...22, 26, 31, op_decorate, op_member_decorate, 317, 330, op_execution_mode_id => .{ 0, 0 },
+            op_type_vector, op_type_matrix, 25, 27, op_type_runtime_array => .{ 2, 3 }, // 25 Image, 27 SampledImage
+            op_type_array => .{ 2, 3 }, // the length is a constant
+            op_type_struct, 33 => .{ 2, wc }, // 33 Function
+            op_type_pointer => .{ 3, 4 },
+            op_function => blk: {
+                if (wc >= 5 and a[4] < uses.len) uses[a[4]] += 1;
+                break :blk .{ 1, 2 };
+            },
+            else => .{ 1, 2 },
+        };
+        for (a[@min(types[0], wc)..@min(types[1], wc)]) |id| if (id < uses.len) {
+            uses[id] += 1;
+        };
+        if (op == op_type_pointer and wc == 4 and structs.contains(a[3])) try pointee.put(gpa, a[1], a[3]);
+        i += wc;
+    }
+
+    var dead: std.AutoHashMapUnmanaged(u32, void) = .empty;
+    defer dead.deinit(gpa);
+    for (structs.keys(), structs.values()) |id, blocked| {
+        if (blocked) continue;
+        // Dead when its only uses are pointer types that are themselves unused.
+        var pointers: u32 = 0;
+        var unused = true;
+        var it = pointee.iterator();
+        while (it.next()) |e| if (e.value_ptr.* == id) {
+            pointers += 1;
+            if (uses[e.key_ptr.*] != 0) unused = false;
+        };
+        if (!unused or uses[id] != pointers) continue;
+        try dead.put(gpa, id, {});
+        it = pointee.iterator();
+        while (it.next()) |e| if (e.value_ptr.* == id) try dead.put(gpa, e.key_ptr.*, {});
+    }
+
+    var out: std.ArrayList(u32) = .empty;
+    defer out.deinit(gpa);
+    try out.ensureTotalCapacity(gpa, w.len);
+    for (w[0..5]) |x| out.appendAssumeCapacity(x);
+    i = 5;
+    while (i < w.len) {
+        const op: u16 = @truncate(w[i] & 0xffff);
+        const wc: usize = w[i] >> 16;
+        const drop = switch (op) {
+            op_name, op_member_name, op_decorate, op_member_decorate, op_type_struct, op_type_pointer => wc >= 2 and dead.contains(w[i + 1]),
+            else => false,
+        };
+        if (!drop) for (w[i .. i + wc]) |x| out.appendAssumeCapacity(x);
+        i += wc;
+    }
+    const bytes = try gpa.alignedAlloc(u8, .of(u32), out.items.len * 4);
+    @memcpy(bytes, std.mem.sliceAsBytes(out.items));
+    return bytes;
+}
+
+/// Access chains whose result type is not the pointer their indices reach (Zig
+/// 0.17's backend emits a pointer to the ARRAY for a fixed array indexed by a
+/// comptime-known value), integer divisions and stores whose operands are not of
+/// the type they must be (signedness included, which SPIR-V requires of these and
+/// of no add or multiply; the backend's signed-to-unsigned `@intCast` emits no
+/// conversion), and structs holding a runtime array without Block.
+pub const TypeErrors = struct { access_chains: usize = 0, divisions: usize = 0, stores: usize = 0, runtime_array_structs: usize = 0 };
 
 pub fn typeErrors(gpa: std.mem.Allocator, spv: []align(4) const u8) Error!TypeErrors {
     const w: []const u32 = std.mem.bytesAsSlice(u32, spv);
@@ -654,10 +728,19 @@ pub fn typeErrors(gpa: std.mem.Allocator, spv: []align(4) const u8) Error!TypeEr
                     }
                 }
             },
+            op_store => if (wc >= 3 and w[i + 1] < ty.len and w[i + 2] < ty.len) {
+                const object = ty[w[i + 2]];
+                if (t.pointee.get(t.value_type[w[i + 1]])) |target| {
+                    if (object != 0 and target[1] != object) errs.stores += 1;
+                }
+            },
             else => {},
         }
         i += wc;
     }
+    var structs = try runtimeArrayStructs(gpa, w);
+    defer structs.deinit(gpa);
+    for (structs.values()) |blocked| errs.runtime_array_structs += @intFromBool(!blocked);
     return errs;
 }
 
@@ -1016,7 +1099,7 @@ test "patches local size after entry point" {
     try std.testing.expectEqualSlices(u32, &.{ 32, 4, 1 }, rw[12..15]);
 }
 
-test "fixAccessChainTypes retypes a chain into an array element, adding the pointer type" {
+test "typeErrors counts a chain into an array element typed as the array" {
     const gpa = std.testing.allocator;
     const sb: u32 = 12; // StorageBuffer
     const words = [_]u32{
@@ -1056,15 +1139,53 @@ test "fixAccessChainTypes retypes a chain into an array element, adding the poin
         (1 << 16) | @as(u32, op_function_end),
     };
     const bytes = std.mem.sliceAsBytes(&words);
-    const before = try typeErrors(gpa, @alignCast(bytes));
-    try std.testing.expectEqual(@as(usize, 1), before.access_chains);
+    try std.testing.expectEqual(TypeErrors{ .access_chains = 1 }, try typeErrors(gpa, @alignCast(bytes)));
+}
 
-    const fixed = try fixAccessChainTypes(gpa, bytes);
-    defer gpa.free(fixed);
-    try std.testing.expectEqual(TypeErrors{}, try typeErrors(gpa, fixed));
-    const fw = std.mem.bytesAsSlice(u32, fixed);
-    try std.testing.expectEqual(@as(u32, 21), fw[3]); // one id added
-    try std.testing.expectEqual(bytes.len + 16, fixed.len);
+test "dropUnusedRuntimeArrayStructs removes the Block-less copies nothing uses, and keeps a used one" {
+    const gpa = std.testing.allocator;
+    const sasm = @import("spirv_asm.zig");
+    // What the backend emits for one buffer, plus a Block-less struct a variable uses.
+    const code = try sasm.assemble(gpa, sasm.version_1_4,
+        \\OpCapability Shader
+        \\OpMemoryModel Logical GLSL450
+        \\OpName %named "abi.Buffer(f32)"
+        \\OpMemberName %named 0 "data"
+        \\OpDecorate %arr ArrayStride 4
+        \\OpMemberDecorate %offset 0 Offset 0
+        \\OpDecorate %blk Block
+        \\OpMemberDecorate %blk 0 Offset 0
+        \\OpMemberDecorate %used 0 Offset 0
+        \\%f32 = OpTypeFloat 32
+        \\%arr = OpTypeRuntimeArray %f32
+        \\%offset = OpTypeStruct %arr
+        \\%p_offset = OpTypePointer StorageBuffer %offset
+        \\%named = OpTypeStruct %arr
+        \\%p_named = OpTypePointer StorageBuffer %named
+        \\%used = OpTypeStruct %arr
+        \\%p_used = OpTypePointer StorageBuffer %used
+        \\%blk = OpTypeStruct %arr
+        \\%p_blk = OpTypePointer StorageBuffer %blk
+        \\%buf = OpVariable %p_blk StorageBuffer
+        \\%other = OpVariable %p_used StorageBuffer
+    );
+    defer gpa.free(code);
+    try std.testing.expectEqual(TypeErrors{ .runtime_array_structs = 3 }, try typeErrors(gpa, code));
+    const out = try dropUnusedRuntimeArrayStructs(gpa, code);
+    defer gpa.free(out);
+    try std.testing.expectEqual(TypeErrors{ .runtime_array_structs = 1 }, try typeErrors(gpa, out));
+    // Gone: two structs, their two pointers, the name, the member name and the Offset.
+    var counts: [2]usize = .{ 0, 0 }; // OpName, OpMemberDecorate
+    const w = std.mem.bytesAsSlice(u32, out);
+    var i: usize = 5;
+    while (i < w.len) : (i += w[i] >> 16) switch (@as(u16, @truncate(w[i]))) {
+        op_name => counts[0] += 1,
+        op_member_decorate => counts[1] += 1,
+        else => {},
+    };
+    try std.testing.expectEqual([2]usize{ 0, 2 }, counts);
+    const removed_words = 2 * (3 + 4) + 6 + 5 + 5; // two structs and pointers, the name, member name and Offset
+    try std.testing.expectEqual(code.len - removed_words * 4, out.len);
 }
 
 test "forEntry cuts each dual entry point to a module that resolves" {
@@ -1236,7 +1357,7 @@ test "withFloatModes marks every entry point of an f16 module and leaves others 
 test "largestArrayBytes sees a 4 GiB buffer array that a runtime array avoids" {
     const gpa = std.testing.allocator;
     const coopmat = @import("coopmat.zig");
-    // Every hand-written kernel declares its buffers runtime-sized.
+    // Every kernel declares its buffers runtime-sized (Zig ones through `abi.buffer`).
     const gemm = try coopmat.buildGemmShared(gpa, true, false, false, false, false, 16, 16, 32, 32, null);
     defer gpa.free(gemm);
     try std.testing.expect(try largestArrayBytes(gpa, gemm) < 1 << 32);

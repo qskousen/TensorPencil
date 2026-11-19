@@ -11,8 +11,6 @@
 //! Bindings (set 0): 0 = W (u32 words: fp8 bytes or f32 bits), 1 = x,
 //! 2 = y, 3 = bias. Workgroup size is patched in at load time (spv.zig);
 //! dispatch is x = ceil(rows / (wg_x * tn)), y = ceil(m / (wg_y * tm)).
-//!
-//! Array bounds below are type-level maxima, not allocations.
 
 const abi = @import("abi.zig");
 pub const gpu = @import("std").spirv;
@@ -23,10 +21,6 @@ pub const gpu = @import("std").spirv;
 pub const tm = 8;
 pub const tn = 8;
 
-pub const WBuf = extern struct { words: [1 << 27]u32 };
-pub const FBuf = extern struct { data: [1 << 27]f32 };
-pub const BBuf = extern struct { data: [1 << 20]f32 };
-
 pub const Push = extern struct {
     m: u32,
     rows: u32,
@@ -36,10 +30,10 @@ pub const Push = extern struct {
     scale: f32,
 };
 
-pub const wbuf = abi.buffer(WBuf, "wbuf", 0);
-pub const xbuf = abi.buffer(FBuf, "xbuf", 1);
-pub const ybuf = abi.buffer(FBuf, "ybuf", 2);
-pub const bbuf = abi.buffer(BBuf, "bbuf", 3);
+pub const wbuf = abi.buffer(u32, "wbuf", 0);
+pub const xbuf = abi.buffer(f32, "xbuf", 1);
+pub const ybuf = abi.buffer(f32, "ybuf", 2);
+pub const bbuf = abi.buffer(f32, "bbuf", 3);
 pub const pc = abi.pushConstants(Push, "pc");
 
 pub inline fn e4m3ToF32(byte: u32) f32 {
@@ -86,14 +80,14 @@ pub inline fn tiledMatmul(comptime f8: bool) void {
             if (f8) {
                 // Each aligned u32 covers 4 of the thread's fp8 columns.
                 inline for (0..tn / 4) |wi| {
-                    const word = wbuf.words[(wbase >> 2) + wi];
+                    const word = wbuf.data[(wbase >> 2) + wi];
                     inline for (0..4) |j| {
                         w[u][wi * 4 + j] = e4m3ToF32((word >> (8 * j)) & 0xFF);
                     }
                 }
             } else {
                 inline for (0..tn) |j| {
-                    w[u][j] = @bitCast(wbuf.words[wbase + j]);
+                    w[u][j] = @bitCast(wbuf.data[wbase + j]);
                 }
             }
         }
@@ -111,14 +105,14 @@ pub inline fn tiledMatmul(comptime f8: bool) void {
         var w: [tn]f32 = undefined;
         if (f8) {
             inline for (0..tn / 4) |wi| {
-                const word = wbuf.words[(wbase >> 2) + wi];
+                const word = wbuf.data[(wbase >> 2) + wi];
                 inline for (0..4) |j| {
                     w[wi * 4 + j] = e4m3ToF32((word >> (8 * j)) & 0xFF);
                 }
             }
         } else {
             inline for (0..tn) |j| {
-                w[j] = @bitCast(wbuf.words[wbase + j]);
+                w[j] = @bitCast(wbuf.data[wbase + j]);
             }
         }
         inline for (0..tm) |i| {

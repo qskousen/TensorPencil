@@ -989,9 +989,9 @@ fn patchKernelModule(gpa: std.mem.Allocator, code: []const u8, caps: []const u32
     defer gpa.free(current);
     const logical = try spv.withLogicalAddressing(gpa, current);
     defer gpa.free(logical);
-    const chains = try spv.fixAccessChainTypes(gpa, logical);
-    defer gpa.free(chains);
-    return spv.stripWorkgroupStrides(gpa, chains);
+    const structs = try spv.dropUnusedRuntimeArrayStructs(gpa, logical);
+    defer gpa.free(structs);
+    return spv.stripWorkgroupStrides(gpa, structs);
 }
 
 /// What a device demands of every shader module, read once at init.
@@ -1045,7 +1045,8 @@ fn createModule(gpa: std.mem.Allocator, d: *const Dispatch, device: vk.Device, r
 }
 
 /// Patch a Zig-emitted kernel into strict-Vulkan shape (LocalSize per entry,
-/// logical addressing, access-chain types, no workgroup ArrayStrides, see spv.zig)
+/// logical addressing, no dead Block-less buffer structs, no workgroup ArrayStrides,
+/// see spv.zig)
 /// and create the module. All listed entry points get the same workgroup size.
 fn createKernelModule(gpa: std.mem.Allocator, d: *const Dispatch, device: vk.Device, rules: ModuleRules, code: []const u8, entries: []const EntrySize, caps: []const u32, ext: ?[]const u8, out: *vk.ShaderModule) Error!void {
     var current = try gpa.alignedAlloc(u8, .of(u32), code.len);
@@ -1063,9 +1064,9 @@ fn createKernelModule(gpa: std.mem.Allocator, d: *const Dispatch, device: vk.Dev
     defer gpa.free(current);
     const logical = try spv.withLogicalAddressing(gpa, current);
     defer gpa.free(logical);
-    const chains = try spv.fixAccessChainTypes(gpa, logical);
-    defer gpa.free(chains);
-    const patched = try spv.stripWorkgroupStrides(gpa, chains);
+    const structs = try spv.dropUnusedRuntimeArrayStructs(gpa, logical);
+    defer gpa.free(structs);
+    const patched = try spv.stripWorkgroupStrides(gpa, structs);
     defer gpa.free(patched);
     out.* = try createModule(gpa, d, device, rules, entries[0].name, patched) orelse return error.KernelExceedsDevice;
 }
@@ -8140,7 +8141,7 @@ test "a weight inside a registered group binds as a view, bit-identical to its o
     try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(got[rows..]), std.mem.sliceAsBytes(got[0..rows]));
 }
 
-test "every kernel module, patched as at load, has well-typed access chains and divisions" {
+test "every kernel module, patched as at load, has well-typed access chains, divisions, stores and buffer structs" {
     const gpa = std.testing.allocator;
     const dual_caps = [_]u32{ spv.cap_group_nonuniform, spv.cap_group_nonuniform_arithmetic, spv.cap_storage_buffer_16bit };
     const modules = [_]struct { name: []const u8, code: []const u8, caps: []const u32 }{
@@ -8155,7 +8156,7 @@ test "every kernel module, patched as at load, has well-typed access chains and 
         const patched = try patchKernelModule(gpa, m.code, m.caps, null);
         defer gpa.free(patched);
         const errs = try spv.typeErrors(gpa, patched);
-        errdefer std.debug.print("{s}: {} access chains, {} divisions mistyped\n", .{ m.name, errs.access_chains, errs.divisions });
+        errdefer std.debug.print("{s}: {any}\n", .{ m.name, errs });
         try std.testing.expectEqual(spv.TypeErrors{}, errs);
     }
 }

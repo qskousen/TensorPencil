@@ -317,6 +317,21 @@ again.
   `@extern(*addrspace(.storage_buffer) T, .{ .name, .decoration = .{ .descriptor = .{ .set, .binding } } })`
   (`abi.buffer`); the compiler emits Block, Offset and ArrayStride itself. The
   `gpu/context.zig` test that every kernel's bindings are tracked is what caught it.
+- **Declare a storage buffer's array runtime-sized**: `@SpirvType(.{ .runtime_array = T })`
+  as the struct's one field (`abi.Buffer`), indexed `.data[i]` like any array. A fixed
+  bound breaks two ways: a 4 GiB array (`[1 << 28]` of a 16-byte vector) wraps a
+  32-bit size, and AMD's driver then read every element as element 0 (on the
+  cooperative-matrix path); and an access chain
+  into a fixed array at a comptime-known index comes out typed as a pointer to the
+  ARRAY, which NVIDIA rejects ("NVVM compilation failed").
+- The backend emits a runtime-array buffer's struct three times and decorates Block
+  only on the one its variable points to; the two unused copies make the module
+  invalid for Vulkan (VUID-StandaloneSpirv-OpTypeRuntimeArray-04680).
+  `spv.dropUnusedRuntimeArrayStructs` removes them at load.
+- **An `@intCast` that changes only signedness emits no conversion** (seen both ways),
+  so the result keeps the source's type: a store of it into an `i32` variable, or a `/` or
+  `%` on it, is invalid SPIR-V. Use `@bitCast` when the value fits. `spv.typeErrors`
+  counts these stores and divisions in every kernel module.
 - 0.17 inlines a kernel's whole body into its entry point, and the NVIDIA driver (580)
   builds slower code from that than from an entry that calls one function: 4-9% on
   several dual GEMVs, from SPIR-V otherwise identical in instructions and order.

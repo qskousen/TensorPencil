@@ -2197,7 +2197,7 @@ inline fn svdqValue(e: Env, w: u32, comptime i: u32) f32 {
         const mag = if (ex == 0) half else (1 + half) * @as(f32, @floatFromInt(@as(u32, 1) << @intCast(ex - 1)));
         return if (v & 8 != 0) -mag else mag;
     }
-    const c: i32 = @intCast(v);
+    const c: i32 = @bitCast(v);
     return @floatFromInt(if (c >= 8) c - 16 else c);
 }
 

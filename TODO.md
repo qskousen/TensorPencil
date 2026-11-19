@@ -33,18 +33,19 @@
   1024², and Vulkan runs ordinary attention everywhere. Each new path needs its own case in
   `tools/gen_sage_attn_fixture.py` and a byte-exact check in `sage-attn-cuda-test`.
 - Zig 0.17 port, what is left:
-  - Three SPIR-V backend bugs to report upstream (Codeberg), each with a minimal repro: an
-    access chain into an array at a comptime-known index is typed as a pointer to the
-    array (`spv.fixAccessChainTypes` repairs it; drop the pass once fixed, the
-    well-typed-modules test in `gpu/context.zig` says when); a signed-to-unsigned
-    `@intCast` emits no conversion, so a `/` or `%` on it is invalid (`convt1dCa` uses
-    `@bitCast`); inline-asm `OpDecorate` on a variable is dropped without an error.
+  - Four SPIR-V backend bugs to report upstream (Codeberg), each with a minimal repro: an
+    access chain into a FIXED array at a comptime-known index is typed as a pointer to the
+    array (our buffers are runtime arrays now, which avoids it; the well-typed-modules test
+    in `gpu/context.zig` fails if it returns); an `@intCast` that changes only signedness
+    emits no conversion, so a store, `/` or `%` on it is invalid (`convt1dCa` and
+    `svdqValue` use `@bitCast`; `spv.typeErrors` counts them); a runtime-array buffer
+    struct is emitted three times with Block on only one, and the unused copies are invalid
+    for Vulkan (`spv.dropUnusedRuntimeArrayStructs` removes them; drop it once fixed);
+    inline-asm `OpDecorate` on a variable is dropped without an error.
   - A native Windows build (redpc has only Zig 0.16): build.zig compiles the SPIR-V
     kernels as Compile steps again, which 0.16 could not do on a Windows host, and a
     Windows test run finds the pinned DLLs through a PATH entry that is relative to the
     build root.
-  - `@SpirvType(.runtime_array)` can declare a buffer without the fixed `[1 << 28]f32`
-    bound the kernels carry (see `spv.largestArrayBytes`).
   - Vulkan decode on gemma-4 12B q4_0 is within ~1.5% of the 0.16 build (it was 3.5%
     before `dual.zig`'s entry kept its body out of line); per-kernel GPU time is within
     1-2%, at the noise of `TP_VK_PROFILE`. Not chased further.
@@ -522,3 +523,6 @@
     three axes of ten values each is 1000 renders.
   - Persist a grid (its definition plus references to its images) so it can be
     reopened and extended later.
+- `vit35-test` exits 1 on "vulkan held after encode 65536 B": the Vulkan vit35 encode leaves
+  64 KiB of device memory allocated. Find what is not freed, or whether the check's baseline
+  is wrong

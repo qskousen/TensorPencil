@@ -13,10 +13,6 @@
 const abi = @import("abi.zig");
 const gpu = @import("std").spirv;
 
-// Type-level maximum, not an allocation: the VAE decoder's final-stage
-// activations reach ~180M f32 at 5.4 MP, past the old 1 << 27 bound.
-const FBuf = extern struct { data: [1 << 28]f32 };
-
 pub const Push = extern struct {
     u0: u32,
     u1: u32,
@@ -31,10 +27,10 @@ pub const Push = extern struct {
     u6: u32,
 };
 
-const a = abi.buffer(FBuf, "a", 0);
-const b = abi.buffer(FBuf, "b", 1);
-const c = abi.buffer(FBuf, "c", 2);
-const d = abi.buffer(FBuf, "d", 3);
+const a = abi.buffer(f32, "a", 0);
+const b = abi.buffer(f32, "b", 1);
+const c = abi.buffer(f32, "c", 2);
+const d = abi.buffer(f32, "d", 3);
 const pc = abi.pushConstants(Push, "pc");
 
 // topk_reduce: L lanes each keep their M highest (value, index) over their
@@ -517,7 +513,7 @@ export fn kv_store_q8_0() callconv(abi.kernel) void {
 // attempt ported the PTX conventions instead; it compiled and would have been
 // silently wrong.
 
-inline fn ldH16(buf: *addrspace(.storage_buffer) FBuf, i: u32) f32 {
+inline fn ldH16(buf: *addrspace(.storage_buffer) abi.Buffer(f32), i: u32) f32 {
     const w: u32 = @bitCast(buf.data[i >> 1]);
     const sh: u5 = @intCast((i & 1) * 16);
     return @floatCast(@as(f16, @bitCast(@as(u16, @truncate(w >> sh)))));

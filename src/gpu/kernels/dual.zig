@@ -41,30 +41,25 @@ pub const Dt = table.Dt;
 
 // ---- SPIR-V prelude ---------------------------------------------------------
 
-const FBuf = extern struct { data: [1 << 28]f32 };
 const Push = extern struct { u0: u32, u1: u32, u2: u32, u3: u32, u4: u32, u5: u32, f0: f32, f1: f32, u6: u32 };
-const a = abi.buffer(FBuf, "a", 0);
-const b = abi.buffer(FBuf, "b", 1);
-const c = abi.buffer(FBuf, "c", 2);
-const d = abi.buffer(FBuf, "d", 3);
+const a = abi.buffer(f32, "a", 0);
+const b = abi.buffer(f32, "b", 1);
+const c = abi.buffer(f32, "c", 2);
+const d = abi.buffer(f32, "d", 3);
 /// A `vec4` ALIAS of binding 1, the activation slot: logical addressing has no
 /// pointer to re-cast, so a whole-quad load has to come from a second variable
-/// on the same binding with a wider element type (the trick `dp4a.zig` used for
-/// its u16 weight view). Without it `ld4` is four scalar loads, and these GEMVs
-/// are bound by load instructions.
-const VBuf = extern struct { data: [1 << 26]@Vector(4, f32) };
-const bv = abi.buffer(VBuf, "bv", 1);
+/// on the same binding with a wider element type. Without it `ld4` is four scalar
+/// loads, and these GEMVs are bound by load instructions.
+const bv = abi.buffer(@Vector(4, f32), "bv", 1);
 /// 16-bit aliases of every binding, for `ldT` / `stT`: f16 as itself, bf16 as its bits.
-const HBuf = extern struct { data: [1 << 29]f16 };
-const UBuf = extern struct { data: [1 << 29]u16 };
-const ah = abi.buffer(HBuf, "ah", 0);
-const bh = abi.buffer(HBuf, "bh", 1);
-const ch = abi.buffer(HBuf, "ch", 2);
-const dh = abi.buffer(HBuf, "dh", 3);
-const au = abi.buffer(UBuf, "au", 0);
-const bu = abi.buffer(UBuf, "bu", 1);
-const cu = abi.buffer(UBuf, "cu", 2);
-const du = abi.buffer(UBuf, "du", 3);
+const ah = abi.buffer(f16, "ah", 0);
+const bh = abi.buffer(f16, "bh", 1);
+const ch = abi.buffer(f16, "ch", 2);
+const dh = abi.buffer(f16, "dh", 3);
+const au = abi.buffer(u16, "au", 0);
+const bu = abi.buffer(u16, "bu", 1);
+const cu = abi.buffer(u16, "cu", 2);
+const du = abi.buffer(u16, "du", 3);
 const pc = abi.pushConstants(Push, "pc");
 // Subgroup builtins std.spirv does not declare. The compiler decorates an input
 // by its name, so these names are fixed.

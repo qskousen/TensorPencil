@@ -8,10 +8,16 @@ const std = @import("std");
 /// with the size the Vulkan side picks for the device.
 pub const kernel: std.lang.CallingConvention = .{ .spirv_kernel = .{ .x = 1, .y = 1, .z = 1 } };
 
-/// The storage buffer at `binding` of descriptor set 0. Two declarations may share
-/// a binding to view it at two element types.
-pub fn buffer(comptime T: type, comptime name: []const u8, comptime binding: u32) *addrspace(.storage_buffer) T {
-    return @extern(*addrspace(.storage_buffer) T, .{ .name = name, .decoration = .{ .descriptor = .{ .set = 0, .binding = binding } } });
+/// A storage buffer's contents: one runtime-sized array, so no module declares an
+/// element count (a fixed array of 4 GiB or more wraps a driver's 32-bit size).
+pub fn Buffer(comptime T: type) type {
+    return extern struct { data: @SpirvType(.{ .runtime_array = T }) };
+}
+
+/// The storage buffer of `T` elements at `binding` of descriptor set 0. Two
+/// declarations may share a binding to view it at two element types.
+pub fn buffer(comptime T: type, comptime name: []const u8, comptime binding: u32) *addrspace(.storage_buffer) Buffer(T) {
+    return @extern(*addrspace(.storage_buffer) Buffer(T), .{ .name = name, .decoration = .{ .descriptor = .{ .set = 0, .binding = binding } } });
 }
 
 /// The module's push-constant block.

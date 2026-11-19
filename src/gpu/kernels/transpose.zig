@@ -10,8 +10,6 @@
 const abi = @import("abi.zig");
 const gpu = @import("std").spirv;
 
-const Words = extern struct { w: [1 << 28]u32 };
-
 pub const Push = extern struct {
     rows: u32,
     cols: u32,
@@ -19,8 +17,8 @@ pub const Push = extern struct {
     k_pad: u32, // bf16_to_f16_coopw only (the f8/f32 transposes ignore it)
 };
 
-const src = abi.buffer(Words, "src", 0);
-const dst = abi.buffer(Words, "dst", 1);
+const src = abi.buffer(u32, "src", 0);
+const dst = abi.buffer(u32, "dst", 1);
 const pc = abi.pushConstants(Push, "pc");
 
 /// One output u32 (4 fp8 columns at one k) per invocation.
@@ -34,11 +32,11 @@ export fn transpose_f8() callconv(abi.kernel) void {
         const col = col_base + j;
         if (col < pc.rows) {
             const idx = col * pc.cols + k; // byte index into src
-            const byte = (src.w[idx >> 2] >> @intCast((idx & 3) * 8)) & 0xFF;
+            const byte = (src.data[idx >> 2] >> @intCast((idx & 3) * 8)) & 0xFF;
             word |= byte << (8 * j);
         }
     }
-    dst.w[(k * pc.stride + col_base) >> 2] = word;
+    dst.data[(k * pc.stride + col_base) >> 2] = word;
 }
 
 /// bf16 weight [rows][cols] -> bf16 k-major [cols][stride] for the dense GEMV
@@ -55,11 +53,11 @@ export fn transpose_bf16() callconv(abi.kernel) void {
         const col = col_base + j;
         if (col < pc.rows) {
             const idx = col * pc.cols + k; // bf16 element index into src
-            const bits: u32 = (src.w[idx >> 1] >> @intCast((idx & 1) * 16)) & 0xFFFF;
+            const bits: u32 = (src.data[idx >> 1] >> @intCast((idx & 1) * 16)) & 0xFFFF;
             word |= bits << @intCast(16 * j);
         }
     }
-    dst.w[(k * pc.stride + col_base) >> 1] = word;
+    dst.data[(k * pc.stride + col_base) >> 1] = word;
 }
 
 /// Raw block-quant weight [rows][row_bytes] -> the 32-row-group byte-transposed
@@ -87,11 +85,11 @@ export fn transpose_grp32() callconv(abi.kernel) void {
         const row = base_row + t;
         if (row < pc.rows) {
             const q = row * row_bytes + j; // src byte index (row-major)
-            const byte = (src.w[q >> 2] >> @intCast((q & 3) * 8)) & 0xFF;
+            const byte = (src.data[q >> 2] >> @intCast((q & 3) * 8)) & 0xFF;
             out |= byte << @intCast(8 * t);
         }
     }
-    dst.w[idx] = out;
+    dst.data[idx] = out;
 }
 
 // --- block-quant -> int8-interleaved repack (dp4a decode layout) ------------
@@ -107,7 +105,7 @@ const kvalues_iq4nl = [16]i8{ -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 2
 const REPACK_BLOCK_U32 = 288; // 256 quad-u32 + 32 f32 scales
 
 inline fn srcByte(q: u32) u32 {
-    return (src.w[q >> 2] >> @intCast((q & 3) * 8)) & 0xFF;
+    return (src.data[q >> 2] >> @intCast((q & 3) * 8)) & 0xFF;
 }
 inline fn srcF16(q: u32) f32 { // q is 2-byte aligned within a u32 word
     const bits: u16 = @intCast(srcByte(q) | (srcByte(q + 1) << 8));
@@ -132,9 +130,9 @@ export fn repack_q8_0() callconv(abi.kernel) void {
         var quad: u32 = 0;
         var t: u32 = 0;
         while (t < 4) : (t += 1) quad |= srcByte(sbase + 2 + qg * 4 + t) << @intCast(8 * t);
-        dst.w[gbase + qg * 32 + r] = quad;
+        dst.data[gbase + qg * 32 + r] = quad;
     }
-    dst.w[gbase + 256 + r] = @bitCast(srcF16(sbase));
+    dst.data[gbase + 256 + r] = @bitCast(srcF16(sbase));
 }
 
 export fn repack_iq4_nl() callconv(abi.kernel) void {
@@ -161,9 +159,9 @@ export fn repack_iq4_nl() callconv(abi.kernel) void {
             const kv: u32 = @bitCast(@as(i32, kvalues_iq4nl[@intCast(nibble)]));
             quad |= (kv & 0xFF) << @intCast(8 * t);
         }
-        dst.w[gbase + qg * 32 + r] = quad;
+        dst.data[gbase + qg * 32 + r] = quad;
     }
-    dst.w[gbase + 256 + r] = @bitCast(srcF16(sbase));
+    dst.data[gbase + 256 + r] = @bitCast(srcF16(sbase));
 }
 
 /// One f32 element per invocation.
@@ -171,8 +169,8 @@ export fn transpose_f32() callconv(abi.kernel) void {
     const col = gpu.global_invocation_id[0];
     const k = gpu.global_invocation_id[1];
     if (col >= pc.stride or k >= pc.cols) return;
-    const v: u32 = if (col < pc.rows) src.w[col * pc.cols + k] else 0;
-    dst.w[k * pc.stride + col] = v;
+    const v: u32 = if (col < pc.rows) src.data[col * pc.cols + k] else 0;
+    dst.data[k * pc.stride + col] = v;
 }
 
 /// bf16 weight [rows][cols] -> f16 k-major [k_pad][stride] (the f16-weight coop
@@ -191,14 +189,14 @@ export fn bf16_to_f16_coopw() callconv(abi.kernel) void {
             const r = rp * 2 + j;
             if (r < pc.rows) {
                 const idx = r * pc.cols + k; // bf16 element index
-                const bits: u32 = (src.w[idx >> 1] >> @intCast((idx & 1) * 16)) & 0xFFFF;
+                const bits: u32 = (src.data[idx >> 1] >> @intCast((idx & 1) * 16)) & 0xFFFF;
                 const f: f32 = @bitCast(bits << 16); // bf16 -> f32
                 const h: f16 = @floatCast(f);
                 out |= @as(u32, @as(u16, @bitCast(h))) << @intCast(16 * j);
             }
         }
     }
-    dst.w[(k * pc.stride + rp * 2) >> 1] = out;
+    dst.data[(k * pc.stride + rp * 2) >> 1] = out;
 }
 
 /// bf16 weight [rows][cols] -> bf16 k-major [k_pad][stride] (native bf16 coop
@@ -215,10 +213,10 @@ export fn bf16_coopw() callconv(abi.kernel) void {
             const r = rp * 2 + j;
             if (r < pc.rows) {
                 const idx = r * pc.cols + k; // bf16 element index
-                const bits: u32 = (src.w[idx >> 1] >> @intCast((idx & 1) * 16)) & 0xFFFF;
+                const bits: u32 = (src.data[idx >> 1] >> @intCast((idx & 1) * 16)) & 0xFFFF;
                 out |= bits << @intCast(16 * j);
             }
         }
     }
-    dst.w[(k * pc.stride + rp * 2) >> 1] = out;
+    dst.data[(k * pc.stride + rp * 2) >> 1] = out;
 }

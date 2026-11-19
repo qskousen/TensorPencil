@@ -13,9 +13,6 @@
 const abi = @import("abi.zig");
 const gpu = @import("std").spirv;
 
-const FBuf = extern struct { data: [1 << 28]f32 };
-const UBuf = extern struct { data: [1 << 24]u32 };
-
 const Push = extern struct {
     u0: u32,
     u1: u32,
@@ -27,11 +24,11 @@ const Push = extern struct {
 
 pub const max_hd = 512;
 
-const a = abi.buffer(FBuf, "a", 0);
-const b = abi.buffer(FBuf, "b", 1);
-const c = abi.buffer(FBuf, "c", 2);
-const d = abi.buffer(FBuf, "d", 3);
-const e = abi.buffer(UBuf, "e", 4);
+const a = abi.buffer(f32, "a", 0);
+const b = abi.buffer(f32, "b", 1);
+const c = abi.buffer(f32, "c", 2);
+const d = abi.buffer(f32, "d", 3);
+const e = abi.buffer(u32, "e", 4);
 const pc = abi.pushConstants(Push, "pc");
 
 // Ragged block-diagonal non-causal attention. Query row q attends only keys
