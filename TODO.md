@@ -217,9 +217,10 @@
   studio-only: not in `host_fields`, so a chat-model render never carries it. Same shape as
   cond noise (a `Diffuser` setter owning the path and curve text), plus deciding what a
   client-saved `act_dirs` path means on a remote host
-- `limits.checkImageRequest` validates none of `RenderParams` (cond amount, steer scales,
-  act scale): a studio `img_enqueue` can send NaN or out-of-range values that
-  `checkSettings` refuses
+- act steer: `pipeline.generateOnce` refuses a direction file whose size is not this
+  krea2's blocks x features (`error.ActDirsShape`) with no test; it needs a krea2 session,
+  so a gated real-model check. And the diffuser renders unsteered (a warning) when an
+  `act_dirs` file fails to load but fails the whole render on `ActDirsShape`: pick one
 - cond steer: terms whose directions overlap partly cancel where their signs oppose. The
   engine logs the overlap; orthogonalizing terms against each other would fix the
   magnitudes at the cost of order-dependence

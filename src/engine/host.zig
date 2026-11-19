@@ -67,6 +67,9 @@ pub const limits = struct {
     pub const max_flat_penalty: f32 = 100;
     pub const max_noise_amount: f32 = 10;
     pub const max_steer_scale: f32 = 10;
+    /// The studio's slider stops at 0.5; at 1 the gain op already removes the
+    /// whole component.
+    pub const max_act_scale: f32 = 1;
 
     pub fn checkImage(width: u64, height: u64, steps: u64) ?[]const u8 {
         if (!edgeOk(width)) return "width";
@@ -85,6 +88,20 @@ pub const limits = struct {
             if (!inRange(l.strength, -max_lora_strength, max_lora_strength)) return "lora strength";
             _ = tp.models.lora.Schedule.parse(l.schedule) catch return "lora schedule";
         }
+        if (ir.params) |*p| if (checkRenderParams(p)) |f| return f;
+        return null;
+    }
+
+    /// The enums are refused by the decoder, and a curve needs no check: one that
+    /// does not parse renders as off, which the studio sends knowingly.
+    pub fn checkRenderParams(p: *const wire.RenderParams) ?[]const u8 {
+        if (!condAmountOk(p.cond_noise_amount)) return "cond_noise_amount";
+        if (!condNegativeOk(p.cond_noise_negative)) return "cond_noise_negative";
+        if (p.steer_count > wire.max_steers) return "steer_count";
+        for (p.steers[0..p.steer_count]) |t| {
+            if (!steerScaleOk(t.scale)) return "steers";
+        }
+        if (!inRange(p.act_scale, -max_act_scale, max_act_scale)) return "act_scale";
         return null;
     }
 
@@ -92,10 +109,10 @@ pub const limits = struct {
         if (checkImage(hs.width, hs.height, hs.steps)) |f| return f;
         if (hs.max_new_tokens > max_new_tokens) return "max_new_tokens";
         if (!inRange(hs.weight_noise_amount, 0, max_noise_amount)) return "weight_noise_amount";
-        if (!inRange(hs.cond_noise_amount, 0, tp.pipeline.Session.max_cond_sigma)) return "cond_noise_amount";
-        if (!inRange(hs.cond_noise_negative, 0, 1)) return "cond_noise_negative";
+        if (!condAmountOk(hs.cond_noise_amount)) return "cond_noise_amount";
+        if (!condNegativeOk(hs.cond_noise_negative)) return "cond_noise_negative";
         for (hs.cond_steers.slice()) |t| {
-            if (!inRange(t.scale, -max_steer_scale, max_steer_scale)) return "cond_steers";
+            if (!steerScaleOk(t.scale)) return "cond_steers";
         }
         return checkSampling(&hs.sampling);
     }
@@ -111,6 +128,18 @@ pub const limits = struct {
         if (!inRange(s.presence_penalty, -max_flat_penalty, max_flat_penalty)) return "presence_penalty";
         if (!inRange(s.frequency_penalty, -max_flat_penalty, max_flat_penalty)) return "frequency_penalty";
         return null;
+    }
+
+    fn condAmountOk(x: f32) bool {
+        return inRange(x, 0, tp.pipeline.Session.max_cond_sigma);
+    }
+
+    fn condNegativeOk(x: f32) bool {
+        return inRange(x, 0, 1);
+    }
+
+    fn steerScaleOk(x: f32) bool {
+        return inRange(x, -max_steer_scale, max_steer_scale);
     }
 
     fn edgeOk(e: u64) bool {
@@ -564,14 +593,6 @@ pub const Host = struct {
         }
     }
 
-    /// A render request becomes a queued image. Everything the request carries
-    /// is stamped on the image here, so a later settings change cannot reach it.
-    /// LoRA paths go through `resolveRef` like a settings push: an id names a
-    /// file of this host's, and a remote host takes no plain path.
-    /// Run a direction derivation and write the file beside the models.
-    ///
-    /// Inline on the engine thread: it takes seconds and there is nothing useful to
-    /// do meanwhile, so it blocks rather than growing a second kind of queued job.
     fn complete(self: *Host, c: wire.Complete) void {
         if (c.max_tokens < 1 or c.max_tokens > limits.max_new_tokens) return self.emitErr(.bad_request, "max_tokens");
         const system = self.gpa.dupe(u8, c.system.reveal()) catch return self.emitErr(.internal, "OutOfMemory");
@@ -605,6 +626,10 @@ pub const Host = struct {
         }
     }
 
+    /// Run a direction derivation and write the file beside the models.
+    ///
+    /// Inline on the engine thread: it takes seconds and there is nothing useful to
+    /// do meanwhile, so it blocks rather than growing a second kind of queued job.
     fn actDerive(self: *Host, dr: anytype) void {
         const gpa = self.gpa;
         // Every exit answers with `act_derived`: the client is waiting on it, and an
@@ -641,14 +666,30 @@ pub const Host = struct {
         self.emit(.{ .act_derived = .{ .path = path } });
     }
 
+    /// A remote host reads only a direction set it derived: `actDerive` answers
+    /// with `<out_dir>/<stem>.actd`, and any other path is a file on this disk
+    /// the client has no business naming.
+    fn actDirsOk(self: *const Host, path: []const u8) bool {
+        if (path.len == 0 or self.folders == null) return true;
+        const dir = self.out_dir.opt() orelse return false;
+        if (!std.mem.startsWith(u8, path, dir) or path.len <= dir.len or path[dir.len] != '/') return false;
+        const name = path[dir.len + 1 ..];
+        return name.len > ".actd".len and std.mem.endsWith(u8, name, ".actd") and std.mem.findAny(u8, name, "/\\") == null;
+    }
+
     fn actFailed(self: *Host, text: []const u8) void {
         log.err("act-derive: {f}", .{log.safe(text)});
         self.emit(.{ .act_derived = .{ .err = text } });
     }
 
+    /// A render request becomes a queued image. Everything the request carries
+    /// is stamped on the image here, so a later settings change cannot reach it.
+    /// LoRA paths go through `resolveRef` like a settings push: an id names a
+    /// file of this host's, and a remote host takes no plain path.
     fn enqueue(self: *Host, ir: wire.ImageRequest) void {
         const drv = &self.drv;
         if (limits.checkImageRequest(&ir)) |field| return self.emitErr(.bad_request, field);
+        if (ir.params) |*p| if (!self.actDirsOk(p.act_dirs.slice())) return self.emitErr(.bad_request, "act_dirs");
         var specs: [config.max_family_loras]tp.pipeline.LoraSpec = undefined;
         var paths: [config.max_family_loras]config.PathBuf = undefined;
         for (ir.loras, specs[0..ir.loras.len], paths[0..ir.loras.len]) |l, *s, *p| {
@@ -1388,10 +1429,19 @@ const TestHost = struct {
 
     /// Post `req`, run one pass, and return the first error event, if any.
     fn ask(h: *Host, req: wire.Request) !?Err {
+        return askBytes(h, try wire.encodeAlloc(h.gpa, req));
+    }
+
+    /// `ask` with a frame the encoder would not write. Takes `bytes`, from `h.gpa`.
+    fn askBytes(h: *Host, bytes: []u8) !?Err {
         var arena = std.heap.ArenaAllocator.init(h.gpa);
         defer arena.deinit();
-        _ = try events(h, arena.allocator()); // drop what an earlier pass left
-        h.postRequest(req);
+        // Drop what an earlier pass left.
+        _ = events(h, arena.allocator()) catch |err| {
+            h.gpa.free(bytes);
+            return err;
+        };
+        h.post(.{ .text = bytes });
         h.runOnce();
         const evs = try events(h, arena.allocator());
         const e = firstErr(evs) orelse return null;
@@ -1608,18 +1658,123 @@ test "a settings push out of range is refused by field and leaves the settings i
     }.body);
 }
 
-test "a render request out of range is refused before the model is looked for" {
+test "a render request out of range is refused by field before the model is looked for" {
     try TestHost.run(.{}, struct {
+        const Req = wire.ImageRequest;
+        const Case = struct {
+            field: []const u8,
+            /// Finite values just past each end; NaN and both infinities are tried on every case.
+            out: [2]f32,
+            set: *const fn (*Req, f32) void,
+        };
+        const cases = [_]Case{
+            .{ .field = "cfg", .out = .{ -0.01, limits.max_cfg + 1 }, .set = &struct {
+                fn f(r: *Req, v: f32) void {
+                    r.cfg = v;
+                }
+            }.f },
+            .{ .field = "cond_noise_amount", .out = .{ -0.01, tp.pipeline.Session.max_cond_sigma + 0.5 }, .set = &struct {
+                fn f(r: *Req, v: f32) void {
+                    r.params.?.cond_noise_amount = v;
+                }
+            }.f },
+            .{ .field = "cond_noise_negative", .out = .{ -0.01, 1.01 }, .set = &struct {
+                fn f(r: *Req, v: f32) void {
+                    r.params.?.cond_noise_negative = v;
+                }
+            }.f },
+            // The last live term, so a check that stops early misses it.
+            .{ .field = "steers", .out = .{ -limits.max_steer_scale - 1, limits.max_steer_scale + 1 }, .set = &struct {
+                fn f(r: *Req, v: f32) void {
+                    r.params.?.steer_count = wire.max_steers;
+                    r.params.?.steers[wire.max_steers - 1].scale = v;
+                }
+            }.f },
+            .{ .field = "act_scale", .out = .{ -limits.max_act_scale - 0.5, limits.max_act_scale + 0.5 }, .set = &struct {
+                fn f(r: *Req, v: f32) void {
+                    r.params.?.act_scale = v;
+                }
+            }.f },
+        };
+
         fn body(h: *Host) !void {
+            // Straight at the check: the encoder cannot write an infinity, though a
+            // client can (`1e999`, below).
+            const inf = std.math.inf(f32);
+            for (cases) |case| {
+                for (case.out ++ [_]f32{ std.math.nan(f32), inf, -inf }) |v| {
+                    var r: Req = .{ .prompt = .of("x"), .params = .{} };
+                    case.set(&r, v);
+                    errdefer std.debug.print("{s} = {d} was not refused by name\n", .{ case.field, v });
+                    try testing.expectEqualStrings(case.field, limits.checkImageRequest(&r) orelse "");
+                }
+            }
+            // And over the wire, where NaN and an overflowing literal both decode.
+            try TestHost.expectErr(h, .{ .img_enqueue = .{ .prompt = .of("x"), .params = .{ .act_scale = std.math.nan(f32) } } }, .bad_request, "act_scale");
+            const frame = try wire.encodeAlloc(h.gpa, wire.Request{ .img_enqueue = .{ .prompt = .of("x"), .params = .{ .cond_noise_amount = 0.125 } } });
+            defer h.gpa.free(frame);
+            const at = std.mem.find(u8, frame, "0.125") orelse return error.TestUnexpectedFrame;
+            const huge = try std.mem.concat(h.gpa, u8, &.{ frame[0..at], "1e999", frame[at + 5 ..] });
+            const e = (try TestHost.askBytes(h, huge)) orelse return error.TestExpectedError;
+            defer h.gpa.free(e.text);
+            try testing.expectEqualStrings("cond_noise_amount", e.text);
+            try TestHost.expectErr(h, .{ .img_enqueue = .{ .prompt = .of("x"), .params = .{ .steer_count = wire.max_steers + 1 } } }, .bad_request, "steer_count");
             try TestHost.expectErr(h, .{ .img_enqueue = .{ .prompt = .of("x"), .steps = 0 } }, .bad_request, "steps");
+            try TestHost.expectErr(h, .{ .img_enqueue = .{ .prompt = .of("x"), .steps = limits.max_steps + 1 } }, .bad_request, "steps");
             try TestHost.expectErr(h, .{ .img_enqueue = .{ .prompt = .of("x"), .width = 1004 } }, .bad_request, "width");
             try TestHost.expectErr(h, .{ .img_enqueue = .{ .prompt = .of("x"), .height = 32 } }, .bad_request, "height");
             try TestHost.expectErr(h, .{ .img_enqueue = .{ .prompt = .of("x"), .width = 8192, .height = 8200 } }, .bad_request, "height");
-            try TestHost.expectErr(h, .{ .img_enqueue = .{ .prompt = .of("x"), .cfg = std.math.nan(f32) } }, .bad_request, "cfg");
             try TestHost.expectErr(h, .{ .img_enqueue = .{ .prompt = .of("x"), .loras = &.{.{ .path = "" }} } }, .bad_request, "lora path");
             try TestHost.expectErr(h, .{ .img_enqueue = .{ .prompt = .of("x"), .loras = &.{.{ .path = "/l.safetensors", .strength = 50 }} } }, .bad_request, "lora strength");
+            try TestHost.expectErr(h, .{ .img_enqueue = .{ .prompt = .of("x"), .loras = &.{.{ .path = "/l.safetensors", .strength = std.math.nan(f32) }} } }, .bad_request, "lora strength");
+
             // The largest allowed canvas passes the bounds and meets the missing model.
             try TestHost.expectErr(h, .{ .img_enqueue = .{ .prompt = .of("x"), .width = 8192, .height = 8192, .steps = 500 } }, .no_model, "no image model");
+            // So does a studio recipe with every value at an edge and curves that do not parse.
+            var edge: wire.RenderParams = .{
+                .sampler = .dpmpp_2m_sde,
+                .scheduler = .karras,
+                .cond_noise_amount = tp.pipeline.Session.max_cond_sigma,
+                .cond_noise_negative = 1,
+                .steer_count = wire.max_steers,
+                .act_scale = -limits.max_act_scale,
+            };
+            edge.cond_noise.set("a*(");
+            edge.act_curve.set("t +");
+            for (&edge.steers, 0..) |*t, i| {
+                t.set("more tentacles");
+                t.scale = if (i % 2 == 0) limits.max_steer_scale else -limits.max_steer_scale;
+                t.mode = .concat;
+            }
+            try TestHost.expectErr(h, .{ .img_enqueue = .{ .prompt = .of("x"), .cfg = limits.max_cfg, .params = edge } }, .no_model, "no image model");
+        }
+    }.body);
+}
+
+test "a remote host reads only a direction set it derived itself" {
+    try TestHost.run(.{ .folders = .{ .dirs = &.{}, .files = &.{} } }, struct {
+        fn body(h: *Host) !void {
+            var p: wire.RenderParams = .{ .act_scale = 0.1 };
+            p.act_dirs.set("/srv/models/look.actd");
+            // No model folder yet, so nothing can have been derived.
+            try TestHost.expectErr(h, .{ .img_enqueue = .{ .prompt = .of("x"), .params = p } }, .bad_request, "act_dirs");
+            h.out_dir.set("/srv/models");
+            try TestHost.expectErr(h, .{ .img_enqueue = .{ .prompt = .of("x"), .params = p } }, .no_model, "no image model");
+            for ([_][]const u8{ "/etc/passwd", "/srv/models/../x.actd", "/srv/models/sub/x.actd", "/srv/models.actd", "/srv/modelsx/a.actd", "/srv/models/.actd", "/srv/models/a.txt" }) |bad| {
+                p.act_dirs.set(bad);
+                errdefer std.debug.print("{s} was not refused\n", .{bad});
+                try TestHost.expectErr(h, .{ .img_enqueue = .{ .prompt = .of("x"), .params = p } }, .bad_request, "act_dirs");
+            }
+        }
+    }.body);
+}
+
+test "a local host takes a direction set by path" {
+    try TestHost.run(.{}, struct {
+        fn body(h: *Host) !void {
+            var p: wire.RenderParams = .{ .act_scale = 0.1 };
+            p.act_dirs.set("/home/u/look.actd");
+            try TestHost.expectErr(h, .{ .img_enqueue = .{ .prompt = .of("x"), .params = p } }, .no_model, "no image model");
         }
     }.body);
 }

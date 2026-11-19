@@ -11689,6 +11689,10 @@ pub const Session = struct {
     fn generateOnce(self: *Session, opts: Options, progress: ?*std.Io.Writer) !Image {
         const gpa = self.gpa;
         const io = self.io;
+        // A direction file cut for another model would be indexed past its end.
+        if (opts.act_steer.dirs.len > 0) if (self.actShape()) |want| {
+            if (opts.act_steer.dirs.len != want.blocks * want.features) return error.ActDirsShape;
+        };
         // Set from `opts` every render, including back to off: a session outlives one
         // image, so leaving the last one's steering installed would carry it forward.
         _ = self.setActSteer(if (opts.act_steer.dirs.len > 0) .{
