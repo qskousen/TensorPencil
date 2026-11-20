@@ -534,10 +534,11 @@
 - CUDA group views (`weight_aliases`) go invalid when their owner is LRU-evicted, and each
   member then uploads as its own buffer. LLMs pin everything so it does not bite today, but a
   streamed group loses its single allocation
-- CUDA OOM-path errdefers in `bqScales` / `bias16` and the sync `cachedWeight` fill free a
-  buffer a kernel was just launched into (`tensorDestroy` right after `ctx.launch` / `pad2dTo`
-  when the map `put` fails) without syncing the compute stream, leaning on a `cuMemFree`
-  implicit sync the driver does not promise. Sync the stream in those errdefers (OOM only)
+- CUDA model-init errdefers (`*_cuda.zig` `init`, e.g. k2_horizon `freqs_d`, gemma3
+  `uploadFreqs`) free a buffer right after a pageable `tensorUpload` when a later host
+  allocation fails; `cuMemcpyHtoD` from pageable memory may return before its DMA lands and
+  `cuMemFree` does not promise to wait. One `cuCtxSynchronize` when a model init unwinds,
+  not a per-site sync (model-load failure only)
 - the `testdata/gpu-tests` marker gates every Vulkan device test and a few CUDA ones
   (qwen3_cuda, eagle3), so `-Dintegration` without it still reports green having run almost
   no Vulkan tests. Decide whether the marker is still needed (it exists for an NVIDIA 580

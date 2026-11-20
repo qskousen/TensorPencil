@@ -2444,13 +2444,16 @@ pub const Backend = struct {
             var d = db;
             self.tensorDestroy(&d);
         }
+        // Reserved before the copy: a pageable HtoD can return with its DMA still in
+        // flight, and freeing the buffer under it is not safe.
+        try self.weights.ensureUnusedCapacity(self.gpa, 1);
         // Weight-aware upload: reads through a registered `WeightReader` when one
         // owns these bytes (see Context.uploadWeight), else a plain HtoD.
         {
             const cb = ctxmod.Buffer{ .ptr = db.ptr(), .bytes = @intCast(db.size) };
             self.ctx.uploadWeight(cb, bytes) catch return error.CudaError;
         }
-        try self.weights.put(self.gpa, key, bytes, .{ .db = db, .last_use = self.use_counter, .fetch_seq = self.ctx.launch_seq, .pinned = pin, .scoped = self.weight_scope, .noise_id = self.nextNoiseId() });
+        self.weights.putAssumeCapacity(key, bytes, .{ .db = db, .last_use = self.use_counter, .fetch_seq = self.ctx.launch_seq, .pinned = pin, .scoped = self.weight_scope, .noise_id = self.nextNoiseId() });
         return db;
     }
 
@@ -4928,9 +4931,6 @@ pub const Backend = struct {
         return self.derivedWeight(key, bytes, n * 4, .f32, Fill{ .src = src, .n = n });
     }
 
-    /// A `size`-byte cache buffer for a weight converted from its checkpoint bytes,
-    /// charged to the pin budget like any weight, filled by `fill.run(self, db)` and
-    /// cached under `key` at dtype `out`.
     /// The converted copy of `bytes` under `key` when one at least `size` bytes is cached.
     /// A smaller one is the same address converted earlier as a shorter view (a LoRA B
     /// row range, an SVDQuant up-projection row view): it is dropped for a rebuild.
@@ -4944,6 +4944,10 @@ pub const Backend = struct {
         return e.db;
     }
 
+    /// A `size`-byte cache buffer for a weight converted from its checkpoint bytes,
+    /// charged to the pin budget like any weight, filled by `fill.run(self, db)` and
+    /// cached under `key` at dtype `out`. A fill that launches anything must not fail
+    /// after its launch: the buffer is freed with no sync.
     fn derivedWeight(self: *Backend, key: usize, bytes: []const u8, size: usize, out: Dt, fill: anytype) Error!DeviceBuffer {
         self.reserveForWeights(size);
         const pin = self.pinNew(size);
@@ -4956,9 +4960,10 @@ pub const Backend = struct {
             var d = db;
             self.tensorDestroy(&d);
         }
+        try self.weights.ensureUnusedCapacity(self.gpa, 1); // before the fill launches into `db`
         try fill.run(self, db);
         db.dt = out;
-        try self.weights.put(self.gpa, key, bytes, .{ .db = db, .last_use = self.use_counter, .fetch_seq = self.ctx.launch_seq, .pinned = pin, .scoped = self.weight_scope, .noise_id = self.nextNoiseId() });
+        self.weights.putAssumeCapacity(key, bytes, .{ .db = db, .last_use = self.use_counter, .fetch_seq = self.ctx.launch_seq, .pinned = pin, .scoped = self.weight_scope, .noise_id = self.nextNoiseId() });
         return db;
     }
 
@@ -5200,8 +5205,10 @@ pub const Backend = struct {
         errdefer self.tensorDestroy(&db);
         const n2 = std.mem.alignForward(usize, bias.len, 2);
         try self.ensureDeviceBuffer(&db, n2 * 2);
+        // Nothing may fail after the launch below: the errdefer frees `db` with no sync.
+        try self.bias16.ensureUnusedCapacity(self.gpa, 1);
         try self.pad2dTo(dt, src, db, n2, n2, 1, bias.len, 0, 1.0);
-        self.bias16.put(self.gpa, key, std.mem.sliceAsBytes(bias), .{ .db = db }) catch return error.OutOfMemory;
+        self.bias16.putAssumeCapacity(key, std.mem.sliceAsBytes(bias), .{ .db = db });
         return db;
     }
 
@@ -5846,12 +5853,14 @@ pub const Backend = struct {
         var bfr = try self.tensorCreate(rows * 4);
         errdefer self.tensorDestroy(&bfr);
         const f = try self.bqPrepFn(cols, block, rotate, bits);
+        // Nothing may fail after the launch below: the errdefer frees `bfr` with no sync.
+        try self.bq_scales.ensureUnusedCapacity(self.gpa, 1);
         var px = w_db.ptr();
         var pq = self.bq_i8.ptr();
         var pas = bfr.ptr();
         var pp = [_]?*anyopaque{ @ptrCast(&px), @ptrCast(&pq), @ptrCast(&pas) };
         self.ctx.launch(f, .{ @intCast(rows), 1, 1 }, .{ 256, 1, 1 }, @intCast(kernels.prepSharedBytes(cols, false)), &pp) catch return error.CudaError;
-        self.bq_scales.put(self.gpa, key, w_bytes, .{ .db = bfr, .rows = rows }) catch return error.OutOfMemory;
+        self.bq_scales.putAssumeCapacity(key, w_bytes, .{ .db = bfr, .rows = rows });
         return bfr;
     }
 
@@ -9547,6 +9556,84 @@ test "every device copy derived from a weight goes with it" {
     });
     try std.testing.expectEqual(0, before.heldBytes(Held.ofCuda(be)));
     try std.testing.expectEqual(0, be.weight_aliases.map.count());
+}
+
+// Gated on a CUDA device: a cache insert that cannot grow its map fails before anything
+// is copied or launched into the buffer it then frees, since that free does not sync.
+test "a cache fill whose map cannot grow queues nothing into the buffer it frees" {
+    const gpa = std.testing.allocator;
+    const be = try test_device.cudaBackend(gpa);
+    defer be.deinit();
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const rows = 256;
+    const cols = 2048;
+    try be.ensureDeviceBuffer(&be.bq_i8, Backend.blockQScratchBytes(rows, cols));
+    const w = try testQuantWeightBytes(alloc, .q8_0, rows, cols, 0x61);
+    const w2 = try testQuantWeightBytes(alloc, .q8_0, rows, cols, 0x62);
+    const bias = try alloc.alloc(f32, 96);
+    const bias2 = try alloc.alloc(f32, 96);
+    const dense = try alloc.alloc(f16, 64 * 128);
+    for (bias, bias2, 0..) |*a, *b, i| {
+        a.* = @floatFromInt(i);
+        b.* = -@as(f32, @floatFromInt(i));
+    }
+    for (dense, 0..) |*v, i| v.* = @floatFromInt(i % 5);
+    const dense_bytes = std.mem.sliceAsBytes(dense);
+
+    // Compile every kernel the fills launch, so the only allocation left in each is
+    // the map's own growth.
+    _ = try testBqScales(be, alloc, w2, rows, cols);
+    _ = try be.cachedBias16(bias2, .f16);
+    _ = try be.weight32(dense_bytes, .f16, 64, 128);
+
+    const Site = enum { weight, derived, bias16, bq_scales };
+    for (std.enums.values(Site)) |site| {
+        be.evictWeights();
+        be.weights.map.clearAndFree(be.gpa);
+        be.bias16.map.clearAndFree(be.gpa);
+        be.bq_scales.map.clearAndFree(be.gpa);
+        // The inputs a fill reads come from the weight cache; only its own map is left empty.
+        const w_db = if (site == .bq_scales) try be.cachedWeight(w) else DeviceBuffer{};
+        if (site == .bias16) _ = try be.cachedWeight(std.mem.sliceAsBytes(bias));
+        const map_count = be.weights.map.count();
+        const seq0 = be.ctx.launch_seq;
+        const htod0 = be.ctx.htod_bytes;
+        const used0 = be.ctx.device_used;
+        var failing = std.testing.FailingAllocator.init(gpa, .{ .fail_index = 0 });
+        be.gpa = failing.allocator();
+        const r = switch (site) {
+            .weight => be.cachedWeight(w),
+            .derived => be.weight32(dense_bytes, .f16, 64, 128),
+            .bias16 => be.cachedBias16(bias, .f16),
+            .bq_scales => be.bqScaleBuf(w_db, w, rows, cols, Backend.blockQFormat(.q8_0).?, true, 8),
+        };
+        be.gpa = gpa;
+        errdefer std.debug.print("{t}: launches {d}->{d} htod {d}->{d} device_used {d}->{d}\n", .{
+            site, seq0, be.ctx.launch_seq, htod0, be.ctx.htod_bytes, used0, be.ctx.device_used,
+        });
+        try std.testing.expectError(error.OutOfMemory, r);
+        try std.testing.expect(failing.has_induced_failure);
+        try std.testing.expectEqual(seq0, be.ctx.launch_seq);
+        // The derived fill stages its source in scratch first; only the weight's own
+        // upload goes into the buffer that is freed.
+        if (site == .weight) try std.testing.expectEqual(htod0, be.ctx.htod_bytes);
+        try std.testing.expectEqual(used0, be.ctx.device_used);
+        try std.testing.expectEqual(map_count, be.weights.map.count());
+        try std.testing.expectEqual(0, be.bias16.map.count());
+        try std.testing.expectEqual(0, be.bq_scales.map.count());
+    }
+
+    // With the allocator back, each fill caches.
+    be.evictWeights();
+    _ = try be.cachedWeight(w);
+    _ = try be.weight32(dense_bytes, .f16, 64, 128);
+    _ = try be.cachedBias16(bias, .f16);
+    _ = try testBqScales(be, alloc, w, rows, cols);
+    try std.testing.expectEqual(1, be.bias16.map.count());
+    try std.testing.expectEqual(1, be.bq_scales.map.count());
+    be.evictWeights();
 }
 
 // Gated on a CUDA device: the block-quant convrot decode (`opI8GemmBlockQ`) against the
