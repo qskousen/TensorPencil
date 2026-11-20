@@ -34,6 +34,7 @@ test {
     _ = pipe_cache;
     _ = @import("gpu/host_stamp.zig");
     _ = @import("gpu/host_keyed.zig");
+    _ = @import("gpu/weight_pin.zig");
     _ = cuda;
     _ = test_device;
 }

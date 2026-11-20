@@ -8967,7 +8967,12 @@ pub const Session = struct {
     /// rung on its own, and a short budget meant streaming every step beside an
     /// idle peer that would have yielded for the asking.
     pub fn armDenoiserResidency(self: *Session, reclaim: ?Reclaim) void {
-        const b = self.cu_be orelse return;
+        switch (self.pinCache() orelse return) {
+            inline else => |b| self.armOn(b, reclaim),
+        }
+    }
+
+    fn armOn(self: *Session, b: anytype, reclaim: ?Reclaim) void {
         // Two caps on the pin: the shared BUDGET (b.budget_override, 0 = no cap;
         // the GUI's plan for this image), and what is PHYSICALLY reachable right
         // now. The budget is blind to other processes on the card (desktop, a
@@ -8983,7 +8988,7 @@ pub const Session = struct {
         const dit_bytes = self.denoiserPayloadLen();
         const dit_resident = @min(dit_bytes, b.pinnedWeightBytes());
         const dit_to_place = dit_bytes - dit_resident;
-        var room = self.pinRoom();
+        var room = pinRoom(b);
         // `min` asks for no resident weights at all, and a pin is exactly the
         // thing eviction cannot undo, so it pins nothing however much room the
         // card has. Without this the DiT pins on a big card and `min` reports
@@ -9000,14 +9005,14 @@ pub const Session = struct {
             b.bindThread(); // the peer's rung binds its own context
             if (got > 0) {
                 if (b.budget_override > 0) b.budget_override += got;
-                room = self.pinRoom();
+                room = pinRoom(b);
                 budget = if (b.budget_override > 0) @min(b.budget_override, room.total) else room.total;
                 std.log.info("[diff-vram] {d}MB short of pinning the denoiser: the peer yielded {d}MB -> budget {d}MB", .{
                     short >> 20, got >> 20, budget >> 20,
                 });
             }
         };
-        // `pin_budget` is a TOTAL cap (`pinNew` tests `pinned_bytes + size >
+        // `pin_budget` is a TOTAL cap (`weight_pin.claim` tests `pinned_bytes + size >
         // pin_budget`), but `room` is what is ADDITIONALLY reachable, live free
         // VRAM plus our own evictable weights, and so excludes whatever is
         // already pinned. Adding the resident total back is what keeps the two
@@ -9024,7 +9029,7 @@ pub const Session = struct {
         // over-commit, it only stops the cap from being the binding constraint
         // when it should not be.
         b.pin_budget = b.pinnedWeightBytes() + (budget -| pin_reserve);
-        // Same reserve as a LIVE floor for first-touch pinning: pinNew keeps
+        // Same reserve as a LIVE floor for first-touch pinning: `weight_pin.claim` keeps
         // this much VRAM free, so pinning never eats the room the (lazily
         // allocated, per-block) attention scratch + activation workspace need.
         // pin_budget above is blind to the working set not yet allocated at
@@ -9080,7 +9085,7 @@ pub const Session = struct {
             if (freed > 0) std.log.info("[diff-vram] dropped {d}MB of unpinned weights (encoder, + VAE if resident) so step 1 pins from the start — DiT needs {d}MB of {d}MB ({d}MB already resident) + {d}MB reserve, free {d} -> {d}MB", .{
                 freed >> 20,        dit_to_place >> 20, dit_bytes >> 20,
                 dit_resident >> 20, pin_reserve >> 20,  room.free >> 20,
-                b.ctx.freeMiB(),
+                b.freeMiB(),
             });
         }
     }
@@ -9093,7 +9098,12 @@ pub const Session = struct {
     /// steps run without re-uploads. The next image at this size plans with the
     /// measurement and needs no asking.
     fn topUpDenoiserResidency(self: *Session, reclaim: ?Reclaim, working_set: u64) void {
-        const b = self.cu_be orelse return;
+        switch (self.pinCache() orelse return) {
+            inline else => |b| self.topUpOn(b, reclaim, working_set),
+        }
+    }
+
+    fn topUpOn(self: *Session, b: anytype, reclaim: ?Reclaim, working_set: u64) void {
         if (b.min_weights or b.budget_override == 0) return;
         const r = reclaim orelse return;
         const want = self.denoiserPayloadLen() + working_set + reserve_margin;
@@ -9112,7 +9122,12 @@ pub const Session = struct {
     /// Pin what the budget holds once the working set is measured, after the peer has
     /// had its chance to raise the budget; `armDenoiserResidency` could only guess it.
     fn replanDenoiserPin(self: *Session, working_set: u64) void {
-        const b = self.cu_be orelse return;
+        switch (self.pinCache() orelse return) {
+            inline else => |b| self.replanOn(b, working_set),
+        }
+    }
+
+    fn replanOn(self: *Session, b: anytype, working_set: u64) void {
         if (b.pinnedWeightBytes() >= self.denoiserPayloadLen()) return;
         const before = b.pin_budget;
         const cap = b.pinMeasured(working_set, reserve_margin) orelse return;
@@ -9121,15 +9136,35 @@ pub const Session = struct {
         });
     }
 
+    /// The weight cache the denoiser pins into. Both backends' caches take the same
+    /// fields and calls (`gpu/weight_pin.zig`), so the residency bodies above are
+    /// written once over either.
+    const PinCache = union(enum) {
+        cuda: *cuda.Backend,
+        vulkan: *gpu_mod.Context,
+
+        /// Stop new weights pinning; what is pinned stays.
+        fn stopPinning(pc: PinCache) void {
+            switch (pc) {
+                inline else => |b| b.pin_budget = 0,
+            }
+        }
+    };
+
+    fn pinCache(self: *const Session) ?PinCache {
+        if (self.cu_be) |b| return .{ .cuda = b };
+        if (self.gpu_ctx) |c| return .{ .vulkan = c };
+        return null;
+    }
+
     const PinRoom = struct { free: u64, evictable: u64, total: u64 };
 
     /// Room a pin can reach right now: live free VRAM plus our own evictable
     /// weights. Unknown free VRAM leaves only the evictable weights as provable
     /// room, which is a near-total loss of pinning: say so, a silent one reads
     /// as a mysterious slowdown on every image.
-    fn pinRoom(self: *const Session) PinRoom {
-        const b = self.cu_be.?;
-        const free_now = if (b.ctx.memGetInfo()) |mi| mi.free else blk: {
+    fn pinRoom(b: anytype) PinRoom {
+        const free_now = if (b.memGetInfo()) |mi| mi.free else blk: {
             std.log.warn("[vram] free VRAM unknown: pinning only what our own evictable weights cover", .{});
             break :blk 0;
         };
@@ -9164,10 +9199,8 @@ pub const Session = struct {
         // encoder must stay evictable and the denoiser must PIN, or every step
         // re-uploads it from the mapping. CUDA's current context is per-thread, so
         // bind before anything reads free VRAM.
-        if (self.cu_be) |b| {
-            b.bindThread();
-            b.pin_budget = 0;
-        }
+        if (self.cu_be) |b| b.bindThread();
+        if (self.pinCache()) |pc| pc.stopPinning();
 
         const shape = try self.latentShape(o.width, o.height, o.length);
         var cond = try self.encode(gpa, o.prompt, .{
@@ -9304,11 +9337,12 @@ pub const Session = struct {
         // The trunk is done with the card. Its pins are exactly what the decode
         // cannot evict, so drop them rather than leaving the VAE to stream around
         // a model that will not be read again.
+        if (self.pinCache()) |pc| pc.stopPinning();
         if (self.cu_be) |b| {
-            b.pin_budget = 0;
             b.freeAttnScratch();
             b.evictWeights();
         }
+        if (self.gpu_ctx) |c| c.evictWeights();
 
         self.processLatentOut(x, shape, shifts);
         return self.decodeClip(gpa, x, shape, progress);
@@ -11789,7 +11823,7 @@ pub const Session = struct {
         // needed for this image's encode, so they should cycle out. Pinning is
         // armed for the DiT below (after encode), so the DiT stays resident
         // across queued images while the encoder/VAE cycle in the leftover.
-        if (cu_be) |b| b.pin_budget = 0;
+        if (self.pinCache()) |pc| pc.stopPinning();
 
         // The sigma schedule is computed HERE, before the text encode, only because an
         // A1111 prompt schedule is indexed by step and so needs the step count up front.

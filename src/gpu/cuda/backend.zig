@@ -15,6 +15,7 @@ const cu = @import("cu.zig");
 const ctxmod = @import("context.zig");
 const host_stamp = @import("../host_stamp.zig");
 const host_keyed = @import("../host_keyed.zig");
+const weight_pin = @import("../weight_pin.zig");
 const static_data = @import("tp_core").static_data;
 const kernels = @import("kernels.zig");
 const n_igemm_kinds = @typeInfo(kernels.IgemmKind).@"enum".field_names.len;
@@ -320,10 +321,6 @@ const PfTest = struct {
 /// Routine streaming eviction skips entries at or below this size. The OOM
 /// path may still reclaim them when they are the only available weights.
 const evict_min_size: u64 = 4 << 20;
-
-/// Room `pinMeasured` leaves for streamed weights, in units of the largest weight: the
-/// one in use, the next, and slack for the deferred frees.
-const stream_window_weights = 4;
 
 /// A weight buffer evicted but not yet freed: its `ev` (recorded on the compute
 /// stream at eviction) signals once the weight's last GEMM finishes, at which
@@ -1357,23 +1354,9 @@ pub const Backend = struct {
         return self.ctx.device_used;
     }
 
-    /// Raise the pin cap to what the budget holds beside a measured `working_set`, a
-    /// `margin` and a few weights of streaming room; the new cap, or null when it would
-    /// not rise. Room a cap set before the first forward over-reserved can only hold
-    /// streamed weights, which a forward's fixed walk evicts before reaching them
-    /// again, so it saves no upload until a re-uploaded weight pins into it. Never
-    /// lowered; an over-commit is what the budget ceiling's demotion rung is for.
+    /// `weight_pin.pinMeasured`.
     pub fn pinMeasured(self: *Backend, working_set: u64, margin: u64) ?u64 {
-        if (self.min_weights or self.pin_budget == std.math.maxInt(u64)) return null;
-        const total = if (self.budget_override > 0)
-            self.budget_override
-        else if (self.ctx.memGetInfo()) |mi| mi.free + self.ctx.device_used else return null;
-        const cap = total -| (working_set + margin + stream_window_weights * self.max_weight_bytes);
-        if (cap <= self.pin_budget) return null;
-        self.pin_budget = cap;
-        // The floor stood in for a working set not yet allocated; it is now.
-        self.pin_floor = @min(self.pin_floor, margin);
-        return cap;
+        return weight_pin.pinMeasured(self, working_set, margin);
     }
 
     /// Host-to-device weight bytes this backend has uploaded so far, prefetched or
@@ -1599,7 +1582,7 @@ pub const Backend = struct {
     /// a diffusion backend can give up, since activations cannot stream. Ignored on
     /// an LLM backend (`pinAllWeights`), whose weights must never stream.
     fn evictOneWeight(self: *Backend, allow_small: bool, pins: bool) bool {
-        const take_pins = pins and self.pin_budget != std.math.maxInt(u64);
+        const take_pins = pins and weight_pin.demotable(self);
         // An unissued prefetch is passed over rather than waited for, which would
         // block this thread on every request queued ahead of it.
         const completed = self.pf_completed.load(.acquire);
@@ -1653,11 +1636,8 @@ pub const Backend = struct {
         self.evictions += 1;
         const e = self.weights.map.fetchRemove(lru_key).?;
         if (e.value.pinned) {
-            // From here on it is accounted like any streamed buffer, and the cap
-            // drops with it so the next touch streams instead of re-pinning.
-            self.pinned_bytes -|= e.value.db.size;
+            weight_pin.demote(self, e.value.db.size);
             self.streamed_bytes += e.value.db.size;
-            self.pin_budget = @min(self.pin_budget, self.pinned_bytes);
         }
         var ent = e.value;
         self.retireUpload(&ent); // the deferred-free event below then follows the DMA
@@ -2515,24 +2495,8 @@ pub const Backend = struct {
         return self.weights.map.contains(@intFromPtr(bytes.ptr));
     }
 
-    /// Claim pin residency for a newly cached `size`-byte weight (first-touch
-    /// order): true while the claims fit under pin_budget.
     fn pinNew(self: *Backend, size: u64) bool {
-        if (self.pinned_bytes + size > self.pin_budget) return false;
-        // Physical guard (see pin_floor): only pin when live free VRAM stays
-        // above the floor afterwards, else stream this weight. Pinning eats
-        // memory the working set + ongoing streaming still need and can't be
-        // reclaimed by the streaming backstop, so pin_budget alone (blind to
-        // the not-yet-allocated working set and to other processes) is not a
-        // safe ceiling. Off (pin_floor 0, the LLM path) -> pure pin_budget, no
-        // query. On (diffusion) the query is cheap and runs only on first touch.
-        // Unknown reading: stream it rather than pin it. A pin cannot be reclaimed.
-        if (self.pin_floor != 0) {
-            const mi = self.ctx.memGetInfo();
-            if (mi == null or mi.?.free < size + self.pin_floor) return false;
-        }
-        self.pinned_bytes += size;
-        return true;
+        return weight_pin.claim(self, size);
     }
 
     // ---- submission (single-stream: batch == stream) ------------------------
@@ -8324,7 +8288,7 @@ test "pinMeasured pins the room a guessed reserve left to streaming" {
 
     const margin = size;
     const cap = be.pinMeasured(working_set, margin) orelse return error.TestUnexpectedResult;
-    try std.testing.expectEqual(16 * size - margin - stream_window_weights * size, cap);
+    try std.testing.expectEqual(16 * size - margin - weight_pin.stream_window_weights * size, cap);
     for (0..2) |_| _ = try Scan.run(be, &hosts);
     const measured = try Scan.run(be, &hosts);
 

@@ -21,6 +21,7 @@ const spv = @import("spv.zig");
 const hazard = @import("hazard.zig");
 const host_stamp = @import("host_stamp.zig");
 const host_keyed = @import("host_keyed.zig");
+const weight_pin = @import("weight_pin.zig");
 pub const coopmat = @import("coopmat.zig");
 
 /// Output rows the int8 cooperative GEMM stores per tile; a weight's rows must be a
@@ -1700,6 +1701,10 @@ pub const Context = struct {
     mem_tag_used: [MemTag.count]u64 = @splat(0),
     /// Monotonic stamp for the weight cache's LRU order.
     use_counter: u64 = 0,
+    /// `use_counter` at the last recorded dispatch. A weight used after it belongs to
+    /// an op that has not dispatched yet and holds only its buffer handle, so eviction
+    /// for room passes it over: freeing it would bind a freed buffer.
+    dispatch_use: u64 = 0,
     /// Test hook: when nonzero, caps the budget headroom calculation so
     /// weight streaming can be forced without exhausting real VRAM.
     budget_override: u64 = 0,
@@ -1722,16 +1727,17 @@ pub const Context = struct {
     /// `--vram-budget min`: keep no weight resident past the in-flight set.
     /// Independent of `budget_override`, which is a byte ceiling.
     min_weights: bool = false,
-    /// First-touch weight pinning: newly cached weights are pinned (immune to
-    /// eviction) until their total reaches this cap; later weights stream.
-    /// For a fixed repeating walk (LLM decode) this turns the LRU cliff,
-    /// where any cap below full residency re-uploads EVERYTHING, into cost
-    /// proportional to the streamed fraction. 0 = off. Must stay off for the
-    /// diffusion pipeline: first-touch would pin the single-use text encoder
-    /// and stream the whole DiT.
+    /// First-touch weight pinning (`weight_pin`): newly cached weights are pinned
+    /// until their total reaches this cap; later weights stream. 0 = off, which the
+    /// diffusion pipeline holds through the encode so the single-use text encoder
+    /// does not take the denoiser's pins. `maxInt` (an LLM) is never demoted.
     pin_budget: u64 = 0,
     /// Bytes currently claimed against pin_budget (device sizes, padded).
     pinned_bytes: u64 = 0,
+    /// Live free VRAM a new pin must leave (`weight_pin.claim`); 0 = unchecked.
+    pin_floor: u64 = 0,
+    /// Largest weight buffer the cache has held, the unit of `pinMeasured`'s window.
+    max_weight_bytes: u64 = 0,
     device_name: [64]u8,
     device_name_len: usize,
     /// Native subgroup (wave) size the device reported (0 = not queried).
@@ -3373,6 +3379,7 @@ pub const Context = struct {
     fn dispatch(self: *Context, x: u32, y: u32, z: u32) void {
         if (self.batching and !full_barriers and !self.no_barriers) self.orderDispatch();
         self.d.CmdDispatch(self.cmd, x, y, z);
+        self.dispatch_use = self.use_counter;
     }
 
     fn bindsOf(self: *const Context, set: vk.DescriptorSet) ?[]const Bind {
@@ -3470,7 +3477,7 @@ pub const Context = struct {
             // it and shed cached weights instead, the same degradation a physical
             // OOM gets below. Inert when no budget is set.
             if (self.budgetOvershoot(size) != 0) {
-                if (self.evictOneWeight()) continue;
+                if (self.reclaimRung(size, true)) continue;
                 // The card is not full; the budget is what said no. Only weights
                 // stream, so a budget under the activation working set cannot be
                 // met at any streaming level.
@@ -3491,13 +3498,20 @@ pub const Context = struct {
                 return db;
             } else |err| {
                 if (err != error.DeviceOutOfMemory) return err;
-                // Degrade to weight re-uploads instead of failing: drop the
-                // least-recently-used cached weight buffer and retry, then ask
-                // whoever else holds the card.
-                if (self.evictOneWeight()) continue;
-                if (self.requestForeignRoom(size) == 0) return err;
+                if (!self.reclaimRung(size, false)) return err;
             }
         }
+    }
+
+    /// One rung of the reclaim ladder, cheapest first; true when it freed something
+    /// and the caller should retry. Both refusals degrade to streaming the unpinned
+    /// weights first. Past those, another context freeing memory cannot raise our
+    /// budget, so a budget refusal demotes pins; a physical OOM asks the other
+    /// context first and demotes only when that came up empty.
+    fn reclaimRung(self: *Context, size: u64, budget_bound: bool) bool {
+        if (self.evictOneWeight(false)) return true;
+        if (!budget_bound and self.requestForeignRoom(size) != 0) return true;
+        return self.evictOneWeight(true);
     }
 
     fn createBufferRaw(self: *Context, size: u64, usage: u32, mem_flags: u32) Error!DeviceBuffer {
@@ -3570,7 +3584,8 @@ pub const Context = struct {
         if (self.weight_tag) |t| self.retag(&db, t);
         self.noise_id_next +%= 1;
         self.weight_upload_bytes += db.size;
-        try self.weights.put(self.gpa, key, key.bytes(), .{ .db = db, .last_use = self.use_counter, .pinned = self.pinNew(pin_bytes), .noise_id = self.noise_id_next });
+        self.max_weight_bytes = @max(self.max_weight_bytes, db.size);
+        try self.weights.put(self.gpa, key, key.bytes(), .{ .db = db, .last_use = self.use_counter, .pinned = weight_pin.claim(self, pin_bytes), .noise_id = self.noise_id_next });
     }
 
     /// `ensureDeviceBuffer` for a dequant staging buffer, attributed as one on an LLM.
@@ -7746,15 +7761,18 @@ pub const Context = struct {
         return (self.mem_props.memory_heaps[self.device_heap].size * 9 / 10) -| self.device_used;
     }
 
-    /// Evict the least-recently-used cached weight buffer (false when the
-    /// cache is empty). Any recorded-but-unsubmitted dispatches may still
-    /// reference it, so the pending batch is flushed first.
-    fn evictOneWeight(self: *Context) bool {
+    /// Evict the least-recently-used unpinned weight buffer, or with `pins` the
+    /// least-recently-used pinned one, demoting it (`weight_pin.demote`); false when
+    /// there is none to take. Never one an undispatched op holds (`dispatch_use`). Any
+    /// recorded-but-unsubmitted dispatches may still reference it, so the pending batch
+    /// is flushed first.
+    fn evictOneWeight(self: *Context, pins: bool) bool {
+        if (pins and !weight_pin.demotable(self)) return false;
         var lru_key: WeightKey = undefined;
         var lru_use: u64 = std.math.maxInt(u64);
         var it = self.weights.map.iterator();
         while (it.next()) |e| {
-            if (e.value_ptr.pinned) continue; // pinned prefix never streams
+            if (e.value_ptr.pinned != pins or e.value_ptr.last_use > self.dispatch_use) continue;
             if (e.value_ptr.last_use < lru_use) {
                 lru_use = e.value_ptr.last_use;
                 lru_key = e.key_ptr.*;
@@ -7764,8 +7782,33 @@ pub const Context = struct {
         if (self.batching) self.flushBatch() catch return false;
         _ = self.d.DeviceWaitIdle(self.device);
         const e = self.weights.map.fetchRemove(lru_key).?;
+        if (pins) weight_pin.demote(self, e.value.db.size);
         self.freeDeviceBuffer(e.value.db);
         return true;
+    }
+
+    /// Free every unpinned cached weight, returning the bytes freed: after an encode,
+    /// that is the text encoder, while a denoiser pinned by an earlier image stays.
+    pub fn evictUnpinned(self: *Context) u64 {
+        var doomed: std.ArrayList(WeightKey) = .empty;
+        defer doomed.deinit(self.gpa);
+        var it = self.weights.map.iterator();
+        while (it.next()) |e| {
+            if (!e.value_ptr.pinned) doomed.append(self.gpa, e.key_ptr.*) catch return 0;
+        }
+        if (doomed.items.len == 0) return 0;
+        self.idleForFree();
+        var freed: u64 = 0;
+        for (doomed.items) |key| {
+            freed += self.weights.map.get(key).?.db.size;
+            _ = self.weights.remove(self, key);
+        }
+        return freed;
+    }
+
+    /// `weight_pin.pinMeasured`.
+    pub fn pinMeasured(self: *Context, working_set: u64, margin: u64) ?u64 {
+        return weight_pin.pinMeasured(self, working_set, margin);
     }
 
     /// Make room for a `need`-byte weight upload: evict LRU weights while
@@ -7779,20 +7822,12 @@ pub const Context = struct {
         // will give up leaves exactly the in-flight weights, at any resolution
         // and without a byte figure to get wrong.
         if (self.min_weights) {
-            while (self.evictOneWeight()) {}
+            while (self.evictOneWeight(false)) {}
             return;
         }
         while (self.budgetHeadroom() < need) {
-            if (!self.evictOneWeight()) return;
+            if (!self.evictOneWeight(false)) return;
         }
-    }
-
-    /// Claim pin residency for a newly cached `size`-byte weight (first-touch
-    /// order): true while the claims fit under pin_budget.
-    fn pinNew(self: *Context, size: u64) bool {
-        if (self.pinned_bytes + size > self.pin_budget) return false;
-        self.pinned_bytes += size;
-        return true;
     }
 
     fn beginCmdBuf(self: *Context, cb: vk.CommandBuffer) Error!void {
@@ -8272,6 +8307,139 @@ test "a weight inside a registered group binds as a view, bit-identical to its o
     defer gpa.free(got);
     try ctx.tensorDownload(y, std.mem.sliceAsBytes(got));
     try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(got[rows..]), std.mem.sliceAsBytes(got[0..rows]));
+}
+
+/// `n` distinct host weights of `size` bytes, for the pinning tests.
+const PinScan = struct {
+    hosts: [24][]u8 = undefined,
+    const size = 8 << 20;
+
+    fn init(gpa: std.mem.Allocator) !PinScan {
+        var ps: PinScan = .{};
+        for (&ps.hosts, 0..) |*h, i| {
+            h.* = try gpa.alloc(u8, size);
+            @memset(h.*, @intCast(i));
+        }
+        return ps;
+    }
+
+    fn deinit(ps: *PinScan, gpa: std.mem.Allocator) void {
+        for (ps.hosts) |h| gpa.free(h);
+    }
+
+    /// One forward's fixed walk over the weights; the bytes it uploaded.
+    fn run(ps: *const PinScan, ctx: *Context, n: usize) !u64 {
+        const before = ctx.weight_upload_bytes;
+        for (ps.hosts[0..n]) |h| {
+            _ = try ctx.weightBufferRaw(h);
+            ctx.dispatch_use = ctx.use_counter; // the op that read it
+        }
+        return ctx.weight_upload_bytes - before;
+    }
+
+    /// A working set beside the weights, with the upload staging already grown, so
+    /// `device_used` past it is weights alone.
+    fn workingSet(ctx: *Context) !DeviceBuffer {
+        _ = try ctx.ensureHostBuffer(&ctx.staging, size);
+        return ctx.tensorCreate(64 << 20);
+    }
+};
+
+// Gated on a Vulkan device: under a budget, a pin cap set before the working set existed
+// leaves room that streamed weights only churn through, and `pinMeasured` turns it into
+// pins, so only what cannot fit re-uploads each pass.
+test "vulkan pinMeasured pins the room a guessed reserve left to streaming" {
+    const gpa = std.testing.allocator;
+    var ctx = try test_device.vulkanContext(gpa, std.testing.io);
+    defer ctx.deinit();
+    var ps = try PinScan.init(gpa);
+    defer ps.deinit(gpa);
+    // The cache keys on these host buffers, so it lets go of them before they are freed.
+    defer ctx.evictWeights();
+    const size = PinScan.size;
+    const n = ps.hosts.len;
+
+    var ws = try PinScan.workingSet(ctx);
+    defer ctx.tensorDestroy(&ws);
+    const working_set = ctx.device_used;
+    ctx.budget_override = working_set + 16 * size;
+    ctx.pin_budget = 4 * size;
+
+    for (0..2) |_| _ = try ps.run(ctx, n);
+    const guessed = try ps.run(ctx, n);
+
+    const margin = size;
+    const cap = ctx.pinMeasured(working_set, margin) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(16 * size - margin - weight_pin.stream_window_weights * size, cap);
+    for (0..2) |_| _ = try ps.run(ctx, n);
+    const measured = try ps.run(ctx, n);
+
+    errdefer std.debug.print("uploads per pass: guessed {d} MiB, measured {d} MiB; pinned {d} MiB\n", .{ guessed >> 20, measured >> 20, ctx.pinned_bytes >> 20 });
+    try std.testing.expectEqual(cap, ctx.pinned_bytes);
+    // Every weight past the pins re-uploads each pass, and nothing pinned does.
+    try std.testing.expectEqual(@as(u64, n * size - 4 * size), guessed);
+    try std.testing.expectEqual(@as(u64, n * size - cap), measured);
+    try std.testing.expect(ctx.device_used <= ctx.budget_override);
+    try std.testing.expectEqual(@as(?u64, null), ctx.pinMeasured(working_set, margin));
+}
+
+// Gated on a Vulkan device: an allocation the budget refuses with every cached weight
+// pinned demotes pins instead of failing the render, and the cap drops with them so the
+// demoted weights stream rather than pin again.
+test "vulkan budget refusal demotes pinned weights" {
+    const gpa = std.testing.allocator;
+    var ctx = try test_device.vulkanContext(gpa, std.testing.io);
+    defer ctx.deinit();
+    var ps = try PinScan.init(gpa);
+    defer ps.deinit(gpa);
+    defer ctx.evictWeights();
+    const size = PinScan.size;
+    const n = 16;
+
+    var ws = try PinScan.workingSet(ctx);
+    defer ctx.tensorDestroy(&ws);
+    ctx.budget_override = ctx.device_used + n * size;
+    ctx.pin_budget = n * size;
+    _ = try ps.run(ctx, n);
+    try std.testing.expectEqual(@as(u64, n * size), ctx.pinned_bytes);
+
+    var act = try ctx.tensorCreate(3 * size);
+    defer ctx.tensorDestroy(&act);
+    errdefer std.debug.print("pinned {d} MiB, cap {d} MiB, used {d} of {d} MiB\n", .{ ctx.pinned_bytes >> 20, ctx.pin_budget >> 20, ctx.device_used >> 20, ctx.budget_override >> 20 });
+    try std.testing.expectEqual(@as(u64, (n - 3) * size), ctx.pinned_bytes);
+    try std.testing.expectEqual(ctx.pinned_bytes, ctx.pin_budget);
+    try std.testing.expect(ctx.device_used <= ctx.budget_override);
+    // The walk still completes, streaming what was demoted.
+    _ = try ps.run(ctx, n);
+    try std.testing.expect(ctx.pinned_bytes <= (n - 3) * size);
+    try std.testing.expect(ctx.device_used <= ctx.budget_override);
+}
+
+// Gated on a Vulkan device: an op fetches its weights, then may grow a scratch before it
+// dispatches. When that allocation needs room, the weight it already fetched (here the
+// only unpinned one) must stay, or the dispatch binds a freed buffer.
+test "vulkan eviction for room passes over a weight its op has not dispatched" {
+    const gpa = std.testing.allocator;
+    var ctx = try test_device.vulkanContext(gpa, std.testing.io);
+    defer ctx.deinit();
+    var ps = try PinScan.init(gpa);
+    defer ps.deinit(gpa);
+    defer ctx.evictWeights();
+    const size = PinScan.size;
+
+    var ws = try PinScan.workingSet(ctx);
+    defer ctx.tensorDestroy(&ws);
+    ctx.budget_override = ctx.device_used + 4 * size;
+    ctx.pin_budget = 3 * size;
+    _ = try ps.run(ctx, 3);
+    const fetched = ps.hosts[3];
+    _ = try ctx.weightBufferRaw(fetched);
+
+    var scratch = try ctx.tensorCreate(size);
+    defer ctx.tensorDestroy(&scratch);
+    errdefer std.debug.print("pinned {d} MiB, cached {d} weights\n", .{ ctx.pinned_bytes >> 20, ctx.weights.map.count() });
+    try std.testing.expect(ctx.weights.map.contains(Context.weightKey(fetched, .raw)));
+    try std.testing.expectEqual(@as(u64, 2 * size), ctx.pinned_bytes);
 }
 
 test "evicting a weight group's bytes keeps the group, and evicting its range forgets it" {

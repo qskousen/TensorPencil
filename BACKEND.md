@@ -1175,6 +1175,7 @@ whole layers to the CPU instead. Per-step weight streaming is diffusion-only.
 | Feature | cpu | vulkan | zig-cuda | cuda | Models |
 |---|---|---|---|---|---|
 | pin-all weight residency | — | ✅ | ✅ | ✅ | all |
+| diffusion: pin what the budget holds, stream the rest, demote pins on a budget refusal (`gpu/weight_pin.zig`) | — | ✅ | ✅ | ✅ | every image family |
 | `--cpu-layers` static split | ❌ | ❌ | ✅ | ✅ | qwen3/qwen35 |
 | `--offload-grow` dynamic offload | ❌ | ❌ | ✅ | ✅ | qwen3/qwen35 |
 | GUI-driven split (`autoOffload`/`settleTo`/`imageReclaim`) | — | ✅ | ✅ | ✅ | gemma3/gemma4/k2 |

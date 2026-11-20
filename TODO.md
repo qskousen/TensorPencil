@@ -206,11 +206,15 @@
   is still its own pass (~1.5 ms of a ~21 ms 1024x1024 decode): `coopmat.ConvGemm` has no
   binding left for the residual in the shared 4-buffer layout
 - even a tiny bit of offloading of gemma4 31b is extremely slow
-- vulkan: diffusion under a `--vram-budget` pins nothing (`armDenoiserResidency` /
-  `replanDenoiserPin` are CUDA-only), so the whole denoiser re-uploads every forward: SDXL
-  1024 at 5 GiB re-uploads 9.7 GB/step, 5.25 s/step vs 1.31 fitting. Needs a pin cap on the
-  Vulkan context plus a pin-demotion rung in `createBuffer`'s budget refusal (CUDA's
-  `reclaimRung` has one) before pinning is safe; validate on the AMD and Intel boxes
+- vulkan diffusion pinning (`gpu/weight_pin.zig`): validate on the AMD and Intel boxes, a
+  `--vram-budget` render against the fit render, byte-identical. RADV's and Intel's
+  `VK_EXT_memory_budget` numbers feed `pin_floor` and are unchecked there
+- diffusion: a cfg step runs its cond and uncond forwards separately, so each streamed weight
+  re-uploads twice per step (SDXL 1024 at 5 GiB on Vulkan: 2 x 1.06 GB). Batching the two
+  forwards, or running both per weight, would halve streaming
+- vulkan diffusion: `pinReserve` is only the 512 MB margin while SDXL 1024's working set is
+  1282 MB, so step 0 pins ~800 MB too much and demotes it one weight at a time, each with a
+  DeviceWaitIdle (step 0 4.2 s vs 2.2 steady). Seed the reserve from the recorded `ws_bytes`
 - gui: the VRAM meter's DiT segment is `memTagUsed(.dit)` (pins plus the streaming window
   and deferred frees), so under a squeeze it still moves ~0.7 GB within each step. Draw
   `pinnedWeightBytes` solid and the rest as a "streaming" band
