@@ -1366,9 +1366,11 @@ pub const Backend = struct {
         return self.ctx.device_used;
     }
 
-    /// `weight_pin.pinMeasured`.
-    pub fn pinMeasured(self: *Backend, working_set: u64, margin: u64) ?u64 {
-        return weight_pin.pinMeasured(self, working_set, margin);
+    /// `weight_pin.pinMeasured`, demoting the pins above a lowered cap.
+    pub fn pinMeasured(self: *Backend, working_set: u64, margin: u64, lower: bool) ?u64 {
+        const cap = weight_pin.pinMeasured(self, working_set, margin, lower) orelse return null;
+        while (self.pinned_bytes > cap and self.evictOneWeight(true, true)) {}
+        return cap;
     }
 
     /// Host-to-device weight bytes this backend has uploaded so far, prefetched or
@@ -8311,7 +8313,7 @@ test "pinMeasured pins the room a guessed reserve left to streaming" {
     const guessed = try Scan.run(be, &hosts);
 
     const margin = size;
-    const cap = be.pinMeasured(working_set, margin) orelse return error.TestUnexpectedResult;
+    const cap = be.pinMeasured(working_set, margin, false) orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(16 * size - weight_pin.stream_window_weights * size, cap);
     for (0..2) |_| _ = try Scan.run(be, &hosts);
     const measured = try Scan.run(be, &hosts);
@@ -8323,7 +8325,7 @@ test "pinMeasured pins the room a guessed reserve left to streaming" {
     try std.testing.expectEqual(@as(u64, n * size - cap), measured);
     try std.testing.expect(be.deviceUsed() <= be.budget_override);
     // Nothing left to raise.
-    try std.testing.expectEqual(@as(?u64, null), be.pinMeasured(working_set, margin));
+    try std.testing.expectEqual(@as(?u64, null), be.pinMeasured(working_set, margin, false));
 }
 
 // Gated on a CUDA device: a forward frees its largest activation before it ends, so what

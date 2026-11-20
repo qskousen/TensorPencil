@@ -57,6 +57,8 @@ pub const sd_unet_gpu = @import("models/sd_unet_gpu.zig");
 pub const conv_gpu = @import("models/conv_gpu.zig");
 pub const conv_cuda = @import("models/conv_cuda.zig");
 pub const sd_unet_cuda = @import("models/sd_unet_cuda.zig");
+/// Runs classifier-free guidance's two forwards block by block in lockstep.
+pub const cfg_lanes = @import("models/cfg_lanes.zig");
 /// SD-family VAE decoder (AutoencoderKL).
 pub const sd_vae = @import("models/sd_vae.zig");
 pub const sd_vae_gpu = @import("models/sd_vae_gpu.zig");
@@ -208,6 +210,7 @@ test {
     _ = conv_gpu;
     _ = conv_cuda;
     _ = sd_unet_cuda;
+    _ = cfg_lanes;
     _ = sd_vae;
     _ = sd_vae_gpu;
     _ = sd_vae_cuda;

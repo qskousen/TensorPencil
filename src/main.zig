@@ -847,6 +847,8 @@ fn runCommand(arena: std.mem.Allocator, io: Io, args: []const [:0]const u8, gpa:
         try quant_attrib.cli(io, stdout, args[2..]);
     } else if (args.len >= 3 and std.mem.eql(u8, args[1], "velocity-diff")) {
         try velocityDiff(io, stdout, args[2..]);
+    } else if (args.len >= 3 and std.mem.eql(u8, args[1], "cfg-lockstep-test")) {
+        try cfgLockstepTest(io, stdout, args[2..]);
     } else if (args.len >= 4 and std.mem.eql(u8, args[1], "cond-diff")) {
         try condDiff(io, stdout, args[2..]);
     } else if (args.len >= 2 and std.mem.eql(u8, args[1], "lin-vk-test")) {
@@ -998,6 +1000,8 @@ fn runCommand(arena: std.mem.Allocator, io: Io, args: []const [:0]const u8, gpa:
             \\      --height 1024      image height (multiple of 16)
             \\      --steps 8          sampling steps
             \\      --cfg 1.0          guidance scale (1.0 = no negative pass)
+            \\      --cfg-lockstep auto|on|off  run cond and uncond block by block so a streamed
+            \\                         weight uploads once per step (auto: when it streams)
             \\      --seed 0           noise seed
             \\      --decode-bench N   skip sampling; decode one random latent of
             \\                         --width x --height N times through the
@@ -9817,6 +9821,11 @@ fn generate(arena: std.mem.Allocator, io: Io, stdout: *Io.Writer, args: []const 
             opts.steps = try std.fmt.parseInt(usize, val, 10);
         } else if (std.mem.eql(u8, flag, "--cfg")) {
             opts.cfg = try std.fmt.parseFloat(f32, val);
+        } else if (std.mem.eql(u8, flag, "--cfg-lockstep")) {
+            opts.cfg_lockstep = std.meta.stringToEnum(TensorPencil.pipeline.CfgLockstep, val) orelse {
+                std.log.err("--cfg-lockstep: expected auto|on|off (got '{s}')", .{val});
+                return error.InvalidArgs;
+            };
         } else if (std.mem.eql(u8, flag, "--seed")) {
             opts.seed = try std.fmt.parseInt(u64, val, 10);
         } else if (std.mem.eql(u8, flag, "--shift")) {
@@ -12794,6 +12803,94 @@ const LoraVkDev = struct {
         d.ctx.tensorDestroy(b);
     }
 };
+
+/// `cfg-lockstep-test <ckpt> [--backend B] [--size N] [--vram-budget GiB|min]`: one cfg
+/// prediction at three sigmas with the cond and uncond forwards run one after the other,
+/// in lockstep, and one after the other again, through the pipeline on the device. The
+/// two orderings must agree bit for bit, and the repeat says the forward is deterministic
+/// at all. The negative prompt is long enough to take two CLIP windows to the positive's
+/// one, so the lanes differ in context length. Exits non-zero on any difference.
+fn cfgLockstepTest(io: Io, stdout: *Io.Writer, args: []const []const u8) !void {
+    const pipeline = TensorPencil.pipeline;
+    const gpa = std.heap.smp_allocator;
+    var opts: pipeline.Options = .{ .prompt = "a red fox sitting on a mossy rock in a misty pine forest, morning light", .dit_path = args[0], .backend = .cuda, .preview = false };
+    const negative = "blurry, low quality, jpeg artifacts, watermark, signature, text, logo, cropped, " ++
+        "out of frame, deformed, disfigured, extra limbs, extra fingers, mutated hands, poorly drawn face, " ++
+        "bad anatomy, bad proportions, duplicate, morbid, mutilated, oversaturated, underexposed, " ++
+        "overexposed, grainy, noisy, washed out, flat lighting, ugly, tiling, cartoon, 3d render";
+    var size: usize = 512;
+    var i: usize = 1;
+    while (i + 1 < args.len) : (i += 2) {
+        const v = args[i + 1];
+        if (std.mem.eql(u8, args[i], "--backend")) {
+            opts.backend = pipeline.Backend.fromStr(v) orelse return error.InvalidArgs;
+        } else if (std.mem.eql(u8, args[i], "--size")) {
+            size = try std.fmt.parseInt(usize, v, 10);
+        } else if (std.mem.eql(u8, args[i], "--vram-budget")) {
+            if (std.mem.eql(u8, v, "min")) opts.vram_min_weights = true else opts.vram_budget = @intFromFloat(try std.fmt.parseFloat(f64, v) * (1 << 30));
+        } else return error.InvalidArgs;
+    }
+    if (i != args.len) return error.InvalidArgs;
+    opts.width = size;
+    opts.height = size;
+
+    var sess = try pipeline.Session.init(io, gpa, opts, null);
+    defer sess.deinit();
+    var cond = try sess.encode(gpa, opts.prompt, opts.encodeOptions(.positive, 8));
+    defer cond.deinit(gpa);
+    var neg = try sess.encode(gpa, negative, opts.encodeOptions(.negative, 8));
+    defer neg.deinit(gpa);
+    try stdout.print("cfg-lockstep-test: {s} on {t}, {d}x{d}, context rows {d} vs {d}\n", .{ std.Io.Dir.path.stem(args[0]), opts.backend, size, size, cond.seq, neg.seq });
+    const sigmas = try sess.schedule(gpa, 8, opts.shift);
+    defer gpa.free(sigmas);
+    const ds = sess.spatialDownscale();
+    const lat_h = size / ds;
+    const lat_w = size / ds;
+    const n = sess.latentChannels() * lat_h * lat_w;
+    const x = try gpa.alloc(f32, n);
+    defer gpa.free(x);
+    var prng = std.Random.DefaultPrng.init(7);
+    for (x) |*v| v.* = prng.random().floatNorm(f32);
+    sess.scaleInitialNoise(x, sigmas[0], .{ .channels = sess.latentChannels(), .h = lat_h, .w = lat_w });
+    sess.armDenoiserResidency(null, size, size);
+
+    const at = [_]usize{ 0, sigmas.len / 2, sigmas.len - 2 };
+    const modes = [_]pipeline.CfgLockstep{ .off, .on, .off };
+    var outs: [modes.len][at.len][]f32 = undefined;
+    for (modes, &outs) |mode, *row| {
+        sess.cfg_lockstep = mode;
+        var den = try sess.denoiser(gpa, cond, neg, 5.0, lat_h, lat_w, sigmas);
+        defer den.deinit(gpa);
+        if ((mode == .on) != den.lockstep()) {
+            try stdout.print("the denoiser built with lockstep {t} runs {s}\n", .{ mode, if (den.lockstep()) "in lockstep" else "one forward after the other" });
+            return error.ValidationFailed;
+        }
+        for (at, row) |k, *o| {
+            o.* = try gpa.alloc(f32, n);
+            try den.predict(gpa, o.*, x, sigmas[k], null);
+        }
+    }
+    defer for (outs) |row| for (row) |o| gpa.free(o);
+
+    var failures: usize = 0;
+    for (at, 0..) |k, j| {
+        for ([_][2]usize{ .{ 0, 2 }, .{ 0, 1 } }) |pair| {
+            const a = outs[pair[0]][j];
+            const b = outs[pair[1]][j];
+            var differ: usize = 0;
+            var max_d: f32 = 0;
+            for (a, b) |p, q| {
+                if (@as(u32, @bitCast(p)) != @as(u32, @bitCast(q))) differ += 1;
+                max_d = @max(max_d, @abs(p - q));
+            }
+            if (differ != 0) failures += 1;
+            try stdout.print("sigma {d:>8.4}  {s:<28} {d}/{d} values differ, max {e:.3}  {s}\n", .{
+                sigmas[k], if (pair[1] == 2) "two forwards, repeated" else "lockstep vs two forwards", differ, n, max_d, if (differ == 0) "ok" else "FAIL",
+            });
+        }
+    }
+    try summarize(stdout, failures);
+}
 
 /// `velocity-diff <ckpt> [--text-encoder P] [--text-encoder-2 P] [--vae P] [--size N]
 /// [--backend cuda|zig-cuda|vulkan] [--lora P] [--lora-bf16-a] [--dit-act D] [--dit-fp4-gemm M]

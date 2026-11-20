@@ -146,6 +146,7 @@ const clip_text_cuda = @import("tp_models").models.clip_text_cuda;
 const sd_unet = @import("tp_models").models.sd_unet;
 const sd_unet_gpu = @import("tp_models").models.sd_unet_gpu;
 const sd_unet_cuda = @import("tp_models").models.sd_unet_cuda;
+const cfg_lanes = @import("tp_models").models.cfg_lanes;
 const sd_vae = @import("tp_models").models.sd_vae;
 const sd_vae_gpu = @import("tp_models").models.sd_vae_gpu;
 const conv_gpu = @import("tp_models").models.conv_gpu;
@@ -290,6 +291,12 @@ pub const LoraSpec = struct {
     schedule: lora_mod.Schedule = .always,
 };
 
+/// How a cfg render runs its cond and uncond forwards: one after the other, or block by
+/// block in lockstep so a streamed weight is fetched once per step (`cfg_lanes`). Both
+/// give the same bits; `auto` takes lockstep when the pin plan streams more than the
+/// second lane costs. Only the SD family has a lockstep forward yet.
+pub const CfgLockstep = enum { auto, on, off };
+
 pub const Options = struct {
     prompt: []const u8,
     negative: []const u8 = "",
@@ -324,6 +331,8 @@ pub const Options = struct {
     height: usize = 1024,
     steps: usize = 8,
     cfg: f32 = 1.0,
+    /// How a cfg render runs its two forwards (`CfgLockstep`).
+    cfg_lockstep: CfgLockstep = .auto,
     seed: u64 = 0,
     /// Sigma-schedule shift. Its default is family-dependent, so leaving
     /// `explicit_shift` false is not the same as passing this value: krea2 wants
@@ -2646,6 +2655,11 @@ pub const Denoiser = struct {
     /// Shared across every entry and both branches, sized for the widest conditioning.
     sd_vk_ws: ?sd_unet_gpu.Workspace = null,
     sd_cu_ws: ?sd_unet_cuda.Workspace = null,
+    /// The negative branch's lane when the two run in lockstep (`cfg_lanes`), with
+    /// its own channel-last output; null runs them one after the other.
+    sd_vk_lane: ?sd_unet_gpu.Workspace = null,
+    sd_cu_lane: ?sd_unet_cuda.Workspace = null,
+    sd_eps_neg: ?[]f32 = null,
     /// Input scratch for SD's `x / sqrt(sigma^2 + 1)` pre-scaling, which krea2 has
     /// no analogue of. Channel-last, since it is what the UNet reads.
     sd_scaled: ?[]f32 = null,
@@ -2765,6 +2779,9 @@ pub const Denoiser = struct {
         }
         if (self.sd_vk_ws) |*w| w.deinit(self.sess.gpu_ctx.?);
         if (self.sd_cu_ws) |*w| w.deinit(self.sess.cu_be.?);
+        if (self.sd_vk_lane) |*w| w.deinit(self.sess.gpu_ctx.?);
+        if (self.sd_cu_lane) |*w| w.deinit(self.sess.cu_be.?);
+        if (self.sd_eps_neg) |b| gpa.free(b);
         if (self.sd_scaled) |b| gpa.free(b);
         if (self.sd_eps) |b| gpa.free(b);
         if (self.zi_cap_pos) |b| gpa.free(b);
@@ -3383,14 +3400,24 @@ pub const Denoiser = struct {
         // change at the same steps.
         const e_pos = if (self.cond_pos.sched) |sc| sc.indexAt(step) else 0;
         const cl = self.sd_eps.?; // channel-last scratch for the UNet's output
-        try self.unetForward(gpa, cl, scaled, t, .positive, e_pos, cancel);
-        channelLastToPlanar(v_out, cl, ch, plane);
-        if (self.cfg == 1.0) return;
+        if (self.cfg == 1.0) {
+            try self.unetForward(gpa, cl, scaled, t, .positive, e_pos, cancel);
+            channelLastToPlanar(v_out, cl, ch, plane);
+            return;
+        }
 
         const v_neg = self.v_neg.?;
         const e_neg = if (self.cond_neg.?.sched) |sc| sc.indexAt(step) else 0;
-        try self.unetForward(gpa, cl, scaled, t, .negative, e_neg, cancel);
-        channelLastToPlanar(v_neg, cl, ch, plane);
+        if (self.sd_eps_neg) |cl_neg| {
+            try self.unetLockstep(gpa, cl, cl_neg, scaled, t, e_pos, e_neg, cancel);
+            channelLastToPlanar(v_out, cl, ch, plane);
+            channelLastToPlanar(v_neg, cl_neg, ch, plane);
+        } else {
+            try self.unetForward(gpa, cl, scaled, t, .positive, e_pos, cancel);
+            channelLastToPlanar(v_out, cl, ch, plane);
+            try self.unetForward(gpa, cl, scaled, t, .negative, e_neg, cancel);
+            channelLastToPlanar(v_neg, cl, ch, plane);
+        }
         // Mixing eps is equivalent to mixing denoised predictions at fixed x, the
         // same argument that licenses krea2's velocity CFG.
         sampler.applyCfg(v_out, v_neg, self.cfg);
@@ -3426,6 +3453,34 @@ pub const Denoiser = struct {
             .negative => &self.cond_neg.?,
         }).entry(entry);
         return sd_unet.forward(&m.unet, s.io, gpa, &self.sd_ws.?, eps, scaled, self.lat_h, self.lat_w, t, cond.data, cond.seq, br.adm);
+    }
+
+    /// Whether this denoiser runs its cond and uncond forwards in lockstep.
+    pub fn lockstep(self: *const Denoiser) bool {
+        return self.sd_eps_neg != null;
+    }
+
+    /// Both branches' UNet forwards in lockstep, on the device that built the lane.
+    fn unetLockstep(
+        self: *Denoiser,
+        gpa: std.mem.Allocator,
+        eps_pos: []f32,
+        eps_neg: []f32,
+        scaled: []const f32,
+        t: f32,
+        e_pos: usize,
+        e_neg: usize,
+        cancel: ?*std.atomic.Value(bool),
+    ) !void {
+        const s = self.sess;
+        const m = s.sd().?;
+        const pos = &self.sd_pos[e_pos];
+        const neg = &self.sd_neg[e_neg];
+        if (self.sd_cu_lane) |*lane| {
+            return sd_unet_cuda.forwardLanes(&m.unet, s.cu_be.?, &.{ &pos.cu.?, &neg.cu.? }, &self.sd_cu_ws.?, lane[0..1], s.io, gpa, &.{ eps_pos, eps_neg }, scaled, self.lat_h, self.lat_w, t, cancel);
+        }
+        const lane = &self.sd_vk_lane.?;
+        return sd_unet_gpu.forwardLanes(&m.unet, s.sdVk().?, &.{ &pos.vk.?, &neg.vk.? }, &self.sd_vk_ws.?, lane[0..1], s.io, gpa, &.{ eps_pos, eps_neg }, scaled, self.lat_h, self.lat_w, t, cancel);
     }
 };
 
@@ -5104,9 +5159,11 @@ pub const Session = struct {
     ws_key: std.atomic.Value(u64) = .init(0),
     ws: std.atomic.Value(u64) = .init(0),
     /// Weight bytes re-uploaded during the last sampling step after the first,
-    /// what streaming costs each step. 0 before step 2 and on Vulkan, which keeps
-    /// no upload count.
+    /// what streaming costs each step. 0 before step 2.
     step_upload: std.atomic.Value(u64) = .init(0),
+    /// Denoiser bytes the last `armDenoiserResidency` left to stream every forward.
+    planned_stream: u64 = 0,
+    cfg_lockstep: CfgLockstep = .auto,
     /// Where each component came from, recorded by `resolve` at load. A defaulted
     /// side path the checkpoint overrode is not what ran, so metadata asks this.
     sources: Sources = .initFill(.none),
@@ -8666,10 +8723,18 @@ pub const Session = struct {
                 self.setMemTag(.latent);
                 defer self.setMemTag(.dit);
                 d.sd_cu_ws = try sd_unet_cuda.Workspace.init(gpa, b, &m.unet, lat_h, lat_w, seq_cap_sd);
+                if (use_cfg and self.cfgLockstep(sd_unet_cuda.Workspace.laneBytes(b, &m.unet, lat_h, lat_w, seq_cap_sd))) {
+                    d.sd_cu_lane = try sd_unet_cuda.Workspace.initLane(gpa, b, &m.unet, lat_h, lat_w, seq_cap_sd);
+                    d.sd_eps_neg = try gpa.alloc(f32, n);
+                }
             } else if (self.sdVk()) |gc| {
                 self.setMemTag(.latent);
                 defer self.setMemTag(.dit);
                 d.sd_vk_ws = try sd_unet_gpu.Workspace.init(gpa, gc, &m.unet, lat_h, lat_w, seq_cap_sd);
+                if (use_cfg and self.cfgLockstep(sd_unet_gpu.Workspace.laneBytes(gc, &m.unet, lat_h, lat_w, seq_cap_sd))) {
+                    d.sd_vk_lane = try sd_unet_gpu.Workspace.initLane(gpa, gc, &m.unet, lat_h, lat_w, seq_cap_sd);
+                    d.sd_eps_neg = try gpa.alloc(f32, n);
+                }
             } else {
                 d.sd_ws = try sd_unet.Workspace.init(gpa, &m.unet, lat_h, lat_w, seq_cap_sd);
             }
@@ -9087,6 +9152,24 @@ pub const Session = struct {
         cond_noise: CondNoise = .{},
     };
 
+    /// Whether a cfg render on the device runs its two forwards in lockstep
+    /// (`cfg_lanes`): under `.auto`, when the pin plan streams more of the denoiser each
+    /// forward than the second lane's `lane_bytes`, which come out of the pins. Never
+    /// under `min`, which keeps no streaming window for the second lane to hit.
+    fn cfgLockstep(self: *const Session, lane_bytes: u64) bool {
+        const on = switch (self.cfg_lockstep) {
+            .on => true,
+            .off => false,
+            .auto => switch (self.pinCache() orelse return false) {
+                inline else => |b| !b.min_weights and cfg_lanes.worthIt(self.planned_stream, lane_bytes),
+            },
+        };
+        if (on) std.log.info("[diff-vram] cfg: cond and uncond run each block back to back: {d}MB of the denoiser streams per forward, the second lane takes {d}MB ({t})", .{
+            self.planned_stream >> 20, lane_bytes >> 20, self.cfg_lockstep,
+        });
+        return on;
+    }
+
     /// Pin the denoiser for the sampling that follows. Called after the encode and
     /// before the first forward. Without it `pin_budget` stays 0, nothing pins, and
     /// the whole denoiser re-streams from the checkpoint mapping on EVERY step: a
@@ -9164,6 +9247,7 @@ pub const Session = struct {
         // actually fit. It keeps the margin a budget drops: on the card a refusal
         // is an OOM, not a demotion.
         b.pin_floor = pin_reserve + (reserve_margin - weight_pin.pinMargin(b, reserve_margin));
+        self.planned_stream = if (b.min_weights) dit_bytes else dit_bytes -| b.pin_budget;
         // `req` is what the caller ASKED for; `eff` is what physical room
         // allows and what actually governs. Printing only `req` next to a much
         // smaller `pin` reads as a bug ("16 GB budget, pinning 689 MB?") when
@@ -9249,18 +9333,21 @@ pub const Session = struct {
 
     /// Pin what the budget holds once the working set is measured, after the peer has
     /// had its chance to raise the budget; `armDenoiserResidency` could only guess it.
-    fn replanDenoiserPin(self: *Session, working_set: u64) void {
+    /// `lockstep` lets the cap fall to leave a window a lockstep block's streamed
+    /// weights fit in (`weight_pin.pinMeasured`).
+    fn replanDenoiserPin(self: *Session, working_set: u64, lockstep: bool) void {
         switch (self.pinCache() orelse return) {
-            inline else => |b| self.replanOn(b, working_set),
+            inline else => |b| self.replanOn(b, working_set, lockstep),
         }
     }
 
-    fn replanOn(self: *Session, b: anytype, working_set: u64) void {
+    fn replanOn(self: *Session, b: anytype, working_set: u64, lockstep: bool) void {
         if (b.pinnedWeightBytes() >= self.denoiserPayloadLen()) return;
         const before = b.pin_budget;
-        const cap = b.pinMeasured(working_set, reserve_margin) orelse return;
-        std.log.info("[diff-vram] after step 2: working set {d}MB, {d}MB re-uploaded in the step: pin cap {d} -> {d}MB", .{
-            working_set >> 20, self.streamedDenoiserBytes() >> 20, before >> 20, cap >> 20,
+        const pinned = b.pinnedWeightBytes();
+        const cap = b.pinMeasured(working_set, reserve_margin, lockstep) orelse return;
+        std.log.info("[diff-vram] after step 2: working set {d}MB, {d}MB re-uploaded in the step: pin cap {d} -> {d}MB, {d}MB of pins demoted", .{
+            working_set >> 20, self.streamedDenoiserBytes() >> 20, before >> 20, cap >> 20, (pinned -| b.pinnedWeightBytes()) >> 20,
         });
     }
 
@@ -9452,7 +9539,7 @@ pub const Session = struct {
                     return err;
                 };
                 try self.checkFinite(.denoiser, v, i);
-                if (i == 1) self.replanDenoiserPin(self.workingSetPeak());
+                if (i == 1) self.replanDenoiserPin(self.workingSetPeak(), false);
                 // Euler for flow matching: the trajectory derivative IS the velocity.
                 const dt = sigmas[i + 1] - sigmas[i];
                 for (x, v) |*xi, vi| xi.* += dt * vi;
@@ -11884,6 +11971,7 @@ pub const Session = struct {
     /// `error.NonFiniteActivation`, with `last_failure` saying which, at what and when.
     pub fn generate(self: *Session, opts: Options, progress: ?*std.Io.Writer) !Image {
         self.setDials(opts.te_act, opts.dit_act, opts.vae_act);
+        self.cfg_lockstep = opts.cfg_lockstep;
         while (true) {
             return self.generateOnce(opts, progress) catch |err| {
                 if (err != error.NonFiniteActivation) return err;
@@ -12240,7 +12328,7 @@ pub const Session = struct {
                 });
                 if (i == 1) {
                     self.topUpDenoiserResidency(opts.reclaim, self.workingSetPeak());
-                    self.replanDenoiserPin(self.workingSetPeak());
+                    self.replanDenoiserPin(self.workingSetPeak(), den.lockstep());
                 }
                 if (opts.on_step) |p| {
                     // Live-preview decode allocations (taew weights + scratch) are

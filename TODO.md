@@ -209,9 +209,21 @@
 - vulkan diffusion pinning (`gpu/weight_pin.zig`): validate on the AMD and Intel boxes, a
   `--vram-budget` render against the fit render, byte-identical. RADV's and Intel's
   `VK_EXT_memory_budget` numbers feed `pin_floor` and are unchecked there
-- diffusion: a cfg step runs its cond and uncond forwards separately, so each streamed weight
-  re-uploads twice per step (SDXL 1024 at 5 GiB on Vulkan: 2 x 1.06 GB). Batching the two
-  forwards, or running both per weight, would halve streaming
+- diffusion: cfg lockstep (`models/cfg_lanes.zig`) covers SD1.5/SDXL only. Every other family
+  runs two forwards per step and streams each weight twice under a budget: krea2 (`dit_dev`),
+  zimage, anima, mageflow (two streams), moss_image, qwen_image21 (target pass), fibo2, fibo,
+  sensenova (canvas pass), minimax_h3_image. Per family: name the state carried between blocks
+  as `Workspace.lane_fields`, wrap each block in `ls.each`, add `initLane` / `laneBytes` /
+  `forwardLanes`, wire `predict*` like `predictSd`, gate with `cfg-lockstep-test` on both backends
+- diffusion: under lockstep the step-2 replan leaves a window of four largest weights (Vulkan
+  SDXL 1024 at 5 GiB: 184 MB of pins demoted). Sizing it by the largest lockstep block (~95 MB,
+  from shapes) could keep ~140 MB more pinned; unmeasured
+- diffusion: the first image's arm reserve does not count the lockstep lane, so Vulkan SDXL 1024
+  at 5 GiB demotes 34 pins over steps 1-2 (CUDA 0). Check a second image at the same size arms
+  without demotions
+- diffusion: `--vram-budget min` keeps no streaming window, so lockstep saves nothing there and
+  a cfg step streams the denoiser twice (CUDA SDXL 1024: 1.15 s/step vs 0.27 fit). A one-block
+  window under `min` would let lockstep halve it
 - diffusion: `residencyNeed` plans a working set measured under a budget as
   `expectedWorkingSet` at the unbudgeted cap, adding back the whole cap difference, so under
   budgets below 8 GiB it over-plans by up to that gap when the scratch did not fill the cap

@@ -30,6 +30,7 @@ const std = @import("std");
 const sd_unet = @import("sd_unet.zig");
 const conv_cuda = @import("conv_cuda.zig");
 const dev = @import("sd_unet_dev.zig");
+const cfg_lanes = @import("cfg_lanes.zig");
 const lin_cuda = @import("lin_cuda.zig");
 const lora_cuda = @import("lora_cuda.zig");
 const lora_mod = @import("lora.zig");
@@ -222,7 +223,8 @@ pub const Session = struct {
     }
 };
 
-/// Device scratch for one image size, shared by both conditioning branches.
+/// Device scratch for one image size, shared by every conditioning branch; a lockstep
+/// forward adds an `initLane` per branch past the first.
 pub const Workspace = struct {
     /// A 3x3 conv sidecar's `[pixels][rank]` plane. `conv_cuda.conv2d` writes its
     /// `dst` without growing it, so `convLora` sizes this first.
@@ -283,6 +285,32 @@ pub const Workspace = struct {
         return self.actDt().bytes();
     }
 
+    /// What a forward carries from one block to the next (`cfg_lanes`). `cur` trades
+    /// handles with `alt` and `t2`, which `Sizes` makes the same size.
+    pub const lane_fields = .{ "cur", "stream", "eps", "skips", "skip_ch", "skip_hw" };
+
+    const Sizes = struct { act: usize, attn: usize, ff: usize, gated: usize, padded: usize, patch: usize };
+
+    fn sizes(be: *const Backend, u: *const sd_unet.UNet, lat_h: usize, lat_w: usize, ctx_seq: usize) Sizes {
+        const cfg = u.cfg;
+        var z: Sizes = .{ .act = 0, .attn = 0, .ff = 0, .gated = 0, .padded = 0, .patch = 0 };
+        var h = lat_h;
+        var w = lat_w;
+        for (cfg.channel_mult, 0..) |mult, level| {
+            const ch = cfg.model_channels * mult;
+            z.act = @max(z.act, pad128(h * w) * ch * 3);
+            const plen = 9 * ch * 3;
+            z.patch = @max(z.patch, conv_cuda.convBand(h * w, plen) * plen * 4);
+            if (cfg.attn_levels[level]) sizeAttn(be, cfg, h * w, ch, ctx_seq, &z);
+            if (level + 1 < cfg.levels()) {
+                h = (h + 1) / 2;
+                w = (w + 1) / 2;
+            }
+        }
+        sizeAttn(be, cfg, h * w, cfg.model_channels * cfg.channel_mult[cfg.levels() - 1], ctx_seq, &z);
+        return z;
+    }
+
     pub fn init(
         gpa: std.mem.Allocator,
         be: *Backend,
@@ -291,73 +319,72 @@ pub const Workspace = struct {
         lat_w: usize,
         ctx_seq: usize,
     ) !Workspace {
-        const cfg = u.cfg;
-        var self: Workspace = .{
-            .gpa = gpa,
-            .act = streamDt(be, u),
-            .skips = try gpa.alloc(Buf, u.input_stages.len + 1),
-            .skip_ch = try gpa.alloc(usize, u.input_stages.len + 1),
-            .skip_hw = try gpa.alloc([2]usize, u.input_stages.len + 1),
-        };
-        errdefer {
-            gpa.free(self.skips);
-            gpa.free(self.skip_ch);
-            gpa.free(self.skip_hw);
-        }
-        for (self.skips) |*s| s.* = .{};
-        @memset(self.skip_ch, 0);
-
-        var act: usize = 0;
-        var attn: usize = 0;
-        var ff: usize = 0;
-        var gated: usize = 0;
-        var padded: usize = 0;
-        var patch: usize = 0;
-        var h = lat_h;
-        var w = lat_w;
-        for (cfg.channel_mult, 0..) |mult, level| {
-            const ch = cfg.model_channels * mult;
-            act = @max(act, pad128(h * w) * ch * 3);
-            const plen = 9 * ch * 3;
-            patch = @max(patch, conv_cuda.convBand(h * w, plen) * plen * 4);
-            if (cfg.attn_levels[level]) sizeAttn(be, cfg, h * w, ch, ctx_seq, &attn, &ff, &gated, &padded);
-            if (level + 1 < cfg.levels()) {
-                h = (h + 1) / 2;
-                w = (w + 1) / 2;
-            }
-        }
-        sizeAttn(be, cfg, h * w, cfg.model_channels * cfg.channel_mult[cfg.levels() - 1], ctx_seq, &attn, &ff, &gated, &padded);
-
+        var self = try initLane(gpa, be, u, lat_h, lat_w, ctx_seq);
+        errdefer self.deinit(be);
+        const z = sizes(be, u, lat_h, lat_w, ctx_seq);
         const ew = self.aw();
-        inline for (.{ "cur", "alt", "t1", "t2" }) |f| try be.ensureDeviceBuffer(&@field(self, f), act * ew);
-        inline for (.{ "stream", "nb" }) |f| try be.ensureDeviceBuffer(&@field(self, f), attn * ew);
-        inline for (.{ "q", "k", "v", "ao" }) |f| try be.ensureDeviceBuffer(&@field(self, f), attn * self.attnDt(be).bytes());
-        inline for (.{ "qp", "kp", "vp", "op" }) |f| try be.ensureDeviceBuffer(&@field(self, f), padded);
-        try be.ensureDeviceBuffer(&self.ff, ff * ew);
-        try be.ensureDeviceBuffer(&self.gated, gated * ew);
-        inline for (.{ "cur", "alt", "t1", "t2", "stream", "nb", "ff", "gated" }) |f| @field(self, f).dt = self.actDt();
+        inline for (.{ "alt", "t1", "t2" }) |f| try be.ensureDeviceBuffer(&@field(self, f), z.act * ew);
+        try be.ensureDeviceBuffer(&self.nb, z.attn * ew);
+        inline for (.{ "q", "k", "v", "ao" }) |f| try be.ensureDeviceBuffer(&@field(self, f), z.attn * self.attnDt(be).bytes());
+        inline for (.{ "qp", "kp", "vp", "op" }) |f| try be.ensureDeviceBuffer(&@field(self, f), z.padded);
+        try be.ensureDeviceBuffer(&self.ff, z.ff * ew);
+        try be.ensureDeviceBuffer(&self.gated, z.gated * ew);
+        inline for (.{ "alt", "t1", "t2", "nb", "ff", "gated" }) |f| @field(self, f).dt = self.actDt();
         inline for (.{ "q", "k", "v", "ao" }) |f| @field(self, f).dt = self.attnDt(be);
-        try be.ensureDeviceBuffer(&self.patch, patch);
+        try be.ensureDeviceBuffer(&self.patch, z.patch);
         // The block-quant and W4A8 decode scratches at their final size, so no GEMM
         // grows one mid-forward.
         try lin_cuda.presize(be, try planFor(be, u), u.device_lins);
-        try be.ensureDeviceBuffer(&self.gstat, cfg.norm_groups * gn_chunks * 3 * 4);
-        try be.ensureDeviceBuffer(&self.gmi, cfg.norm_groups * 2 * 4);
-        try be.ensureDeviceBuffer(&self.xin, lat_h * lat_w * cfg.channels * 4);
-        try be.ensureDeviceBuffer(&self.eps, lat_h * lat_w * cfg.channels * 4);
+        try be.ensureDeviceBuffer(&self.gstat, u.cfg.norm_groups * gn_chunks * 3 * 4);
+        try be.ensureDeviceBuffer(&self.gmi, u.cfg.norm_groups * 2 * 4);
+        try be.ensureDeviceBuffer(&self.xin, lat_h * lat_w * u.cfg.channels * 4);
         return self;
     }
 
-    fn sizeAttn(be: *const Backend, cfg: Config, n: usize, ch: usize, ctx_seq: usize, attn: *usize, ff: *usize, gated: *usize, padded: *usize) void {
+    /// A workspace holding only `lane_fields`: a second conditioning's lane for
+    /// `forwardLanes`. Skips allocate on first use, as in a whole workspace.
+    pub fn initLane(
+        gpa: std.mem.Allocator,
+        be: *Backend,
+        u: *const sd_unet.UNet,
+        lat_h: usize,
+        lat_w: usize,
+        ctx_seq: usize,
+    ) !Workspace {
+        const n_skips = u.input_stages.len + 1;
+        var self: Workspace = .{ .gpa = gpa, .act = streamDt(be, u), .skips = &.{}, .skip_ch = &.{}, .skip_hw = &.{} };
+        errdefer self.deinit(be);
+        self.skips = try gpa.alloc(Buf, n_skips);
+        for (self.skips) |*sk| sk.* = .{};
+        self.skip_ch = try gpa.alloc(usize, n_skips);
+        @memset(self.skip_ch, 0);
+        self.skip_hw = try gpa.alloc([2]usize, n_skips);
+        const z = sizes(be, u, lat_h, lat_w, ctx_seq);
+        const ew = self.aw();
+        try be.ensureDeviceBuffer(&self.cur, z.act * ew);
+        try be.ensureDeviceBuffer(&self.stream, z.attn * ew);
+        inline for (.{ "cur", "stream" }) |f| @field(self, f).dt = self.actDt();
+        try be.ensureDeviceBuffer(&self.eps, lat_h * lat_w * u.cfg.channels * 4);
+        return self;
+    }
+
+    /// Device bytes `initLane` takes once its skips have filled.
+    pub fn laneBytes(be: *const Backend, u: *const sd_unet.UNet, lat_h: usize, lat_w: usize, ctx_seq: usize) u64 {
+        const z = sizes(be, u, lat_h, lat_w, ctx_seq);
+        const ew = streamDt(be, u).bytes();
+        return (z.act + z.attn + dev.skipElems(u, lat_h, lat_w)) * ew + lat_h * lat_w * u.cfg.channels * 4;
+    }
+
+    fn sizeAttn(be: *const Backend, cfg: Config, n: usize, ch: usize, ctx_seq: usize, z: *Sizes) void {
         // Rows rounded to 128: the dispatcher's int8 routes store whole tiles.
         const np = pad128(n);
-        attn.* = @max(attn.*, @max(np, pad128(ctx_seq)) * ch);
-        ff.* = @max(ff.*, np * ch * 8);
-        gated.* = @max(gated.*, np * ch * 4);
+        z.attn = @max(z.attn, @max(np, pad128(ctx_seq)) * ch);
+        z.ff = @max(z.ff, np * ch * 8);
+        z.gated = @max(z.gated, np * ch * 4);
         const heads = cfg.headsAt(ch);
         const hd = ch / heads;
         const hp = be.attnWidth(hd);
-        if (hp != hd) padded.* = @max(padded.*, n * heads * hp * 4);
+        if (hp != hd) z.padded = @max(z.padded, n * heads * hp * 4);
     }
 
     pub fn deinit(self: *Workspace, be: *Backend) void {
@@ -388,20 +415,50 @@ pub fn forward(
     timestep: f32,
     cancel: ?*std.atomic.Value(bool),
 ) !void {
+    return forwardLanes(u, be, &.{sess}, ws, &.{}, io, gpa, &.{out}, x, lat_h, lat_w, timestep, cancel);
+}
+
+/// `forward` for each of `sessions` over the same `x` and timestep, block by block in
+/// lockstep (`cfg_lanes`); `spare[i]` is an `initLane` workspace for `sessions[i + 1]`.
+/// Each `outs[i]` is what `forward` with `sessions[i]` alone writes, bit for bit.
+pub fn forwardLanes(
+    u: *const sd_unet.UNet,
+    be: *Backend,
+    sessions: []const *Session,
+    ws: *Workspace,
+    spare: []Workspace,
+    io: std.Io,
+    gpa: std.mem.Allocator,
+    outs: []const []f32,
+    x: []const f32,
+    lat_h: usize,
+    lat_w: usize,
+    timestep: f32,
+    cancel: ?*std.atomic.Value(bool),
+) !void {
     const cfg = u.cfg;
     std.debug.assert(x.len == lat_h * lat_w * cfg.channels);
-    std.debug.assert(out.len == x.len);
-    if ((cfg.adm_channels != null) != (sess.adm != null)) return error.MissingAdmConditioning;
-
-    try sd_unet.timeProjections(u, io, gpa, timestep, sess.adm, sess.proj_host, sess.proj_off, sess.emb, sess.mlp_hidden, sess.mlp_scratch);
-    if (sess.proj_host.len > 0) try be.tensorUpload(sess.proj_d, std.mem.sliceAsBytes(sess.proj_host));
+    std.debug.assert(sessions.len == outs.len and sessions.len <= cfg_lanes.max_lanes and spare.len + 1 >= sessions.len);
+    var ds: [cfg_lanes.max_lanes]Dev = undefined;
+    for (sessions, outs, ds[0..sessions.len]) |sess, out, *d| {
+        std.debug.assert(out.len == x.len);
+        if ((cfg.adm_channels != null) != (sess.adm != null)) return error.MissingAdmConditioning;
+        try sd_unet.timeProjections(u, io, gpa, timestep, sess.adm, sess.proj_host, sess.proj_off, sess.emb, sess.mlp_hidden, sess.mlp_scratch);
+        if (sess.proj_host.len > 0) try be.tensorUpload(sess.proj_d, std.mem.sliceAsBytes(sess.proj_host));
+        d.* = .{ .u = u, .be = be, .sess = sess, .ws = ws };
+    }
     try be.tensorUpload(ws.xin, std.mem.sliceAsBytes(x));
 
+    var ls: cfg_lanes.Lanes(Dev, Workspace) = .{ .ds = ds[0..sessions.len], .ws = ws, .spare = spare };
+    defer ls.select(0);
     try be.beginBatch();
     errdefer if (be.batching()) be.abortBatch();
-    try dev.body(Dev{ .u = u, .be = be, .sess = sess, .ws = ws }, lat_h, lat_w, cancel);
+    try dev.body(&ls, lat_h, lat_w, cancel);
     try be.endBatch();
-    try be.tensorDownload(ws.eps, std.mem.sliceAsBytes(out));
+    for (outs, 0..) |out, i| {
+        ls.select(i);
+        try be.tensorDownload(ws.eps, std.mem.sliceAsBytes(out));
+    }
 }
 
 /// `sd_unet_dev`'s ops on this backend.

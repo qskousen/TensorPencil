@@ -197,7 +197,7 @@ gather an f32 patch and run an f32 plan through `lin_cuda` / `lin_gpu`.
   Vulkan (`MageVae.repackConvs`). A CPU-tiled VAE decode uses a decode-scoped f32 copy.
 - ⚠️ A `conv1d` whose `dst` aliases `src` must fit one band; it refuses to split.
 
-Gates: `sd-cuda-test`; `lin-cuda-test` (the conv resolver through `conv_cuda.conv2d`, f32/f16/bf16/flat-block q4_k, both orders, both arms; `store f16` / `store bf16` arms); `lin-vk-test`; `lora-cuda-test`; `velocity-diff <ckpt>`.
+Gates: `sd-cuda-test`; `lin-cuda-test` (the conv resolver through `conv_cuda.conv2d`, f32/f16/bf16/flat-block q4_k, both orders, both arms; `store f16` / `store bf16` arms); `lin-vk-test`; `lora-cuda-test`; `velocity-diff <ckpt>`; `cfg-lockstep-test <ckpt> --backend B [--vram-budget G]` (lockstep against two forwards, bit for bit).
 
 ### 2C. Z-Image ("zit", `NextDiT`)
 
@@ -1176,6 +1176,7 @@ whole layers to the CPU instead. Per-step weight streaming is diffusion-only.
 |---|---|---|---|---|---|
 | pin-all weight residency | — | ✅ | ✅ | ✅ | all |
 | diffusion: pin what the budget holds, stream the rest, demote pins on a budget refusal (`gpu/weight_pin.zig`) | — | ✅ | ✅ | ✅ | every image family |
+| diffusion cfg: cond and uncond block by block in lockstep, so a streamed weight uploads once a step; taken when the pin plan streams more than the second lane costs, never under `min`; the step-2 replan then may lower the pin cap to leave a window one block's streamed weights fit in (`models/cfg_lanes.zig`, `--cfg-lockstep`) | — | ✅ | ✅ | ✅ | SD1.5 / SDXL; every other family runs two forwards |
 | `--cpu-layers` static split | ❌ | ❌ | ✅ | ✅ | qwen3/qwen35 |
 | `--offload-grow` dynamic offload | ❌ | ❌ | ✅ | ✅ | qwen3/qwen35 |
 | GUI-driven split (`autoOffload`/`settleTo`/`imageReclaim`) | — | ✅ | ✅ | ✅ | gemma3/gemma4/k2 |

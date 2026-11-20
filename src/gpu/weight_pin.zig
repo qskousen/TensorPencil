@@ -78,19 +78,21 @@ pub fn pinMargin(c: anytype, margin: u64) u64 {
     return if (c.budget_override > 0) 0 else margin;
 }
 
-/// Raise the pin cap to what the budget holds beside a measured `working_set`, its
-/// `pinMargin` and a few weights of streaming room; the new cap, or null when it would
-/// not rise. Room a cap set before the first forward over-reserved can only hold
+/// Set the pin cap to what the budget holds beside a measured `working_set`, its
+/// `pinMargin` and a few weights of streaming room; the new cap, or null when it is
+/// unchanged. Room a cap set before the first forward over-reserved can only hold
 /// streamed weights, which the fixed walk evicts before reaching them again, so it
-/// saves no upload until a re-uploaded weight pins into it. Never lowered; an
-/// over-commit is what the budget ceiling's demotion rung is for.
-pub fn pinMeasured(c: anytype, working_set: u64, margin: u64) ?u64 {
+/// saves no upload until a re-uploaded weight pins into it. So the cap only rises,
+/// unless `lower`: a lockstep forward (`cfg_lanes`) reads each streamed weight again
+/// within a block, which a window that holds the block serves from the cache. The
+/// caller demotes the pins above a lowered cap.
+pub fn pinMeasured(c: anytype, working_set: u64, margin: u64, lower: bool) ?u64 {
     if (c.min_weights or c.pin_budget == std.math.maxInt(u64)) return null;
     const total = if (c.budget_override > 0)
         c.budget_override
     else if (c.memGetInfo()) |mi| mi.free + c.deviceUsed() else return null;
     const cap = total -| reserve(c, working_set, pinMargin(c, margin));
-    if (cap <= c.pin_budget) return null;
+    if (cap == c.pin_budget or (cap < c.pin_budget and !lower)) return null;
     c.pin_budget = cap;
     // The floor stood in for a working set not yet allocated; it is now. It keeps the
     // whole margin: it guards the card, which no budget demotion protects.
@@ -190,20 +192,31 @@ test "claim stops at the cap and at the live floor" {
 
 test "pinMeasured raises the cap to the budget less the working set and window, the card's less the margin too" {
     var f: Fake = .{ .pin_budget = 100, .pin_floor = 500, .budget_override = 10_000, .max_weight_bytes = 50 };
-    const cap = pinMeasured(&f, 3000, 200) orelse return error.TestUnexpectedResult;
+    const cap = pinMeasured(&f, 3000, 200, false) orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(@as(u64, 10_000 - 3000 - stream_window_weights * 50), cap);
     try std.testing.expectEqual(cap, f.pin_budget);
     try std.testing.expectEqual(@as(u64, 200), f.pin_floor);
-    try std.testing.expectEqual(@as(?u64, null), pinMeasured(&f, 3000, 200));
+    try std.testing.expectEqual(@as(?u64, null), pinMeasured(&f, 3000, 200, false));
 
     // No budget: the card's free VRAM plus what we already hold.
     f = .{ .free = 4000, .used = 1000 };
-    try std.testing.expectEqual(@as(?u64, 4000 + 1000 - 2000 - 100), pinMeasured(&f, 2000, 100));
+    try std.testing.expectEqual(@as(?u64, 4000 + 1000 - 2000 - 100), pinMeasured(&f, 2000, 100, false));
 
     f = .{ .pin_budget = std.math.maxInt(u64), .budget_override = 10_000 };
-    try std.testing.expectEqual(@as(?u64, null), pinMeasured(&f, 0, 0));
+    try std.testing.expectEqual(@as(?u64, null), pinMeasured(&f, 0, 0, true));
     f = .{ .min_weights = true, .budget_override = 10_000 };
-    try std.testing.expectEqual(@as(?u64, null), pinMeasured(&f, 0, 0));
+    try std.testing.expectEqual(@as(?u64, null), pinMeasured(&f, 0, 0, true));
+}
+
+test "pinMeasured lowers a cap that leaves no streaming window only when asked" {
+    // Pins filled the budget beside the working set: the window is 50, one weight.
+    var f: Fake = .{ .pin_budget = 10_000 - 3000 - 50, .budget_override = 10_000, .max_weight_bytes = 50 };
+    try std.testing.expectEqual(@as(?u64, null), pinMeasured(&f, 3000, 0, false));
+    try std.testing.expectEqual(@as(u64, 10_000 - 3000 - 50), f.pin_budget);
+    const cap = pinMeasured(&f, 3000, 0, true) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u64, 10_000 - 3000 - stream_window_weights * 50), cap);
+    try std.testing.expectEqual(cap, f.pin_budget);
+    try std.testing.expectEqual(@as(?u64, null), pinMeasured(&f, 3000, 0, true));
 }
 
 test "demote lowers the cap to what stays pinned" {
@@ -231,5 +244,5 @@ test "a cap armed from a measured working set is the one pinMeasured would re-pl
     var f: Fake = .{ .pin_budget = 0, .budget_override = 10_000, .max_weight_bytes = 50 };
     const ws = expectedWorkingSet(.{ .bytes = 3000, .scratch_cap = 2500 }, 2500);
     f.pin_budget = f.budget_override - reserve(&f, ws, pinMargin(&f, 200));
-    try std.testing.expectEqual(@as(?u64, null), pinMeasured(&f, 3000, 200));
+    try std.testing.expectEqual(@as(?u64, null), pinMeasured(&f, 3000, 200, true));
 }

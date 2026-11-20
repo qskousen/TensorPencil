@@ -30,6 +30,7 @@ const test_device = @import("tp_gpu").test_device;
 const sd_unet = @import("sd_unet.zig");
 const conv_gpu = @import("conv_gpu.zig");
 const dev = @import("sd_unet_dev.zig");
+const cfg_lanes = @import("cfg_lanes.zig");
 const lin_gpu = @import("lin_gpu.zig");
 const attn_gpu = @import("attn_gpu.zig");
 const lora_gpu = @import("lora_gpu.zig");
@@ -239,7 +240,8 @@ pub const GnCats = struct {
 
 // --- per-resolution workspace ----------------------------------------------
 
-/// Device scratch for one image size, shared by both conditioning branches.
+/// Device scratch for one image size, shared by every conditioning branch; a lockstep
+/// forward adds an `initLane` per branch past the first.
 pub const Workspace = struct {
     /// Ping-pong activations plus two convolution/norm scratches. All four are
     /// sized for the widest stage, which is a concatenated output-side ResBlock
@@ -289,6 +291,51 @@ pub const Workspace = struct {
 
     gpa: std.mem.Allocator,
 
+    /// What a forward carries from one block to the next (`cfg_lanes`). `cur` trades
+    /// handles with `alt` and `t2`, which are the same size.
+    pub const lane_fields = .{ "cur", "stream", "eps", "skips", "skip_ch", "skip_hw" };
+
+    const Sizes = struct {
+        act: usize = 0,
+        attn: usize = 0,
+        ff: usize = 0,
+        gated: usize = 0,
+        pad_f32: usize = 0,
+        pad_f16: usize = 0,
+        scores: usize = 0,
+        part: usize = 0,
+        md: usize = 0,
+        patch: usize = 0,
+    };
+
+    // Same sizing walk as `sd_unet.Workspace.init`: the attention and feed-forward
+    // scratches are sized per ATTENDING level at its own resolution and width, not by
+    // the outermost resolution times the innermost width, a product no stage ever has
+    // (SDXL's outermost level does not attend at all).
+    fn sizes(u: *const sd_unet.UNet, lat_h: usize, lat_w: usize, ctx_seq: usize) Sizes {
+        const cfg = u.cfg;
+        var z: Sizes = .{};
+        var h = lat_h;
+        var w = lat_w;
+        for (cfg.channel_mult, 0..) |mult, level| {
+            const ch = cfg.model_channels * mult;
+            z.act = @max(z.act, h * w * ch * 3);
+            // The widest patch row at this level: a 3x3 convolution over the
+            // concatenated output-side input.
+            z.patch = @max(z.patch, sizePatch(h * w, ch * 3));
+            if (cfg.attn_levels[level]) sizeAttn(cfg, h * w, ch, ctx_seq, &z);
+            if (level + 1 < cfg.levels()) {
+                h = (h + 1) / 2;
+                w = (w + 1) / 2;
+            }
+        }
+        // The middle block always attends, at the innermost resolution, which the loop
+        // skips when that level carries no SpatialTransformer of its own (SD1.5's
+        // fourth level).
+        sizeAttn(cfg, h * w, cfg.model_channels * cfg.channel_mult[cfg.levels() - 1], ctx_seq, &z);
+        return z;
+    }
+
     pub fn init(
         gpa: std.mem.Allocator,
         ctx: *Context,
@@ -297,114 +344,82 @@ pub const Workspace = struct {
         lat_w: usize,
         ctx_seq: usize,
     ) !Workspace {
-        const cfg = u.cfg;
-        var self: Workspace = .{
-            .gpa = gpa,
-            .act = streamDt(ctx, u),
-            .skips = try gpa.alloc(DeviceBuffer, u.input_stages.len + 1),
-            .skip_ch = try gpa.alloc(usize, u.input_stages.len + 1),
-            .skip_hw = try gpa.alloc([2]usize, u.input_stages.len + 1),
-        };
-        errdefer {
-            gpa.free(self.skips);
-            gpa.free(self.skip_ch);
-            gpa.free(self.skip_hw);
-        }
-        for (self.skips) |*s| s.* = none;
-        @memset(self.skip_ch, 0);
-
-        // Same sizing walk as `sd_unet.Workspace.init`: the attention and
-        // feed-forward scratches are sized per ATTENDING level at its own
-        // resolution and width, not by the outermost resolution times the
-        // innermost width, a product no stage ever has (SDXL's outermost level
-        // does not attend at all).
-        var act: usize = 0;
-        var attn: usize = 0;
-        var ff: usize = 0;
-        var gated: usize = 0;
-        var pad_f32: usize = 0;
-        var pad_f16: usize = 0;
-        var scores: usize = 0;
-        var part: usize = 0;
-        var md: usize = 0;
-        var patch: usize = 0;
-        var h = lat_h;
-        var w = lat_w;
-        for (cfg.channel_mult, 0..) |mult, level| {
-            const ch = cfg.model_channels * mult;
-            act = @max(act, h * w * ch * 3);
-            // The widest patch row at this level: a 3x3 convolution over the
-            // concatenated output-side input.
-            patch = @max(patch, sizePatch(h * w, ch * 3));
-            if (cfg.attn_levels[level]) sizeAttn(cfg, h * w, ch, ctx_seq, &attn, &ff, &gated, &pad_f32, &pad_f16, &scores, &part, &md);
-            if (level + 1 < cfg.levels()) {
-                h = (h + 1) / 2;
-                w = (w + 1) / 2;
-            }
-        }
-        // The middle block always attends, at the innermost resolution, which
-        // the loop skips when that level carries no SpatialTransformer of its own
-        // (SD1.5's fourth level).
-        sizeAttn(cfg, h * w, cfg.model_channels * cfg.channel_mult[cfg.levels() - 1], ctx_seq, &attn, &ff, &gated, &pad_f32, &pad_f16, &scores, &part, &md);
-
+        var self = try initLane(gpa, ctx, u, lat_h, lat_w, ctx_seq);
+        errdefer self.deinit(ctx);
+        const z = sizes(u, lat_h, lat_w, ctx_seq);
         const ew = self.act.bytes();
-        inline for (.{ "cur", "alt", "t1", "t2" }) |f| {
-            try ctx.ensureDeviceBuffer(&@field(self, f), act * ew);
-        }
-        try ctx.ensureDeviceBuffer(&self.stream, attn * ew);
-        try ctx.ensureDeviceBuffer(&self.nb, attn * ew);
-        inline for (.{ "q", "k", "v", "ao" }) |f| {
-            try ctx.ensureDeviceBuffer(&@field(self, f), attn * 4);
-        }
-        inline for (.{ "qh", "kh", "vh" }) |f| {
-            try ctx.ensureDeviceBuffer(&@field(self, f), pad_f16);
-        }
-        try ctx.ensureDeviceBuffer(&self.apad, pad_f32);
-        try ctx.ensureDeviceBuffer(&self.ff, ff * ew);
-        try ctx.ensureDeviceBuffer(&self.gated, gated * ew);
-        inline for (.{ "cur", "alt", "t1", "t2", "stream", "nb", "ff", "gated" }) |f| @field(self, f).dt = self.act;
-        for (self.skips) |*sk| sk.dt = self.act;
-        try ctx.ensureDeviceBuffer(&self.s, scores);
-        try ctx.ensureDeviceBuffer(&self.part, part);
-        try ctx.ensureDeviceBuffer(&self.md, md);
-        try ctx.ensureDeviceBuffer(&self.patch, patch);
-        try ctx.ensureDeviceBuffer(&self.gstat, cfg.norm_groups * gn_chunks * 3 * 4);
-        try ctx.ensureDeviceBuffer(&self.gmi, cfg.norm_groups * 2 * 4);
-        try ctx.ensureDeviceBuffer(&self.xin, lat_h * lat_w * cfg.channels * 4);
-        try ctx.ensureDeviceBuffer(&self.eps, lat_h * lat_w * cfg.channels * 4);
+        inline for (.{ "alt", "t1", "t2" }) |f| try ctx.ensureDeviceBuffer(&@field(self, f), z.act * ew);
+        try ctx.ensureDeviceBuffer(&self.nb, z.attn * ew);
+        inline for (.{ "q", "k", "v", "ao" }) |f| try ctx.ensureDeviceBuffer(&@field(self, f), z.attn * 4);
+        inline for (.{ "qh", "kh", "vh" }) |f| try ctx.ensureDeviceBuffer(&@field(self, f), z.pad_f16);
+        try ctx.ensureDeviceBuffer(&self.apad, z.pad_f32);
+        try ctx.ensureDeviceBuffer(&self.ff, z.ff * ew);
+        try ctx.ensureDeviceBuffer(&self.gated, z.gated * ew);
+        inline for (.{ "alt", "t1", "t2", "nb", "ff", "gated" }) |f| @field(self, f).dt = self.act;
+        try ctx.ensureDeviceBuffer(&self.s, z.scores);
+        try ctx.ensureDeviceBuffer(&self.part, z.part);
+        try ctx.ensureDeviceBuffer(&self.md, z.md);
+        try ctx.ensureDeviceBuffer(&self.patch, z.patch);
+        try ctx.ensureDeviceBuffer(&self.gstat, u.cfg.norm_groups * gn_chunks * 3 * 4);
+        try ctx.ensureDeviceBuffer(&self.gmi, u.cfg.norm_groups * 2 * 4);
+        try ctx.ensureDeviceBuffer(&self.xin, lat_h * lat_w * u.cfg.channels * 4);
         return self;
     }
 
-    fn sizeAttn(
-        cfg: Config,
-        n: usize,
-        ch: usize,
+    /// A workspace holding only `lane_fields`: a second conditioning's lane for
+    /// `forwardLanes`. Skips allocate on first use, as in a whole workspace.
+    pub fn initLane(
+        gpa: std.mem.Allocator,
+        ctx: *Context,
+        u: *const sd_unet.UNet,
+        lat_h: usize,
+        lat_w: usize,
         ctx_seq: usize,
-        attn: *usize,
-        ff: *usize,
-        gated: *usize,
-        pad_f32: *usize,
-        pad_f16: *usize,
-        scores: *usize,
-        part: *usize,
-        md: *usize,
-    ) void {
+    ) !Workspace {
+        const act = streamDt(ctx, u);
+        const n_skips = u.input_stages.len + 1;
+        var self: Workspace = .{ .gpa = gpa, .act = act, .skips = &.{}, .skip_ch = &.{}, .skip_hw = &.{} };
+        errdefer self.deinit(ctx);
+        self.skips = try gpa.alloc(DeviceBuffer, n_skips);
+        for (self.skips) |*sk| {
+            sk.* = none;
+            sk.dt = act;
+        }
+        self.skip_ch = try gpa.alloc(usize, n_skips);
+        @memset(self.skip_ch, 0);
+        self.skip_hw = try gpa.alloc([2]usize, n_skips);
+        const z = sizes(u, lat_h, lat_w, ctx_seq);
+        const ew = act.bytes();
+        try ctx.ensureDeviceBuffer(&self.cur, z.act * ew);
+        try ctx.ensureDeviceBuffer(&self.stream, z.attn * ew);
+        inline for (.{ "cur", "stream" }) |f| @field(self, f).dt = act;
+        try ctx.ensureDeviceBuffer(&self.eps, lat_h * lat_w * u.cfg.channels * 4);
+        return self;
+    }
+
+    /// Device bytes `initLane` takes once its skips have filled.
+    pub fn laneBytes(ctx: *const Context, u: *const sd_unet.UNet, lat_h: usize, lat_w: usize, ctx_seq: usize) u64 {
+        const z = sizes(u, lat_h, lat_w, ctx_seq);
+        return (z.act + z.attn + dev.skipElems(u, lat_h, lat_w)) * streamDt(ctx, u).bytes() + lat_h * lat_w * u.cfg.channels * 4;
+    }
+
+    fn sizeAttn(cfg: Config, n: usize, ch: usize, ctx_seq: usize, z: *Sizes) void {
         // Cross-attention writes `ctx_seq` rows of keys and values, which at a
         // small latent EXCEEDS the position count (a 16-square latent gives 64
         // positions against 77 context rows).
-        attn.* = @max(attn.*, @max(n, ctx_seq) * ch);
-        ff.* = @max(ff.*, n * ch * 8);
-        gated.* = @max(gated.*, n * ch * 4);
+        z.attn = @max(z.attn, @max(n, ctx_seq) * ch);
+        z.ff = @max(z.ff, n * ch * 8);
+        z.gated = @max(z.gated, n * ch * 4);
         const heads = cfg.headsAt(ch);
         if (ch / heads <= tc_head_dim) {
             const seq_pad = std.mem.alignForward(usize, n, tc_head_dim);
             const rows = seq_pad * heads * tc_head_dim;
-            pad_f32.* = @max(pad_f32.*, rows * 4);
-            pad_f16.* = @max(pad_f16.*, rows * 2);
+            z.pad_f32 = @max(z.pad_f32, rows * 4);
+            z.pad_f16 = @max(z.pad_f16, rows * 2);
             const hpb = headsPerBatch(seq_pad, heads);
-            scores.* = @max(scores.*, hpb * seq_pad * seq_pad * 2);
-            part.* = @max(part.*, hpb * n * nchunks * 2 * 4);
-            md.* = @max(md.*, hpb * seq_pad * 2 * 4);
+            z.scores = @max(z.scores, hpb * seq_pad * seq_pad * 2);
+            z.part = @max(z.part, hpb * n * nchunks * 2 * 4);
+            z.md = @max(z.md, hpb * seq_pad * 2 * 4);
         }
     }
 
@@ -445,28 +460,58 @@ pub fn forward(
     timestep: f32,
     cancel: ?*std.atomic.Value(bool),
 ) !void {
+    return forwardLanes(u, ctx, &.{sess}, ws, &.{}, io, gpa, &.{out}, x, lat_h, lat_w, timestep, cancel);
+}
+
+/// `forward` for each of `sessions` over the same `x` and timestep, block by block in
+/// lockstep (`cfg_lanes`); `spare[i]` is an `initLane` workspace for `sessions[i + 1]`.
+/// Each `outs[i]` is what `forward` with `sessions[i]` alone writes, bit for bit.
+pub fn forwardLanes(
+    u: *const sd_unet.UNet,
+    ctx: *Context,
+    sessions: []const *Session,
+    ws: *Workspace,
+    spare: []Workspace,
+    io: std.Io,
+    gpa: std.mem.Allocator,
+    outs: []const []f32,
+    x: []const f32,
+    lat_h: usize,
+    lat_w: usize,
+    timestep: f32,
+    cancel: ?*std.atomic.Value(bool),
+) !void {
     const cfg = u.cfg;
     std.debug.assert(x.len == lat_h * lat_w * cfg.channels);
-    std.debug.assert(out.len == x.len);
-    if ((cfg.adm_channels != null) != (sess.adm != null)) return error.MissingAdmConditioning;
-
-    // Each ResBlock's timestep projection is folded into its first convolution's bias.
-    try sd_unet.timeProjections(u, io, gpa, timestep, sess.adm, sess.bias_host, sess.bias_off, sess.emb, sess.mlp_hidden, sess.mlp_scratch);
-    var it = sd_unet.ResBlockIter.init(u);
-    var bi: usize = 0;
-    while (it.next()) |rb| : (bi += 1) {
-        for (sess.bias_host[sess.bias_off[bi]..][0..rb.out_ch], rb.in_conv.b.?) |*d, cb| d.* += cb;
+    std.debug.assert(sessions.len == outs.len and sessions.len <= cfg_lanes.max_lanes and spare.len + 1 >= sessions.len);
+    var ds: [cfg_lanes.max_lanes]Dev = undefined;
+    for (sessions, outs, ds[0..sessions.len]) |sess, out, *d| {
+        std.debug.assert(out.len == x.len);
+        if ((cfg.adm_channels != null) != (sess.adm != null)) return error.MissingAdmConditioning;
+        // Each ResBlock's timestep projection is folded into its first convolution's bias.
+        try sd_unet.timeProjections(u, io, gpa, timestep, sess.adm, sess.bias_host, sess.bias_off, sess.emb, sess.mlp_hidden, sess.mlp_scratch);
+        var it = sd_unet.ResBlockIter.init(u);
+        var bi: usize = 0;
+        while (it.next()) |rb| : (bi += 1) {
+            for (sess.bias_host[sess.bias_off[bi]..][0..rb.out_ch], rb.in_conv.b.?) |*v, cb| v.* += cb;
+        }
+        if (sess.bias_host.len > 0) try ctx.tensorUpload(sess.bias_d, std.mem.sliceAsBytes(sess.bias_host));
+        d.* = .{ .u = u, .ctx = ctx, .sess = sess, .ws = ws };
     }
-    if (sess.bias_host.len > 0) try ctx.tensorUpload(sess.bias_d, std.mem.sliceAsBytes(sess.bias_host));
     try ctx.tensorUpload(ws.xin, std.mem.sliceAsBytes(x));
 
+    var ls: cfg_lanes.Lanes(Dev, Workspace) = .{ .ds = ds[0..sessions.len], .ws = ws, .spare = spare };
+    defer ls.select(0);
     try ctx.beginBatch();
     var batched = true;
     errdefer if (batched) ctx.endBatch() catch {};
-    try dev.body(Dev{ .u = u, .ctx = ctx, .sess = sess, .ws = ws }, lat_h, lat_w, cancel);
+    try dev.body(&ls, lat_h, lat_w, cancel);
     batched = false;
     try ctx.endBatch();
-    try ctx.tensorDownload(ws.eps, std.mem.sliceAsBytes(out));
+    for (outs, 0..) |out, i| {
+        ls.select(i);
+        try ctx.tensorDownload(ws.eps, std.mem.sliceAsBytes(out));
+    }
 }
 
 /// `sd_unet_dev`'s ops on this backend.
