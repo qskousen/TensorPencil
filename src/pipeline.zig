@@ -294,7 +294,7 @@ pub const LoraSpec = struct {
 /// How a cfg render runs its cond and uncond forwards: one after the other, or block by
 /// block in lockstep so a streamed weight is fetched once per step (`cfg_lanes`). Both
 /// give the same bits; `auto` takes lockstep when the pin plan streams more than the
-/// second lane costs. Only the SD family has a lockstep forward yet.
+/// second lane costs. Only SD and krea2 have a lockstep forward yet.
 pub const CfgLockstep = enum { auto, on, off };
 
 pub const Options = struct {
@@ -2639,6 +2639,10 @@ pub const Denoiser = struct {
     cu_pos: ?dit_cuda.Session = null,
     cu_neg: ?dit_cuda.Session = null,
     cu_ws: ?dit_cuda.Workspace = null,
+    /// The negative session's lane when the two run in lockstep (`cfg_lanes`); null
+    /// runs them one after the other.
+    vk_lane: ?dit_gpu.Workspace = null,
+    cu_lane: ?dit_cuda.Workspace = null,
     /// SD1.5's per-resolution UNet scratch, for the same reason the GPU sessions
     /// above exist: sized once per image rather than once per step.
     sd_ws: ?sd_unet.Workspace = null,
@@ -2845,6 +2849,8 @@ pub const Denoiser = struct {
         if (self.cu_pos) |*s| s.deinit(self.sess.cu_be.?);
         if (self.cu_neg) |*s| s.deinit(self.sess.cu_be.?);
         if (self.cu_ws) |*w| w.deinit(self.sess.cu_be.?);
+        if (self.vk_lane) |*w| w.deinit(self.sess.gpu_ctx.?);
+        if (self.cu_lane) |*w| w.deinit(self.sess.cu_be.?);
         self.* = undefined;
     }
 
@@ -2942,6 +2948,14 @@ pub const Denoiser = struct {
         std.debug.assert(v_out.len == wan_vae.latent_channels * self.lat_h * self.lat_w);
         std.debug.assert(latent.len == v_out.len);
 
+        if (self.cu_lane) |*lane| {
+            try dit_cuda.forwardLanes(dit, s.cu_be.?, &.{ &self.cu_pos.?, &self.cu_neg.? }, &self.cu_ws.?, lane[0..1], io, gpa, &.{ v_out, self.v_neg.? }, latent, sigma, cancel);
+            return sampler.applyCfg(v_out, self.v_neg.?, self.cfg);
+        }
+        if (self.vk_lane) |*lane| {
+            try dit_gpu.forwardLanes(dit, s.gpu_ctx.?, &.{ &self.vk_pos.?, &self.vk_neg.? }, &self.vk_ws.?, lane[0..1], io, gpa, &.{ v_out, self.v_neg.? }, latent, sigma, cancel);
+            return sampler.applyCfg(v_out, self.v_neg.?, self.cfg);
+        }
         if (s.cu_be) |b| {
             try dit_cuda.forward(dit, b, &self.cu_pos.?, &self.cu_ws.?, io, gpa, v_out, latent, sigma, cancel);
         } else if (self.vk_pos) |*vk| {
@@ -3457,7 +3471,7 @@ pub const Denoiser = struct {
 
     /// Whether this denoiser runs its cond and uncond forwards in lockstep.
     pub fn lockstep(self: *const Denoiser) bool {
-        return self.sd_eps_neg != null;
+        return self.sd_eps_neg != null or self.cu_lane != null or self.vk_lane != null;
     }
 
     /// Both branches' UNet forwards in lockstep, on the device that built the lane.
@@ -9069,12 +9083,18 @@ pub const Session = struct {
         if (self.cu_be) |b| {
             d.cu_pos = try dit_cuda.Session.init(gpa, self.io, b, dit, lat_h, lat_w, cond_pos.data, cond_pos.seq);
             if (use_cfg) d.cu_neg = try dit_cuda.Session.init(gpa, self.io, b, dit, lat_h, lat_w, cond_neg.?.data, cond_neg.?.seq);
-            d.cu_ws = try dit_cuda.Workspace.init(b, lat_h, lat_w, seq_cap, self.actFor(.denoiser));
+            const act = self.actFor(.denoiser);
+            d.cu_ws = try dit_cuda.Workspace.init(b, lat_h, lat_w, seq_cap, act);
+            if (use_cfg and self.cfgLockstep(dit_cuda.Workspace.laneBytes(lat_h, lat_w, seq_cap, act)))
+                d.cu_lane = try dit_cuda.Workspace.initLane(b, lat_h, lat_w, seq_cap, act);
         } else if (self.gpu_ctx) |gc| {
             if (dit_gpu.supported(gc, dit)) {
                 d.vk_pos = try dit_gpu.Session.init(gpa, self.io, gc, dit, lat_h, lat_w, cond_pos.data, cond_pos.seq, sigmas);
                 if (use_cfg) d.vk_neg = try dit_gpu.Session.init(gpa, self.io, gc, dit, lat_h, lat_w, cond_neg.?.data, cond_neg.?.seq, sigmas);
-                d.vk_ws = try dit_gpu.Workspace.init(gc, lat_h, lat_w, seq_cap, self.actFor(.denoiser));
+                const act = self.actFor(.denoiser);
+                d.vk_ws = try dit_gpu.Workspace.init(gc, lat_h, lat_w, seq_cap, act);
+                if (use_cfg and self.cfgLockstep(dit_gpu.Workspace.laneBytes(gc, lat_h, lat_w, seq_cap)))
+                    d.vk_lane = try dit_gpu.Workspace.initLane(gc, lat_h, lat_w, seq_cap, act);
             }
         }
         return d;
@@ -9539,7 +9559,7 @@ pub const Session = struct {
                     return err;
                 };
                 try self.checkFinite(.denoiser, v, i);
-                if (i == 1) self.replanDenoiserPin(self.workingSetPeak(), false);
+                if (i == 1) self.replanDenoiserPin(self.workingSetPeak(), den.lockstep());
                 // Euler for flow matching: the trajectory derivative IS the velocity.
                 const dt = sigmas[i + 1] - sigmas[i];
                 for (x, v) |*xi, vi| xi.* += dt * vi;
@@ -9711,6 +9731,12 @@ pub const Session = struct {
         /// Whether the trunk runs on the device for this render.
         pub fn onDevice(self: *const ClipDenoiser) bool {
             return self.cu != null or self.vk != null;
+        }
+
+        /// Whether the step's forwards run in lockstep (`Denoiser.lockstep`): never, a
+        /// clip step is one forward.
+        pub fn lockstep(_: *const ClipDenoiser) bool {
+            return false;
         }
 
         /// One denoiser step over the packed latent.

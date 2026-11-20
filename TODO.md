@@ -209,12 +209,14 @@
 - vulkan diffusion pinning (`gpu/weight_pin.zig`): validate on the AMD and Intel boxes, a
   `--vram-budget` render against the fit render, byte-identical. RADV's and Intel's
   `VK_EXT_memory_budget` numbers feed `pin_floor` and are unchecked there
-- diffusion: cfg lockstep (`models/cfg_lanes.zig`) covers SD1.5/SDXL only. Every other family
-  runs two forwards per step and streams each weight twice under a budget: krea2 (`dit_dev`),
-  zimage, anima, mageflow (two streams), moss_image, qwen_image21 (target pass), fibo2, fibo,
-  sensenova (canvas pass), minimax_h3_image. Per family: name the state carried between blocks
-  as `Workspace.lane_fields`, wrap each block in `ls.each`, add `initLane` / `laneBytes` /
-  `forwardLanes`, wire `predict*` like `predictSd`, gate with `cfg-lockstep-test` on both backends
+- diffusion: cfg lockstep (`models/cfg_lanes.zig`) covers SD1.5/SDXL and krea2. Every other
+  family runs two forwards per step and streams each weight twice under a budget: zimage, anima,
+  mageflow (two streams), moss_image, qwen_image21 (target pass), fibo2, fibo, sensenova (canvas
+  pass), minimax_h3_image. Per family: name the state carried between blocks as
+  `Workspace.lane_fields`, wrap each block in `ls.each`, read buffers off the workspace at each
+  call (a copied handle struct goes stale when a lane swaps), add `initLane` / `laneBytes` /
+  `forwardLanes`, wire `predict*` like krea2's `predictRaw`, and gate with
+  `cfg-lockstep-test <ckpt> --text-encoder P` on both backends
 - diffusion: under lockstep the step-2 replan leaves a window of four largest weights (Vulkan
   SDXL 1024 at 5 GiB: 184 MB of pins demoted). Sizing it by the largest lockstep block (~95 MB,
   from shapes) could keep ~140 MB more pinned; unmeasured

@@ -16,6 +16,7 @@ const std = @import("std");
 const test_device = @import("tp_gpu").test_device;
 const dit = @import("dit.zig");
 const dit_dev = @import("dit_dev.zig");
+const cfg_lanes = @import("cfg_lanes.zig");
 const lin_cuda = @import("lin_cuda.zig");
 const lora_mod = @import("lora.zig");
 const cuda = @import("tp_gpu").cuda;
@@ -328,6 +329,7 @@ pub fn streamDtFor(be: *const Backend, model: *const DiT, want: Dt) Dt {
 /// Per-run device scratch shared across sampler steps (and both CFG sessions):
 /// the ~12 activation buffers a forward would otherwise `cuMemAlloc`/free every call.
 /// Sized once for the largest sequence (both prompts share n_img, only seq_txt differs).
+/// A lockstep forward adds an `initLane` per session past the first.
 pub const Workspace = struct {
     x_d: DeviceBuffer = .{},
     imgin_d: DeviceBuffer = .{},
@@ -344,14 +346,20 @@ pub const Workspace = struct {
     /// The storage of `x_d`, `t1_d`, `q_d`..`g_d`, `attn_d`, `mg_d` and `mu_d`.
     act: Dt = .f32,
 
-    pub fn init(be: *Backend, lat_h: usize, lat_w: usize, seq_txt_cap: usize, act: Dt) !Workspace {
+    /// What a forward carries from one block to the next (`cfg_lanes`): the residual,
+    /// and the patches the final linear overwrites with the output rows.
+    pub const lane_fields = .{ "x_d", "imgin_d" };
+
+    fn rows(lat_h: usize, lat_w: usize, seq_txt_cap: usize) struct { n_img: usize, mpad: usize } {
         const n_img = (lat_h / patch) * (lat_w / patch);
-        const mpad = std.mem.alignForward(usize, seq_txt_cap + n_img, 128);
-        const ew = act.bytes();
-        var ws: Workspace = .{ .act = act };
+        return .{ .n_img = n_img, .mpad = std.mem.alignForward(usize, seq_txt_cap + n_img, 128) };
+    }
+
+    pub fn init(be: *Backend, lat_h: usize, lat_w: usize, seq_txt_cap: usize, act: Dt) !Workspace {
+        var ws = try initLane(be, lat_h, lat_w, seq_txt_cap, act);
         errdefer ws.deinit(be);
-        ws.x_d = try be.tensorCreate(mpad * F * ew);
-        ws.imgin_d = try be.tensorCreate(n_img * channels * patch * patch * 4);
+        const mpad = rows(lat_h, lat_w, seq_txt_cap).mpad;
+        const ew = act.bytes();
         ws.mv_d = try be.tensorCreate(n_blocks * 6 * F * 4);
         ws.fin_d = try be.tensorCreate(2 * F * 4);
         ws.t1_d = try be.tensorCreate(mpad * F * ew);
@@ -364,12 +372,30 @@ pub const Workspace = struct {
         const mlp_rows = @min(mpad, std.mem.alignForward(usize, mlp_tile, 128));
         ws.mg_d = try be.tensorCreate(mlp_rows * mlp_dim * ew);
         ws.mu_d = try be.tensorCreate(mlp_rows * mlp_dim * ew);
-        inline for (.{ "x_d", "t1_d", "mg_d", "mu_d" }) |f| @field(ws, f).dt = act;
+        inline for (.{ "t1_d", "mg_d", "mu_d" }) |f| @field(ws, f).dt = act;
         // The attention block is f16 under either 16-bit stream, which is what cuDNN is
         // handed under an f32 one. bf16 operands moved krea2's velocity 9.6e-2 against
         // f32 (fp8, 512²), f16 ones 9.5e-3.
         inline for (.{ "q_d", "k_d", "v_d", "g_d", "attn_d" }) |f| @field(ws, f).dt = if (act == .f32) .f32 else .f16;
         return ws;
+    }
+
+    /// A workspace holding only `lane_fields`: a second session's lane for
+    /// `forwardLanes`.
+    pub fn initLane(be: *Backend, lat_h: usize, lat_w: usize, seq_txt_cap: usize, act: Dt) !Workspace {
+        const r = rows(lat_h, lat_w, seq_txt_cap);
+        var ws: Workspace = .{ .act = act };
+        errdefer ws.deinit(be);
+        ws.x_d = try be.tensorCreate(r.mpad * F * act.bytes());
+        ws.x_d.dt = act;
+        ws.imgin_d = try be.tensorCreate(r.n_img * channels * patch * patch * 4);
+        return ws;
+    }
+
+    /// Device bytes `initLane` takes.
+    pub fn laneBytes(lat_h: usize, lat_w: usize, seq_txt_cap: usize, act: Dt) u64 {
+        const r = rows(lat_h, lat_w, seq_txt_cap);
+        return r.mpad * F * act.bytes() + r.n_img * channels * patch * patch * 4;
     }
 
     pub fn deinit(self: *Workspace, be: *Backend) void {
@@ -380,11 +406,30 @@ pub const Workspace = struct {
 };
 
 /// One DiT forward evaluation: velocity `out` from latent `x_lat` at `sigma`.
-/// `ws` must be sized for a sequence ≥ seq_txt + n_img (see Workspace.init).
-pub fn forward(model: *const DiT, be: *Backend, sess: *const Session, ws: *const Workspace, io: std.Io, gpa: std.mem.Allocator, out: []f32, x_lat: []const f32, sigma: f32, cancel: ?*std.atomic.Value(bool)) !void {
-    const lat_h = sess.lat_h;
-    const lat_w = sess.lat_w;
-    const seq_txt = sess.seq_txt;
+/// `ws` must be sized for a sequence >= seq_txt + n_img (see Workspace.init).
+pub fn forward(model: *const DiT, be: *Backend, sess: *const Session, ws: *Workspace, io: std.Io, gpa: std.mem.Allocator, out: []f32, x_lat: []const f32, sigma: f32, cancel: ?*std.atomic.Value(bool)) !void {
+    return forwardLanes(model, be, &.{sess}, ws, &.{}, io, gpa, &.{out}, x_lat, sigma, cancel);
+}
+
+/// `forward` for each of `sessions` over the same latent and sigma, block by block in
+/// lockstep (`cfg_lanes`); `spare[i]` is an `initLane` workspace for `sessions[i + 1]`.
+/// Each `outs[i]` is what `forward` with `sessions[i]` alone writes, bit for bit.
+pub fn forwardLanes(
+    model: *const DiT,
+    be: *Backend,
+    sessions: []const *const Session,
+    ws: *Workspace,
+    spare: []Workspace,
+    io: std.Io,
+    gpa: std.mem.Allocator,
+    outs: []const []f32,
+    x_lat: []const f32,
+    sigma: f32,
+    cancel: ?*std.atomic.Value(bool),
+) !void {
+    std.debug.assert(sessions.len == outs.len and sessions.len <= cfg_lanes.max_lanes and spare.len + 1 >= sessions.len);
+    const lat_h = sessions[0].lat_h;
+    const lat_w = sessions[0].lat_w;
     const n_img = (lat_h / patch) * (lat_w / patch);
 
     const tvv = try model.timestepVectors(io, gpa, sigma);
@@ -400,31 +445,34 @@ pub fn forward(model: *const DiT, be: *Backend, sess: *const Session, ws: *const
 
     try be.tensorUpload(ws.mv_d, std.mem.sliceAsBytes(mv));
     try be.tensorUpload(ws.fin_d, std.mem.sliceAsBytes(fin));
-    if (ws.act == .f32)
-        try be.tensorCopy(ws.x_d, 0, sess.txt0_d, 0, sess.txt_len * 4)
-    else
-        try be.opCast(sess.txt0_d, ws.x_d, sess.txt_len, 0);
-    try be.tensorUpload(ws.imgin_d, std.mem.sliceAsBytes(img_in));
+    var ds: [cfg_lanes.max_lanes]Dev = undefined;
+    var ls: cfg_lanes.Lanes(Dev, Workspace) = .{ .ds = ds[0..sessions.len], .ws = ws, .spare = spare };
+    defer ls.select(0);
+    for (sessions, ds[0..sessions.len], 0..) |sess, *d, i| {
+        std.debug.assert(sess.lat_h == lat_h and sess.lat_w == lat_w);
+        ls.select(i);
+        if (ws.act == .f32)
+            try be.tensorCopy(ws.x_d, 0, sess.txt0_d, 0, sess.txt_len * 4)
+        else
+            try be.opCast(sess.txt0_d, ws.x_d, sess.txt_len, 0);
+        try be.tensorUpload(ws.imgin_d, std.mem.sliceAsBytes(img_in));
+        d.* = .{ .model = model, .be = be, .sess = sess, .ws = ws, .gpa = gpa };
+    }
 
     try be.beginBatch();
     errdefer if (be.batching()) be.abortBatch();
-    const d: Dev = .{
-        .model = model,
-        .be = be,
-        .sess = sess,
-        .ws = ws,
-        .gpa = gpa,
-        .bufs = .{ .x = ws.x_d, .t1 = ws.t1_d, .attn = ws.attn_d, .mv = ws.mv_d, .fin = ws.fin_d },
-    };
-    try dit_dev.body(d, model, seq_txt, n_img, cancel);
+    try dit_dev.body(&ls, model, n_img, cancel);
     try be.endBatch();
-    // A 16-bit stream that overflowed can leave the output finite (`allFinite`).
-    if (ws.act != .f32 and !try be.allFinite(ws.x_d, (seq_txt + n_img) * F)) return error.NonFiniteActivation;
 
     const final_rows = try gpa.alloc(f32, n_img * channels * patch * patch);
     defer gpa.free(final_rows);
-    try be.tensorDownload(ws.imgin_d, std.mem.sliceAsBytes(final_rows));
-    DiT.unpatchify(out, final_rows, lat_h, lat_w);
+    for (sessions, outs, 0..) |sess, out, i| {
+        ls.select(i);
+        // A 16-bit stream that overflowed can leave the output finite (`allFinite`).
+        if (ws.act != .f32 and !try be.allFinite(ws.x_d, (sess.seq_txt + n_img) * F)) return error.NonFiniteActivation;
+        try be.tensorDownload(ws.imgin_d, std.mem.sliceAsBytes(final_rows));
+        DiT.unpatchify(out, final_rows, lat_h, lat_w);
+    }
 }
 
 /// `dit_dev`'s ops on this backend. It never stages: its fp8 and int8 GEMMs convert or
@@ -435,10 +483,14 @@ const Dev = struct {
     sess: *const Session,
     ws: *const Workspace,
     gpa: std.mem.Allocator,
-    bufs: Bufs,
 
     pub const can_stage = false;
     const Bufs = struct { x: DeviceBuffer, t1: DeviceBuffer, attn: DeviceBuffer, mv: DeviceBuffer, fin: DeviceBuffer };
+
+    pub fn bufs(d: Dev) Bufs {
+        const ws = d.ws;
+        return .{ .x = ws.x_d, .t1 = ws.t1_d, .attn = ws.attn_d, .mv = ws.mv_d, .fin = ws.fin_d };
+    }
 
     pub fn patchEmbed(d: Dev, seq_txt: usize, n_img: usize) !void {
         try lin_cuda.linear(d.be, d.sess.plan, d.ws.x_d.viewBytes(seq_txt * F * d.ws.act.bytes()), d.ws.imgin_d, n_img, d.model.first.w, d.model.first.b);

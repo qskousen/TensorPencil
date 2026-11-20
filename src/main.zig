@@ -12804,12 +12804,14 @@ const LoraVkDev = struct {
     }
 };
 
-/// `cfg-lockstep-test <ckpt> [--backend B] [--size N] [--vram-budget GiB|min]`: one cfg
+/// `cfg-lockstep-test <ckpt> [--text-encoder P] [--vae P] [--backend B] [--size N]
+/// [--vram-budget GiB|min]`: one cfg
 /// prediction at three sigmas with the cond and uncond forwards run one after the other,
 /// in lockstep, and one after the other again, through the pipeline on the device. The
 /// two orderings must agree bit for bit, and the repeat says the forward is deterministic
-/// at all. The negative prompt is long enough to take two CLIP windows to the positive's
-/// one, so the lanes differ in context length. Exits non-zero on any difference.
+/// at all. The negative prompt is several times the positive's length, so the lanes
+/// differ in context length (two CLIP windows to one on SD). Any family with a lockstep
+/// forward. Exits non-zero on any difference.
 fn cfgLockstepTest(io: Io, stdout: *Io.Writer, args: []const []const u8) !void {
     const pipeline = TensorPencil.pipeline;
     const gpa = std.heap.smp_allocator;
@@ -12822,7 +12824,13 @@ fn cfgLockstepTest(io: Io, stdout: *Io.Writer, args: []const []const u8) !void {
     var i: usize = 1;
     while (i + 1 < args.len) : (i += 2) {
         const v = args[i + 1];
-        if (std.mem.eql(u8, args[i], "--backend")) {
+        if (std.mem.eql(u8, args[i], "--text-encoder")) {
+            opts.text_encoder_path = v;
+            opts.explicit_text_encoder = true;
+        } else if (std.mem.eql(u8, args[i], "--vae")) {
+            opts.vae_path = v;
+            opts.explicit_vae = true;
+        } else if (std.mem.eql(u8, args[i], "--backend")) {
             opts.backend = pipeline.Backend.fromStr(v) orelse return error.InvalidArgs;
         } else if (std.mem.eql(u8, args[i], "--size")) {
             size = try std.fmt.parseInt(usize, v, 10);

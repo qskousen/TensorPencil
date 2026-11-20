@@ -11,6 +11,7 @@ const std = @import("std");
 const test_device = @import("tp_gpu").test_device;
 const dit = @import("dit.zig");
 const dit_dev = @import("dit_dev.zig");
+const cfg_lanes = @import("cfg_lanes.zig");
 const lin = @import("lin.zig");
 const lin_gpu = @import("lin_gpu.zig");
 const attn_gpu = @import("attn_gpu.zig");
@@ -235,9 +236,10 @@ fn lapNs(io_: std.Io, m: *std.Io.Timestamp, bucket: *i96) void {
 /// per forward means ~20 create/destroy pairs per call, including the ~2 GiB scores
 /// buffer, and each `tensorCreate` is a raw `vkAllocateMemory`.
 /// Sized for a maximum sequence; one Workspace is shared by the positive and
-/// negative CFG sessions (they differ only in text length). Every kernel
-/// writes the regions it later reads (including zero padding), so reuse
-/// across steps and sessions needs no clearing.
+/// negative CFG sessions (they differ only in text length), and a lockstep forward
+/// adds an `initLane` per session past the first. Every kernel writes the regions it
+/// later reads (including zero padding), so reuse across steps and sessions needs no
+/// clearing.
 /// The dtype the residual stream and the projection outputs are stored at when `want`
 /// is asked for. An activation capture reads what the f32 stream holds.
 pub fn streamDtFor(want: gpu.Dt) gpu.Dt {
@@ -269,7 +271,11 @@ pub const Workspace = struct {
     md_d: gpu.DeviceBuffer,
     h16_d: gpu.DeviceBuffer,
 
-    pub fn init(ctx: *gpu.Context, lat_h: usize, lat_w: usize, seq_txt_cap: usize, act: gpu.Dt) !Workspace {
+    /// What a forward carries from one block to the next (`cfg_lanes`): the residual,
+    /// and the patches the final linear overwrites with the output rows.
+    pub const lane_fields = .{ "x_d", "imgin_d" };
+
+    fn sizes(ctx: *const gpu.Context, lat_h: usize, lat_w: usize, seq_txt_cap: usize) [buf_fields.len]usize {
         const n_img = (lat_h / dit.patch) * (lat_w / dit.patch);
         const seq = seq_txt_cap + n_img;
         const seq_pad = std.mem.alignForward(usize, seq, 128);
@@ -279,15 +285,7 @@ pub const Workspace = struct {
         const s_rows = if (tc_attn) seq_pad else seq;
         const s_esize: usize = if (tc_attn) 2 else 4;
         const hpb = headsPerBatch(s_rows, s_esize, attn_gpu.scoresCap(s_bytes_cap, ctx.budget_override), null);
-
-        var ws: Workspace = undefined;
-        ws.seq_cap = seq;
-        ws.act = act;
-        var created: usize = 0;
-        errdefer inline for (buf_fields, 0..) |name, i| {
-            if (i < created) ctx.tensorDestroy(&@field(ws, name));
-        };
-        const sizes = [buf_fields.len]usize{
+        return .{
             seq_pad * F * 4, // x_d
             seq_pad * F * 4, // t1_d
             seq_pad * heads * hd * 4, // q_d
@@ -308,9 +306,42 @@ pub const Workspace = struct {
             if (tc_attn and !flash) hpb * seq_pad * 2 * 4 else 16, // md_d
             if (coop) seq_pad * dit.mlp_dim * 2 else 16, // h16_d
         };
-        inline for (buf_fields, sizes) |name, size| {
-            @field(ws, name) = try ctx.tensorCreate(size);
-            created += 1;
+    }
+
+    pub fn init(ctx: *gpu.Context, lat_h: usize, lat_w: usize, seq_txt_cap: usize, act: gpu.Dt) !Workspace {
+        return create(ctx, lat_h, lat_w, seq_txt_cap, act, buf_fields);
+    }
+
+    /// A workspace holding only `lane_fields`: a second session's lane for
+    /// `forwardLanes`.
+    pub fn initLane(ctx: *gpu.Context, lat_h: usize, lat_w: usize, seq_txt_cap: usize, act: gpu.Dt) !Workspace {
+        return create(ctx, lat_h, lat_w, seq_txt_cap, act, lane_fields);
+    }
+
+    /// Device bytes `initLane` takes.
+    pub fn laneBytes(ctx: *const gpu.Context, lat_h: usize, lat_w: usize, seq_txt_cap: usize) u64 {
+        const z = sizes(ctx, lat_h, lat_w, seq_txt_cap);
+        var total: u64 = 0;
+        inline for (buf_fields, z) |name, size| {
+            inline for (lane_fields) |lf| {
+                if (comptime std.mem.eql(u8, name, lf)) total += size;
+            }
+        }
+        return total;
+    }
+
+    /// A workspace with the buffers in `fields` created and every other one empty.
+    fn create(ctx: *gpu.Context, lat_h: usize, lat_w: usize, seq_txt_cap: usize, act: gpu.Dt, comptime fields: anytype) !Workspace {
+        const z = sizes(ctx, lat_h, lat_w, seq_txt_cap);
+        var ws: Workspace = undefined;
+        ws.seq_cap = seq_txt_cap + (lat_h / dit.patch) * (lat_w / dit.patch);
+        ws.act = act;
+        inline for (buf_fields) |name| @field(ws, name) = .none;
+        errdefer ws.deinit(ctx);
+        inline for (buf_fields, z) |name, size| {
+            inline for (fields) |f| {
+                if (comptime std.mem.eql(u8, name, f)) @field(ws, name) = try ctx.tensorCreate(size);
+            }
         }
         ws.x_d.dt = act;
         ws.t1_d.dt = act;
@@ -342,7 +373,7 @@ pub fn forward(
     model: *const DiT,
     ctx: *gpu.Context,
     sess: *const Session,
-    ws: *const Workspace,
+    ws: *Workspace,
     io: std.Io,
     gpa: std.mem.Allocator,
     out: []f32,
@@ -350,16 +381,31 @@ pub fn forward(
     sigma: f32,
     cancel: ?*std.atomic.Value(bool),
 ) !void {
-    try lin_gpu.presize(ctx, sess.lin_plan, model.device_lins);
+    return forwardLanes(model, ctx, &.{sess}, ws, &.{}, io, gpa, &.{out}, x_lat, sigma, cancel);
+}
 
-    const lat_h = sess.lat_h;
-    const lat_w = sess.lat_w;
-    const seq_txt = sess.seq_txt;
+/// `forward` for each of `sessions` over the same latent and sigma, block by block in
+/// lockstep (`cfg_lanes`); `spare[i]` is an `initLane` workspace for `sessions[i + 1]`.
+/// Each `outs[i]` is what `forward` with `sessions[i]` alone writes, bit for bit.
+pub fn forwardLanes(
+    model: *const DiT,
+    ctx: *gpu.Context,
+    sessions: []const *const Session,
+    ws: *Workspace,
+    spare: []Workspace,
+    io: std.Io,
+    gpa: std.mem.Allocator,
+    outs: []const []f32,
+    x_lat: []const f32,
+    sigma: f32,
+    cancel: ?*std.atomic.Value(bool),
+) !void {
+    std.debug.assert(sessions.len == outs.len and sessions.len <= cfg_lanes.max_lanes and spare.len + 1 >= sessions.len);
+    for (sessions) |sess| try lin_gpu.presize(ctx, sess.lin_plan, model.device_lins);
+
+    const lat_h = sessions[0].lat_h;
+    const lat_w = sessions[0].lat_w;
     const n_img = (lat_h / dit.patch) * (lat_w / dit.patch);
-    const seq = seq_txt + n_img;
-    // Cooperative-matrix GEMMs compute a tile-padded m (128-row workgroup tiles);
-    // buffers that receive GEMM output are sized for seq_pad (pad rows stay zero).
-    const seq_pad = std.mem.alignForward(usize, seq, 128);
     // An activation capture forces the f32 GEMM path, for coverage first and fidelity
     // second: the staged fp8 path hands the dispatcher an f16 activation, which a probe
     // cannot record as the f32 quantity the CPU reference does.
@@ -368,11 +414,12 @@ pub fn forward(
     var prof: Prof = .{};
     var t_mark = std.Io.Clock.real.now(io);
 
-    // Timestep vectors cached in the session for the schedule's sigmas.
+    // Timestep vectors cached in the session for the schedule's sigmas; every session
+    // holds the same ones.
     var tv_owned: bool = false;
     var tv_t: []const f32 = undefined;
     var tv_vec: []const f32 = undefined;
-    if (sess.tv(sigma)) |c| {
+    if (sessions[0].tv(sigma)) |c| {
         tv_t = c.t;
         tv_vec = c.tvec;
     } else {
@@ -394,72 +441,85 @@ pub fn forward(
     defer gpa.free(img_in);
     lapNs(io, &t_mark, &prof.cpu_ns);
 
-    std.debug.assert(seq <= ws.seq_cap);
     // With the tensor-core scores pipeline Q converts to f16 (softmax scale prefolded)
     // and K gathers into a per-head k-major f16 block with seq_pad columns; the f32
     // fallback keeps k-major f32 gathers.
     comptime std.debug.assert(hd == 128); // buildGemmScores unrolls hd/16
     const tc_attn = !force_f32 and ctx.pipe_scores != .null_handle;
     const flash = use_flash and ctx.pipe_flash_md != .null_handle;
-    // Scores batched over head groups to bound VRAM and fit the Workspace buffers, which
-    // may be sized for a longer sequence.
-    const s_rows = if (tc_attn) seq_pad else seq;
-    const s_esize: usize = if (tc_attn) 2 else 4; // the coop path stores S f16
-    var heads_per_batch = headsPerBatch(s_rows, s_esize, s_bytes_cap, ws.s_d.size);
-    if (tc_attn and !flash) {
-        heads_per_batch = @max(1, @min(heads_per_batch, ws.part_d.size / (seq * nchunks * 2 * 4)));
-        heads_per_batch = @max(1, @min(heads_per_batch, ws.md_d.size / (seq_pad * 2 * 4)));
-    }
 
     try ctx.tensorUpload(ws.mv_d, std.mem.sliceAsBytes(mv));
     try ctx.tensorUpload(ws.fin_d, std.mem.sliceAsBytes(fin));
-    if (ws.act == .f32)
-        try ctx.tensorCopy(ws.x_d, 0, sess.txt0_d, 0, sess.txt_len * 4)
-    else
-        try ctx.opElt(gpu.eltCopy(.f32, ws.act), sess.txt0_d, ws.x_d, null, null, .{ .u0 = @intCast(sess.txt_len) }, sess.txt_len, 1, 1);
-    try ctx.tensorUpload(ws.imgin_d, std.mem.sliceAsBytes(img_in));
-    lapNs(io, &t_mark, &prof.xfer_ns);
+    var ds: [cfg_lanes.max_lanes]Dev = undefined;
+    var ls: cfg_lanes.Lanes(Dev, Workspace) = .{ .ds = ds[0..sessions.len], .ws = ws, .spare = spare };
+    defer ls.select(0);
+    for (sessions, ds[0..sessions.len], 0..) |sess, *d, i| {
+        std.debug.assert(sess.lat_h == lat_h and sess.lat_w == lat_w);
+        const seq = sess.seq_txt + n_img;
+        std.debug.assert(seq <= ws.seq_cap);
+        // Cooperative-matrix GEMMs compute a tile-padded m (128-row workgroup tiles);
+        // buffers that receive GEMM output are sized for seq_pad (pad rows stay zero).
+        const seq_pad = std.mem.alignForward(usize, seq, 128);
+        // Scores batched over head groups to bound VRAM and fit the Workspace buffers,
+        // which may be sized for a longer sequence.
+        const s_rows = if (tc_attn) seq_pad else seq;
+        const s_esize: usize = if (tc_attn) 2 else 4; // the coop path stores S f16
+        var heads_per_batch = headsPerBatch(s_rows, s_esize, s_bytes_cap, ws.s_d.size);
+        if (tc_attn and !flash) {
+            heads_per_batch = @max(1, @min(heads_per_batch, ws.part_d.size / (seq * nchunks * 2 * 4)));
+            heads_per_batch = @max(1, @min(heads_per_batch, ws.md_d.size / (seq_pad * 2 * 4)));
+        }
+        // Without an fp8 coop GEMM (`force_f32`, a capture) fp8 runs against the f32
+        // activation, which on this backend is what `bf16` staging resolves to. The wide
+        // fp8 route (`fp8_wide`) still takes an f16 activation; only the staged paths
+        // (`coop`) need the build that folds the scale in.
+        var gp = sess.lin_plan;
+        if (!coop and (force_f32 or probing or !ctx.fp8_wide)) gp.act16 = .bf16;
 
-    // Without an fp8 coop GEMM (`force_f32`, a capture) fp8 runs against the f32
-    // activation, which on this backend is what `bf16` staging resolves to. The wide
-    // fp8 route (`fp8_wide`) still takes an f16 activation; only the staged paths
-    // (`coop`) need the build that folds the scale in.
-    var gp = sess.lin_plan;
-    if (!coop and (force_f32 or probing or !ctx.fp8_wide)) gp.act16 = .bf16;
+        ls.select(i);
+        if (ws.act == .f32)
+            try ctx.tensorCopy(ws.x_d, 0, sess.txt0_d, 0, sess.txt_len * 4)
+        else
+            try ctx.opElt(gpu.eltCopy(.f32, ws.act), sess.txt0_d, ws.x_d, null, null, .{ .u0 = @intCast(sess.txt_len) }, sess.txt_len, 1, 1);
+        try ctx.tensorUpload(ws.imgin_d, std.mem.sliceAsBytes(img_in));
+        d.* = .{
+            .model = model,
+            .ctx = ctx,
+            .sess = sess,
+            .ws = ws,
+            .io = io,
+            .gpa = gpa,
+            .prof = &prof,
+            .t_mark = &t_mark,
+            .gp = gp,
+            .coop = coop,
+            .tc_attn = tc_attn,
+            .flash = flash,
+            .s_rows = s_rows,
+            .heads_per_batch = heads_per_batch,
+        };
+    }
+    lapNs(io, &t_mark, &prof.xfer_ns);
 
     // One submission for the whole forward; profiling stays sync-per-op so the
     // per-category host times remain exact.
     const batched = !profile;
     if (batched) try ctx.beginBatch();
     errdefer if (ctx.batching) ctx.abortBatch();
-    const d: Dev = .{
-        .model = model,
-        .ctx = ctx,
-        .sess = sess,
-        .ws = ws,
-        .io = io,
-        .gpa = gpa,
-        .prof = &prof,
-        .t_mark = &t_mark,
-        .gp = gp,
-        .coop = coop,
-        .tc_attn = tc_attn,
-        .flash = flash,
-        .s_rows = s_rows,
-        .heads_per_batch = heads_per_batch,
-        .bufs = .{ .x = ws.x_d, .t1 = ws.t1_d, .attn = ws.attn_d, .mv = ws.mv_d, .fin = ws.fin_d },
-    };
-    try dit_dev.body(d, model, seq_txt, n_img, cancel);
+    try dit_dev.body(&ls, model, n_img, cancel);
     if (batched) try ctx.endBatch();
-    // A 16-bit stream that overflowed can leave the output finite (`allFinite`).
-    if (ws.act != .f32 and !try ctx.allFinite(ws.x_d, seq * F)) return error.NonFiniteActivation;
 
     const final_rows = try gpa.alloc(f32, n_img * dit.channels * dit.patch * dit.patch);
     defer gpa.free(final_rows);
-    try ctx.tensorDownload(ws.imgin_d, std.mem.sliceAsBytes(final_rows));
-    lapNs(io, &t_mark, &prof.xfer_ns);
-    DiT.unpatchify(out, final_rows, lat_h, lat_w);
-    lapNs(io, &t_mark, &prof.cpu_ns);
+    for (sessions, outs, 0..) |sess, out, i| {
+        ls.select(i);
+        // A 16-bit stream that overflowed can leave the output finite (`allFinite`).
+        if (ws.act != .f32 and !try ctx.allFinite(ws.x_d, (sess.seq_txt + n_img) * F)) return error.NonFiniteActivation;
+        try ctx.tensorDownload(ws.imgin_d, std.mem.sliceAsBytes(final_rows));
+        lapNs(io, &t_mark, &prof.xfer_ns);
+        DiT.unpatchify(out, final_rows, lat_h, lat_w);
+        lapNs(io, &t_mark, &prof.cpu_ns);
+    }
 
     if (profile) {
         const ms = struct {
@@ -514,10 +574,14 @@ const Dev = struct {
     flash: bool,
     s_rows: usize,
     heads_per_batch: usize,
-    bufs: Bufs,
 
     pub const can_stage = true;
     const Bufs = struct { x: gpu.DeviceBuffer, t1: gpu.DeviceBuffer, attn: gpu.DeviceBuffer, mv: gpu.DeviceBuffer, fin: gpu.DeviceBuffer };
+
+    pub fn bufs(d: Dev) Bufs {
+        const ws = d.ws;
+        return .{ .x = ws.x_d, .t1 = ws.t1_d, .attn = ws.attn_d, .mv = ws.mv_d, .fin = ws.fin_d };
+    }
     const Buf = gpu.DeviceBuffer;
     const St = dit_dev.Stage(Buf);
 

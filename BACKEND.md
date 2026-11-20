@@ -128,7 +128,7 @@ Single-stream DiT over a Qwen3-VL-4B conditioning, Wan 2.1 VAE.
   stores f16 output from f16 accumulators only when the caller asks (`lin_gpu.Out.acc16`), which
   krea2 does under the f32 stream only.
 
-Gates: `cuda-dit-test`; `velocity-diff <ckpt> --dit-act`; `diffusion-profile --ab act:D` against `--ab perturb`.
+Gates: `cuda-dit-test`; `velocity-diff <ckpt> --dit-act`; `diffusion-profile --ab act:D` against `--ab perturb`; `cfg-lockstep-test <ckpt> --text-encoder P --backend B [--vram-budget G]` (cfg lockstep against two forwards, bit for bit).
 
 ### 2B. The SD family (SD1.5 / SDXL)
 
@@ -1176,7 +1176,7 @@ whole layers to the CPU instead. Per-step weight streaming is diffusion-only.
 |---|---|---|---|---|---|
 | pin-all weight residency | — | ✅ | ✅ | ✅ | all |
 | diffusion: pin what the budget holds, stream the rest, demote pins on a budget refusal (`gpu/weight_pin.zig`) | — | ✅ | ✅ | ✅ | every image family |
-| diffusion cfg: cond and uncond block by block in lockstep, so a streamed weight uploads once a step; taken when the pin plan streams more than the second lane costs, never under `min`; the step-2 replan then may lower the pin cap to leave a window one block's streamed weights fit in (`models/cfg_lanes.zig`, `--cfg-lockstep`) | — | ✅ | ✅ | ✅ | SD1.5 / SDXL; every other family runs two forwards |
+| diffusion cfg: cond and uncond block by block in lockstep, so a streamed weight uploads once a step; taken when the pin plan streams more than the second lane costs, never under `min`; the step-2 replan then may lower the pin cap to leave a window one block's streamed weights fit in (`models/cfg_lanes.zig`, `--cfg-lockstep`) | — | ✅ | ✅ | ✅ | SD1.5 / SDXL, krea2; every other family runs two forwards |
 | `--cpu-layers` static split | ❌ | ❌ | ✅ | ✅ | qwen3/qwen35 |
 | `--offload-grow` dynamic offload | ❌ | ❌ | ✅ | ✅ | qwen3/qwen35 |
 | GUI-driven split (`autoOffload`/`settleTo`/`imageReclaim`) | — | ✅ | ✅ | ✅ | gemma3/gemma4/k2 |
