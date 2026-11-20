@@ -444,6 +444,8 @@ pub const Backend = struct {
     max_weight_bytes: u64 = 0,
     /// Pins demoted to make room; a count for logs and tests.
     demotions: u64 = 0,
+    /// High-water of `nonWeightBytes` since `resetWorkingSetPeak` (`weight_pin.noteWorkingSet`).
+    ws_peak: u64 = 0,
     /// Live-VRAM floor kept free by first-touch pinning (pinNew) and prefetch
     /// (prefetchWeight). pin_budget is computed BEFORE the per-image working set
     /// (activations + attention scratch, gigabytes at high resolution) is
@@ -1165,6 +1167,14 @@ pub const Backend = struct {
     // ---- buffers ------------------------------------------------------------
 
     pub fn tensorCreate(self: *Backend, size: u64) Error!DeviceBuffer {
+        const db = try self.allocBuffer(size);
+        weight_pin.noteWorkingSet(self);
+        return db;
+    }
+
+    /// `tensorCreate` without the working-set note, for a weight's buffer: its bytes join
+    /// `streamed_bytes` only once this returns.
+    fn allocBuffer(self: *Backend, size: u64) Error!DeviceBuffer {
         // High-water the largest single allocation this model has ever asked for.
         // The residency planner needs it: a promote loop that fills to the ceiling
         // and leaves only a fixed margin will OOM the moment a forward pass wants a
@@ -1374,6 +1384,20 @@ pub const Backend = struct {
     }
     pub fn resetUsedPeak(self: *Backend) void {
         self.ctx.device_used_peak = self.ctx.device_used;
+    }
+
+    /// Device bytes held outside the weight cache: activations, scratch, workspaces.
+    /// `streamed_bytes` counts the deferred frees and the pool too, so this is exact.
+    pub fn nonWeightBytes(self: *const Backend) u64 {
+        return self.ctx.device_used -| (self.pinned_bytes + self.streamed_bytes);
+    }
+
+    /// The most `nonWeightBytes` reached since `resetWorkingSetPeak`.
+    pub fn workingSetPeak(self: *const Backend) u64 {
+        return self.ws_peak;
+    }
+    pub fn resetWorkingSetPeak(self: *Backend) void {
+        weight_pin.resetWorkingSetPeak(self);
     }
 
     /// Bytes held by UNPINNED cached weights, i.e. VRAM that will free itself
@@ -1775,7 +1799,7 @@ pub const Backend = struct {
         }
         const ts = if (self.weight_tag) |t| self.tagScope(t) else null;
         defer if (ts) |s| s.end();
-        const db = try self.tensorCreate(size);
+        const db = try self.allocBuffer(size);
         if (!pinned) self.streamed_bytes += size;
         return db;
     }
@@ -1973,6 +1997,7 @@ pub const Backend = struct {
             };
             gt.handles.appendAssumeCapacity(h);
             gt.buf.size = target;
+            weight_pin.noteWorkingSet(self);
             return;
         }
     }
@@ -8299,6 +8324,63 @@ test "pinMeasured pins the room a guessed reserve left to streaming" {
     try std.testing.expect(be.deviceUsed() <= be.budget_override);
     // Nothing left to raise.
     try std.testing.expectEqual(@as(?u64, null), be.pinMeasured(working_set, margin));
+}
+
+// Gated on a CUDA device: a forward frees its largest activation before it ends, so what
+// it holds afterwards understates what it needed. Armed from that, the next forward
+// demotes pins when the activation comes back; armed from the working-set high-water, it
+// demotes none. Weights, pinned or streamed, never move the high-water.
+test "a pin cap armed from the working-set peak demotes nothing where the after-step set does" {
+    const gpa = std.testing.allocator;
+    const be = try test_device.cudaBackend(gpa);
+    defer be.deinit();
+    const n = 24;
+    const size = 8 << 20;
+    var hosts: [n][]u8 = undefined;
+    for (&hosts, 0..) |*h, i| {
+        h.* = try gpa.alloc(u8, size);
+        @memset(h.*, @intCast(i));
+    }
+    defer for (hosts) |h| gpa.free(h);
+    defer be.evictWeights();
+    be.budget_override = be.deviceUsed() + 20 * size;
+
+    const Forward = struct {
+        fn run(b: *Backend, hs: []const []u8, reserve: u64) !struct { demoted: u64, after: u64, peak: u64 } {
+            b.evictWeights();
+            b.pin_budget = b.budget_override -| reserve;
+            b.pin_floor = reserve;
+            b.resetWorkingSetPeak();
+            const d0 = b.demotions;
+            var held = try b.tensorCreate(size);
+            defer b.tensorDestroy(&held);
+            const before_walk = b.workingSetPeak();
+            for (hs) |h| {
+                _ = try b.cachedWeight(h);
+                b.ctx.launch_seq += 1; // the op that read it
+            }
+            try std.testing.expectEqual(before_walk, b.workingSetPeak());
+            var spike = try b.tensorCreate(6 * size);
+            b.tensorDestroy(&spike);
+            try std.testing.expect(b.deviceUsed() <= b.budget_override);
+            return .{ .demoted = b.demotions - d0, .after = b.nonWeightBytes(), .peak = b.workingSetPeak() };
+        }
+    };
+
+    const probe = try Forward.run(be, &hosts, 12 * size);
+    try std.testing.expectEqual(@as(u64, 0), probe.demoted);
+    try std.testing.expectEqual(probe.after + 6 * size, probe.peak);
+    const reserveFor = struct {
+        fn f(b: *Backend, ws: u64) u64 {
+            return weight_pin.reserve(b, weight_pin.expectedWorkingSet(.{ .bytes = ws, .scratch_cap = 0 }, 0), weight_pin.pinMargin(b, size));
+        }
+    }.f;
+    const after = try Forward.run(be, &hosts, reserveFor(be, probe.after));
+    const peak = try Forward.run(be, &hosts, reserveFor(be, probe.peak));
+    errdefer std.debug.print("demoted: after-step arm {d}, peak arm {d}; working set {d} MiB after, {d} MiB peak\n", .{ after.demoted, peak.demoted, probe.after >> 20, probe.peak >> 20 });
+    try std.testing.expect(after.demoted > 0);
+    try std.testing.expectEqual(@as(u64, 0), peak.demoted);
+    try std.testing.expectEqual(probe.peak, peak.peak);
 }
 
 // Gated on a CUDA device: a weight dropped while its prefetch is still queued must not

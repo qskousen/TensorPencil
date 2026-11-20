@@ -4,9 +4,10 @@
 //! lever is pinning what fits and streaming the rest.
 //!
 //! A cache taking part has `pin_budget`, `pinned_bytes`, `pin_floor`, `min_weights`,
-//! `budget_override`, `max_weight_bytes` and `demotions` fields, and `memGetInfo()` /
-//! `deviceUsed()`. It drops a pin only through a demotion, which also lowers `pin_budget`
-//! to what stays pinned so the next touch streams instead of re-pinning.
+//! `budget_override`, `max_weight_bytes`, `demotions` and `ws_peak` fields, and
+//! `memGetInfo()` / `deviceUsed()` / `nonWeightBytes()`. It drops a pin only through a
+//! demotion, which also lowers `pin_budget` to what stays pinned so the next touch streams
+//! instead of re-pinning.
 
 const std = @import("std");
 
@@ -32,6 +33,26 @@ pub const Measured = struct { bytes: u64, scratch_cap: u64 };
 pub fn expectedWorkingSet(measured: ?Measured, scratch_cap: u64) u64 {
     const m = measured orelse return scratch_cap;
     return m.bytes + (scratch_cap -| m.scratch_cap);
+}
+
+/// The working set to plan a render's residency for: `expectedWorkingSet` at the
+/// unbudgeted scratch cap, and never less than that cap. A budget shrinks the scratch a
+/// forward takes, so a need that followed the budgeted cap would hand the next image a
+/// smaller budget and shrink again.
+pub fn plannedWorkingSet(measured: ?Measured, unbudgeted_cap: u64) u64 {
+    return @max(unbudgeted_cap, expectedWorkingSet(measured, unbudgeted_cap));
+}
+
+/// Raise `ws_peak` to the device bytes held outside the weight cache now. Called after
+/// every allocation that is not a weight's, the only thing that raises it; an allocation
+/// for a weight not yet counted as cached would read as working set.
+pub fn noteWorkingSet(c: anytype) void {
+    c.ws_peak = @max(c.ws_peak, c.nonWeightBytes());
+}
+
+/// Start a new `ws_peak` window from what is held outside the weight cache now.
+pub fn resetWorkingSetPeak(c: anytype) void {
+    c.ws_peak = c.nonWeightBytes();
 }
 
 /// Free VRAM to keep beside the pins: the working set, a `margin`, and room to stream a
@@ -106,8 +127,10 @@ const Fake = struct {
     budget_override: u64 = 0,
     max_weight_bytes: u64 = 0,
     demotions: u64 = 0,
+    ws_peak: u64 = 0,
     free: ?u64 = null,
     used: u64 = 0,
+    weights: u64 = 0,
 
     const MemInfo = struct { free: u64 };
     fn memGetInfo(f: *const Fake) ?MemInfo {
@@ -116,7 +139,43 @@ const Fake = struct {
     fn deviceUsed(f: *const Fake) u64 {
         return f.used;
     }
+    fn nonWeightBytes(f: *const Fake) u64 {
+        return f.used -| f.weights;
+    }
 };
+
+test "the working-set peak keeps a transient the window freed, and a reset starts from what is held" {
+    var f: Fake = .{ .used = 1000, .weights = 800 };
+    resetWorkingSetPeak(&f);
+    try std.testing.expectEqual(@as(u64, 200), f.ws_peak);
+    // An activation allocated and freed inside the step.
+    f.used += 500;
+    noteWorkingSet(&f);
+    f.used -= 500;
+    noteWorkingSet(&f);
+    try std.testing.expectEqual(@as(u64, 700), f.ws_peak);
+    // Weights coming and going move nothing.
+    f.used += 300;
+    f.weights += 300;
+    noteWorkingSet(&f);
+    try std.testing.expectEqual(@as(u64, 700), f.ws_peak);
+    resetWorkingSetPeak(&f);
+    try std.testing.expectEqual(@as(u64, 200), f.ws_peak);
+}
+
+test "the planned working set never falls below the unbudgeted cap, nor with a budget-shrunk measurement" {
+    const cap: u64 = 2048;
+    try std.testing.expectEqual(cap, plannedWorkingSet(null, cap));
+    // Measured under a budget's smaller scratch cap: grown back by what the cap took,
+    // and floored at the cap.
+    try std.testing.expectEqual(cap, plannedWorkingSet(.{ .bytes = 600, .scratch_cap = 1280 }, cap));
+    try std.testing.expectEqual(@as(u64, 4000 + (cap - 1280)), plannedWorkingSet(.{ .bytes = 4000, .scratch_cap = 1280 }, cap));
+    // The same render measured under a tighter budget plans for no less.
+    const loose = plannedWorkingSet(.{ .bytes = 4000, .scratch_cap = 1280 }, cap);
+    const tight = plannedWorkingSet(.{ .bytes = 4000 - (1280 - 512), .scratch_cap = 512 }, cap);
+    try std.testing.expectEqual(loose, tight);
+    try std.testing.expectEqual(@as(u64, 5000), plannedWorkingSet(.{ .bytes = 5000, .scratch_cap = cap }, cap));
+}
 
 test "claim stops at the cap and at the live floor" {
     var f: Fake = .{ .pin_budget = 100 };

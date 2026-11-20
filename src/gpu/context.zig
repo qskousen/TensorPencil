@@ -1630,6 +1630,8 @@ pub const DeviceBuffer = struct {
     /// The element type of an activation this buffer holds, which picks the instance
     /// of a dtype-generic kernel (`eltAt`). Views keep it, and so does a regrow.
     dt: Dt = .f32,
+    /// Made by `createWeightBuffer`: counted in `Context.weight_bytes` until freed.
+    weight: bool = false,
 
     /// No buffer, what `tensorDestroy` leaves; destroying it again is a no-op.
     pub const none: DeviceBuffer = .{ .buf = .null_handle, .mem = .null_handle, .size = 0 };
@@ -1740,6 +1742,10 @@ pub const Context = struct {
     max_weight_bytes: u64 = 0,
     /// Pins demoted to make room, each costing a DeviceWaitIdle; a count for logs and tests.
     demotions: u64 = 0,
+    /// Device bytes of weight buffers, cached or still being filled (`createWeightBuffer`).
+    weight_bytes: u64 = 0,
+    /// High-water of `nonWeightBytes` since `resetWorkingSetPeak` (`weight_pin.noteWorkingSet`).
+    ws_peak: u64 = 0,
     device_name: [64]u8,
     device_name_len: usize,
     /// Native subgroup (wave) size the device reported (0 = not queried).
@@ -3474,6 +3480,17 @@ pub const Context = struct {
     }
 
     fn createBuffer(self: *Context, size: u64, usage: u32, mem_flags: u32) Error!DeviceBuffer {
+        return self.createBufferAs(size, usage, mem_flags, false);
+    }
+
+    /// A device-local buffer for a weight upload, counted in `weight_bytes` from here
+    /// on, so the staging and scratch its fill allocates read as working set and it
+    /// does not.
+    fn createWeightBuffer(self: *Context, size: u64) Error!DeviceBuffer {
+        return self.createBufferAs(size, vk.BufferUsage.storage_buffer | vk.BufferUsage.transfer_dst, vk.MemoryProperty.device_local, true);
+    }
+
+    fn createBufferAs(self: *Context, size: u64, usage: u32, mem_flags: u32, weight: bool) Error!DeviceBuffer {
         while (true) {
             // An explicit --vram-budget is a CEILING, not a hint: refuse to go past
             // it and shed cached weights instead, the same degradation a physical
@@ -3493,10 +3510,13 @@ pub const Context = struct {
             if (self.createBufferRaw(size, usage, mem_flags)) |db_raw| {
                 var db = db_raw;
                 db.tag = self.mem_tag;
+                db.weight = weight;
                 self.device_used += size;
                 self.device_used_peak = @max(self.device_used_peak, self.device_used);
                 self.max_alloc_bytes = @max(self.max_alloc_bytes, size);
                 if (self.track_tags) self.mem_tag_used[@backingInt(self.mem_tag)] += size;
+                if (weight) self.weight_bytes += size;
+                weight_pin.noteWorkingSet(self);
                 return db;
             } else |err| {
                 if (err != error.DeviceOutOfMemory) return err;
@@ -3546,6 +3566,7 @@ pub const Context = struct {
         self.d.DestroyBuffer(self.device, db.buf, null);
         self.d.FreeMemory(self.device, db.mem, null);
         self.device_used -|= db.size;
+        if (db.weight) self.weight_bytes -|= db.size;
         if (self.track_tags) self.mem_tag_used[@backingInt(db.tag)] -|= db.size;
     }
 
@@ -3777,15 +3798,8 @@ pub const Context = struct {
         const stride = std.mem.alignForward(u64, rows, tile_n);
         const total = stride * cols * esize;
         self.reserveForWeights(total);
-        const db = try self.createBuffer(
-            total,
-            vk.BufferUsage.storage_buffer | vk.BufferUsage.transfer_dst,
-            vk.MemoryProperty.device_local,
-        );
-        errdefer {
-            self.d.DestroyBuffer(self.device, db.buf, null);
-            self.d.FreeMemory(self.device, db.mem, null);
-        }
+        const db = try self.createWeightBuffer(total);
+        errdefer self.freeDeviceBuffer(db);
 
         // Raw upload (chunked through staging), then transpose device-side.
         // Runs on the immediate command buffer: a batch recording on `cmd`
@@ -3880,15 +3894,8 @@ pub const Context = struct {
         }
         const total = std.mem.alignForward(u64, bytes.len, 4);
         self.reserveForWeights(total);
-        const db = try self.createBuffer(
-            total,
-            vk.BufferUsage.storage_buffer | vk.BufferUsage.transfer_dst,
-            vk.MemoryProperty.device_local,
-        );
-        errdefer {
-            self.d.DestroyBuffer(self.device, db.buf, null);
-            self.d.FreeMemory(self.device, db.mem, null);
-        }
+        const db = try self.createWeightBuffer(total);
+        errdefer self.freeDeviceBuffer(db);
         const cb = self.nowCmd();
         const chunk: u64 = 256 << 20;
         const mapped = try self.ensureHostBuffer(&self.staging, @min(total, chunk));
@@ -5252,15 +5259,8 @@ pub const Context = struct {
         const bytes = std.mem.sliceAsBytes(half);
 
         self.reserveForWeights(bytes.len);
-        const db = try self.createBuffer(
-            bytes.len,
-            vk.BufferUsage.storage_buffer | vk.BufferUsage.transfer_dst,
-            vk.MemoryProperty.device_local,
-        );
-        errdefer {
-            self.d.DestroyBuffer(self.device, db.buf, null);
-            self.d.FreeMemory(self.device, db.mem, null);
-        }
+        const db = try self.createWeightBuffer(bytes.len);
+        errdefer self.freeDeviceBuffer(db);
         // Chunked staging upload + visibility barrier (same recipe as
         // weightBuffer, minus the transpose, the layout is built on the CPU).
         const cb = self.nowCmd();
@@ -5314,15 +5314,8 @@ pub const Context = struct {
         const k_pad = std.mem.alignForward(usize, cols, 64);
         const total: u64 = @as(u64, k_pad) * n_pad * 2; // f16 out
         self.reserveForWeights(total);
-        const db = try self.createBuffer(
-            total,
-            vk.BufferUsage.storage_buffer | vk.BufferUsage.transfer_dst,
-            vk.MemoryProperty.device_local,
-        );
-        errdefer {
-            self.d.DestroyBuffer(self.device, db.buf, null);
-            self.d.FreeMemory(self.device, db.mem, null);
-        }
+        const db = try self.createWeightBuffer(total);
+        errdefer self.freeDeviceBuffer(db);
 
         // Raw bf16 -> device scratch (chunked through staging), then the
         // convert+transpose dispatch builds the coop f16 layout device-side.
@@ -7606,6 +7599,19 @@ pub const Context = struct {
         return self.device_used;
     }
 
+    /// Device bytes held outside the weight cache: activations, scratch, staging.
+    pub fn nonWeightBytes(self: *const Context) u64 {
+        return self.device_used -| self.weight_bytes;
+    }
+
+    /// The most `nonWeightBytes` reached since `resetWorkingSetPeak`.
+    pub fn workingSetPeak(self: *const Context) u64 {
+        return self.ws_peak;
+    }
+    pub fn resetWorkingSetPeak(self: *Context) void {
+        weight_pin.resetWorkingSetPeak(self);
+    }
+
     /// Bytes held by pinned cached weights (the resident model).
     pub fn pinnedWeightBytes(self: *const Context) u64 {
         return self.pinned_bytes;
@@ -8441,8 +8447,8 @@ test "vulkan a pin cap armed from the measured working set demotes nothing" {
     ctx.budget_override = ctx.device_used + 20 * size;
 
     const Forward = struct {
-        /// From an empty cache, armed with `reserve`: the pins demoted and the peak
-        /// working set, `Session.liveWorkingSet`'s measure.
+        /// From an empty cache, armed with `reserve`: the pins demoted and the working
+        /// set it ends holding.
         fn run(c: *Context, p: *const PinScan, reserve: u64) !struct { demoted: u64, ws: u64 } {
             c.evictWeights();
             c.pin_budget = c.budget_override -| reserve;
@@ -8452,7 +8458,8 @@ test "vulkan a pin cap armed from the measured working set demotes nothing" {
             var act = try c.tensorCreate(6 * size);
             defer c.tensorDestroy(&act);
             _ = try p.walk(c, 4, n);
-            const ws = c.device_used - c.pinnedWeightBytes() - c.evictableWeightBytes();
+            const ws = c.nonWeightBytes();
+            try std.testing.expectEqual(c.device_used - c.pinnedWeightBytes() - c.evictableWeightBytes(), ws);
             try std.testing.expect(c.device_used <= c.budget_override);
             return .{ .demoted = c.demotions - d0, .ws = ws };
         }
@@ -8464,6 +8471,56 @@ test "vulkan a pin cap armed from the measured working set demotes nothing" {
     errdefer std.debug.print("demoted: guessed {d}, measured {d}; working set {d} MiB, reserve {d} MiB\n", .{ guessed.demoted, measured.demoted, guessed.ws >> 20, measured_reserve >> 20 });
     try std.testing.expect(guessed.demoted > 0);
     try std.testing.expectEqual(@as(u64, 0), measured.demoted);
+}
+
+// Gated on a Vulkan device: a forward frees its largest activation before it ends, so
+// what it holds afterwards understates what it needed. Armed from that, the next forward
+// demotes pins when the activation comes back; armed from the working-set high-water, it
+// demotes none.
+test "vulkan a pin cap armed from the working-set peak demotes nothing where the after-step set does" {
+    const gpa = std.testing.allocator;
+    var ctx = try test_device.vulkanContext(gpa, std.testing.io);
+    defer ctx.deinit();
+    var ps = try PinScan.init(gpa);
+    defer ps.deinit(gpa);
+    defer ctx.evictWeights();
+    const size = PinScan.size;
+    const n = ps.hosts.len;
+
+    _ = try ctx.ensureHostBuffer(&ctx.staging, size);
+    ctx.budget_override = ctx.device_used + 20 * size;
+
+    const Forward = struct {
+        fn run(c: *Context, p: *const PinScan, reserve: u64) !struct { demoted: u64, after: u64, peak: u64 } {
+            c.evictWeights();
+            c.pin_budget = c.budget_override -| reserve;
+            c.pin_floor = reserve;
+            c.resetWorkingSetPeak();
+            const d0 = c.demotions;
+            var held = try c.tensorCreate(size);
+            defer c.tensorDestroy(&held);
+            _ = try p.walk(c, 0, n);
+            var spike = try c.tensorCreate(6 * size);
+            c.tensorDestroy(&spike);
+            try std.testing.expect(c.device_used <= c.budget_override);
+            return .{ .demoted = c.demotions - d0, .after = c.nonWeightBytes(), .peak = c.workingSetPeak() };
+        }
+    };
+
+    const probe = try Forward.run(ctx, &ps, 12 * size);
+    try std.testing.expectEqual(@as(u64, 0), probe.demoted);
+    try std.testing.expectEqual(probe.after + 6 * size, probe.peak);
+    const reserveFor = struct {
+        fn f(c: *Context, ws: u64) u64 {
+            return weight_pin.reserve(c, weight_pin.expectedWorkingSet(.{ .bytes = ws, .scratch_cap = 0 }, 0), weight_pin.pinMargin(c, size));
+        }
+    }.f;
+    const after = try Forward.run(ctx, &ps, reserveFor(ctx, probe.after));
+    const peak = try Forward.run(ctx, &ps, reserveFor(ctx, probe.peak));
+    errdefer std.debug.print("demoted: after-step arm {d}, peak arm {d}; working set {d} MiB after, {d} MiB peak\n", .{ after.demoted, peak.demoted, probe.after >> 20, probe.peak >> 20 });
+    try std.testing.expect(after.demoted > 0);
+    try std.testing.expectEqual(@as(u64, 0), peak.demoted);
+    try std.testing.expectEqual(probe.peak, peak.peak);
 }
 
 // Gated on a Vulkan device: an op fetches its weights, then may grow a scratch before it

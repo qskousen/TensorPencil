@@ -4889,24 +4889,30 @@ pub fn supportsPromptWeights(fam: Family) bool {
     };
 }
 
+/// The attention scores scratch a forward may take with no budget, on either backend
+/// (`cuda.Backend.attn_scratch_budget`'s default, `attn_gpu.s_bytes_cap`).
+const unbudgeted_scratch_cap: u64 = cuda.backend.default_attn_scratch_budget;
+
+comptime {
+    std.debug.assert(attn_gpu.s_bytes_cap == unbudgeted_scratch_cap);
+}
+
 /// Margin the pin keeps free past the working set where the card rather than a budget
 /// binds (`weight_pin.pinMargin`): the per-step allocations the shape does not fix (a
 /// preview decode, library workspaces).
 const reserve_margin: u64 = 512 << 20;
 
-/// The device bytes a render needs resident, in the arbiter's terms. The scratch
-/// term is the larger of the pin reserve and the measured working set plus a
-/// margin: the activations live in the room the reserve keeps free, so only what
-/// does not fit there costs extra.
-pub fn residencyNeedFrom(dit_payload: u64, vae_payload: u64, reserve: u64, working_set: u64) vram.Bytes {
-    return .{ .weights = dit_payload + vae_payload, .scratch = @max(reserve, working_set +| reserve_margin) };
+/// The device bytes a render needs resident, in the arbiter's terms: the denoiser and
+/// decoder payloads, and the working set `weight_pin.plannedWorkingSet` plans from the
+/// `measured` one and the backend's unbudgeted attention scratch cap, plus a margin.
+pub fn residencyNeedFrom(dit_payload: u64, vae_payload: u64, measured: ?weight_pin.Measured, unbudgeted_cap: u64) vram.Bytes {
+    return .{ .weights = dit_payload + vae_payload, .scratch = weight_pin.plannedWorkingSet(measured, unbudgeted_cap) + reserve_margin };
 }
 
 /// `Session.residencyNeed` for a pipeline that is not loaded: the same formula over
-/// the files' headers, with the reserve a fresh CUDA backend keeps and no working
-/// set yet. A bundled checkpoint counts its encoder too, since a header cannot say
-/// which tensors stay resident; that errs toward evicting more of the peer, which
-/// one render corrects when it measures.
+/// the files' headers, with no working set measured yet. A bundled checkpoint counts
+/// its encoder too, since a header cannot say which tensors stay resident; that errs
+/// toward evicting more of the peer, which one render corrects when it measures.
 pub fn coldResidencyNeed(gpa: std.mem.Allocator, io: std.Io, dit_path: []const u8, vae_path: []const u8) !vram.Bytes {
     var dit = try Container.openHeader(gpa, io, dit_path);
     defer dit.deinit();
@@ -4917,7 +4923,7 @@ pub fn coldResidencyNeed(gpa: std.mem.Allocator, io: std.Io, dit_path: []const u
         defer v.deinit();
         vae_payload = v.payloadLen();
     }
-    return residencyNeedFrom(dit_payload, vae_payload, cuda.backend.default_attn_scratch_budget + reserve_margin, 0);
+    return residencyNeedFrom(dit_payload, vae_payload, null, unbudgeted_scratch_cap);
 }
 
 /// The denoiser's tensor bytes in `st`: those under the first of the family's
@@ -4987,14 +4993,32 @@ fn sidePayloadLen(m: anytype, comptime field: []const u8) usize {
     };
 }
 
-test "residencyNeedFrom: the reserve covers a small working set, a large one adds its excess" {
-    const r: u64 = 2560 << 20;
-    const small = residencyNeedFrom(4008 << 20, 644 << 20, r, 1700 << 20);
-    try std.testing.expectEqual(@as(u64, 4652 << 20), small.weights);
-    try std.testing.expectEqual(r, small.scratch);
-    const big = residencyNeedFrom(4008 << 20, 644 << 20, r, 4596 << 20);
+test "residencyNeedFrom plans the unbudgeted scratch cap until a larger working set is measured" {
+    const cap: u64 = 2 << 30;
+    const unmeasured = residencyNeedFrom(4008 << 20, 644 << 20, null, cap);
+    try std.testing.expectEqual(@as(u64, 4652 << 20), unmeasured.weights);
+    try std.testing.expectEqual(cap + reserve_margin, unmeasured.scratch);
+    const small = residencyNeedFrom(4008 << 20, 644 << 20, .{ .bytes = 1700 << 20, .scratch_cap = cap }, cap);
+    try std.testing.expectEqual(cap + reserve_margin, small.scratch);
+    const big = residencyNeedFrom(4008 << 20, 644 << 20, .{ .bytes = 4596 << 20, .scratch_cap = cap }, cap);
     try std.testing.expectEqual(@as(u64, (4596 + 512) << 20), big.scratch);
     try std.testing.expectEqual(@as(u64, (4652 + 4596 + 512) << 20), big.total());
+}
+
+test "the need does not ratchet down as each image's budget shrinks the scratch it measures under" {
+    // A contended card grants each image half its need, the budget's scratch cap is a
+    // quarter of the grant, and the working set measured under it is mostly that cap.
+    const weights: u64 = 2 << 30;
+    const acts: u64 = 256 << 20;
+    const cap = unbudgeted_scratch_cap;
+    var need = residencyNeedFrom(weights, 0, null, cap).total();
+    for (0..4) |_| {
+        const scratch = weight_pin.scratchCap(cap, need / 2);
+        const next = residencyNeedFrom(weights, 0, .{ .bytes = acts + scratch, .scratch_cap = scratch }, cap).total();
+        errdefer std.debug.print("need {d} MiB -> {d} MiB under a {d} MiB scratch cap\n", .{ need >> 20, next >> 20, scratch >> 20 });
+        try std.testing.expect(next >= need);
+        need = next;
+    }
 }
 
 test "the arm reserves the measured working set, and plans pins in what the budget has left after its own" {
@@ -5054,7 +5078,7 @@ test "coldResidencyNeed reads payloads from the headers and keeps a fresh backen
     defer for (paths) |q| std.testing.allocator.free(q);
     const need = try coldResidencyNeed(std.testing.allocator, io, paths[0], paths[1]);
     try std.testing.expectEqual(@as(u64, 16), need.weights);
-    try std.testing.expectEqual(cuda.backend.default_attn_scratch_budget + reserve_margin, need.scratch);
+    try std.testing.expectEqual(unbudgeted_scratch_cap + reserve_margin, need.scratch);
     // No decoder file: the primary's payload alone.
     const alone = try coldResidencyNeed(std.testing.allocator, io, paths[0], "");
     try std.testing.expectEqual(@as(u64, 4), alone.weights);
@@ -5067,17 +5091,15 @@ pub const Session = struct {
     dials: std.EnumArray(precision.Component, precision.State) = .initFill(.{}),
     /// What the last `error.NonFiniteActivation` was about.
     last_failure: ?precision.Failure = null,
-    /// The per-image working set MEASURED at the peak of the last render's
-    /// sampling, and the image size it was measured at (`wsKey`): device bytes
-    /// beyond the weight cache, which the shape fixes and no budget bounds. The
-    /// decode is left out on purpose, it sizes itself to whatever is free, so a
-    /// measurement of it would only say what was free. Atomics because the
-    /// VRAM arbiter reads them from other threads (`residencyNeed`).
+    /// The working set the last render's sampling reached, the high-water of device
+    /// bytes outside the weight cache (`weight_pin.noteWorkingSet`), and the image size
+    /// it was measured at (`wsKey`). The decode is left out on purpose, it sizes itself
+    /// to whatever is free, so a measurement of it would only say what was free. `ws`
+    /// packs the bytes and the attention scratch cap they ran under, in MiB, so a
+    /// reader on another thread (`residencyNeed`) never pairs one render's bytes with
+    /// another's cap.
     ws_key: std.atomic.Value(u64) = .init(0),
-    ws_bytes: std.atomic.Value(u64) = .init(0),
-    /// The attention scratch cap `ws_bytes` was measured under. Only the render
-    /// thread reads it.
-    ws_scratch_cap: u64 = 0,
+    ws: std.atomic.Value(u64) = .init(0),
     /// Weight bytes re-uploaded during the last sampling step after the first,
     /// what streaming costs each step. 0 before step 2 and on Vulkan, which keeps
     /// no upload count.
@@ -5846,13 +5868,6 @@ pub const Session = struct {
         };
     }
 
-    /// The scratch `residencyNeed` plans a render for before its working set is
-    /// measured, and its floor after. The pin itself reserves `armReserve`.
-    fn plannedReserve(self: *const Session) u64 {
-        if (self.cu_be) |b| return b.attn_scratch_budget + reserve_margin;
-        return reserve_margin;
-    }
-
     /// Free VRAM the pin leaves beside the denoiser before its first forward
     /// (`weight_pin.reserve`): the working set `measured` at this size, or with none,
     /// the attention scratch cap that applies under the budget. Before any image
@@ -5863,8 +5878,12 @@ pub const Session = struct {
 
     /// The attention scores scratch a forward may hold on `b` under its budget.
     fn attnScratchCap(b: anytype) u64 {
-        const base: u64 = if (@TypeOf(b) == *cuda.Backend) b.attn_scratch_budget else attn_gpu.s_bytes_cap;
-        return weight_pin.scratchCap(base, b.budget_override);
+        return weight_pin.scratchCap(baseScratchCap(b), b.budget_override);
+    }
+
+    /// The attention scores scratch a forward may hold on `b` with no budget.
+    fn baseScratchCap(b: anytype) u64 {
+        return if (@TypeOf(b) == *cuda.Backend) b.attn_scratch_budget else attn_gpu.s_bytes_cap;
     }
 
     /// The working set the last render at `width` x `height` measured, with the
@@ -5872,17 +5891,23 @@ pub const Session = struct {
     fn measuredWorkingSet(self: *const Session, width: usize, height: usize) ?weight_pin.Measured {
         const key = wsKey(width, height);
         if (key == 0 or self.ws_key.load(.acquire) != key) return null;
-        return .{ .bytes = self.ws_bytes.load(.acquire), .scratch_cap = self.ws_scratch_cap };
+        const ws = self.ws.load(.acquire);
+        return .{ .bytes = (ws >> 32) << 20, .scratch_cap = (ws & 0xffff_ffff) << 20 };
     }
 
     /// What this pipeline needs resident to render a `width` x `height` image
     /// without streaming, itemized. Weights are the denoiser and decoder payloads
-    /// (the encoder is transient by design and stays out); scratch is the pin
-    /// reserve or, once measured at this size, the working set plus a margin.
-    /// Readable from any thread.
+    /// (the encoder is transient by design and stays out); scratch is the working
+    /// set `residencyNeedFrom` plans, the same rule before a measurement on either
+    /// backend. Readable from any thread.
     pub fn residencyNeed(self: *const Session, width: usize, height: usize) vram.Bytes {
-        const ws = if (self.ws_key.load(.acquire) == wsKey(width, height)) self.ws_bytes.load(.acquire) else 0;
-        return residencyNeedFrom(self.denoiserPayloadLen(), self.decoderPayloadLen(), self.plannedReserve(), ws);
+        return residencyNeedFrom(self.denoiserPayloadLen(), self.decoderPayloadLen(), self.measuredWorkingSet(width, height), self.unbudgetedScratchCap());
+    }
+
+    fn unbudgetedScratchCap(self: *const Session) u64 {
+        return switch (self.pinCache() orelse return unbudgeted_scratch_cap) {
+            inline else => |b| baseScratchCap(b),
+        };
     }
 
     /// What it holds, in `residencyNeed`'s terms: the weights it keeps (pinned)
@@ -5928,17 +5953,49 @@ pub const Session = struct {
         return 0;
     }
 
-    /// Device bytes beyond the weight cache right now.
-    fn liveWorkingSet(self: *const Session) u64 {
-        return self.deviceUsed() -| self.cachedWeightBytes();
+    const ScratchMark = union(enum) {
+        cuda: cuda.Backend.ScratchMark,
+        vulkan: gpu_mod.Context.ScratchMark,
+    };
+
+    fn scratchMark(self: *const Session) ?ScratchMark {
+        return switch (self.pinCache() orelse return null) {
+            .cuda => |b| .{ .cuda = b.scratchMark() },
+            .vulkan => |c| .{ .vulkan = c.scratchMark() },
+        };
+    }
+
+    /// Free the backend scratch that grew since `mark`; the next forward regrows what it needs.
+    fn releaseScratchGrown(self: *Session, mark: ?ScratchMark) void {
+        const m = mark orelse return;
+        switch (self.pinCache().?) {
+            .cuda => |b| b.releaseScratchGrown(m.cuda),
+            .vulkan => |c| c.releaseScratchGrown(m.vulkan),
+        }
+    }
+
+    /// The most device bytes held outside the weight cache since `resetWorkingSetPeak`.
+    fn workingSetPeak(self: *const Session) u64 {
+        return switch (self.pinCache() orelse return 0) {
+            inline else => |b| b.workingSetPeak(),
+        };
+    }
+
+    /// Start measuring a forward's working set from what is held now.
+    fn resetWorkingSetPeak(self: *Session) void {
+        switch (self.pinCache() orelse return) {
+            inline else => |b| b.resetWorkingSetPeak(),
+        }
     }
 
     fn recordWorkingSet(self: *Session, width: usize, height: usize, bytes: u64) void {
-        switch (self.pinCache() orelse return) {
-            inline else => |b| self.ws_scratch_cap = attnScratchCap(b),
-        }
+        const cap = switch (self.pinCache() orelse return) {
+            inline else => |b| attnScratchCap(b),
+        };
+        // Bytes rounded up and the cap down: both err toward planning more.
+        const mib: u64 = 1 << 20;
+        self.ws.store(((bytes +| (mib - 1)) / mib) << 32 | (cap / mib), .release);
         // Key last: a reader that sees the new key sees the bytes it belongs to.
-        self.ws_bytes.store(bytes, .release);
         self.ws_key.store(wsKey(width, height), .release);
     }
 
@@ -9357,6 +9414,7 @@ pub const Session = struct {
             // as the clip lengthens and a long one streams instead of failing on a pin
             // that eviction cannot undo.
             self.armDenoiserResidency(null, 0, 0);
+            self.resetWorkingSetPeak();
             if (cont) |c| {
                 den.video_mask = c.video_mask;
                 den.audio_mask = c.audio_mask;
@@ -9391,7 +9449,7 @@ pub const Session = struct {
                     return err;
                 };
                 try self.checkFinite(.denoiser, v, i);
-                if (i == 1) self.replanDenoiserPin(self.liveWorkingSet());
+                if (i == 1) self.replanDenoiserPin(self.workingSetPeak());
                 // Euler for flow matching: the trajectory derivative IS the velocity.
                 const dt = sigmas[i + 1] - sigmas[i];
                 for (x, v) |*xi, vi| xi.* += dt * vi;
@@ -11330,6 +11388,10 @@ pub const Session = struct {
     ) !Image {
         const gpa = self.gpa;
         const io = self.io;
+        // The decode grows the backend's shared scratch to its own size. Held, it sits
+        // under the next image's sampling, outside the working set that image measured.
+        const mark = self.scratchMark();
+        defer self.releaseScratchGrown(mark);
 
         // Not built yet: H3 decodes through TWO VAEs, a ViT3D
         // video one and a BigVGAN audio one, and returns a `Clip` rather than an
@@ -11863,6 +11925,9 @@ pub const Session = struct {
         // Before the render moves anything: the figure the arbiter sized the
         // peer's eviction by, compared against the measurement at the sampling peak.
         const need = self.residencyNeed(opts.width, opts.height);
+        std.log.info("[diff-vram] need weights={d}MB scratch={d}MB ({s})", .{
+            need.weights >> 20, need.scratch >> 20, if (self.measuredWorkingSet(opts.width, opts.height) != null) "measured" else "unmeasured",
+        });
         if (self.family().latentMustBeEven() and (opts.width % 16 != 0 or opts.height % 16 != 0)) {
             return error.SizeNotMultipleOf16;
         }
@@ -12054,8 +12119,8 @@ pub const Session = struct {
             // front regardless of the CURRENT method, so a mid-run switch to any
             // method takes effect on the next step with no reload.
             const preview_active = opts.on_step != null and (opts.preview or opts.preview_live != null);
-            // Peak of the per-image working set over the steps (see `ws_bytes`).
-            var ws_peak: u64 = 0;
+            // The working set is the high-water over the steps (see `ws`).
+            self.resetWorkingSetPeak();
             self.step_upload.store(0, .release);
 
             // Scratch for the per-step latent2rgb preview (latent resolution RGB8).
@@ -12165,15 +12230,14 @@ pub const Session = struct {
                 // which step, which is the difference between a denoiser bug and a
                 // sampler one.
                 traceStep(i, v, x);
-                ws_peak = @max(ws_peak, self.liveWorkingSet());
                 // Step 1 uploads everything once; from step 2 an upload is a re-upload.
                 if (i >= 1) self.step_upload.store(self.weightUploads() - uploads_before, .release);
-                if (self.budgetBound()) std.log.info("[diff-vram] step {d}: {d}MB uploaded, {d} pins demoted", .{
-                    i + 1, (self.weightUploads() - uploads_before) >> 20, self.pinDemotions() - demotions_before,
+                if (self.budgetBound()) std.log.info("[diff-vram] step {d}: {d}MB uploaded, {d} pins demoted, working set peak {d}MB", .{
+                    i + 1, (self.weightUploads() - uploads_before) >> 20, self.pinDemotions() - demotions_before, self.workingSetPeak() >> 20,
                 });
                 if (i == 1) {
-                    self.topUpDenoiserResidency(opts.reclaim, ws_peak);
-                    self.replanDenoiserPin(ws_peak);
+                    self.topUpDenoiserResidency(opts.reclaim, self.workingSetPeak());
+                    self.replanDenoiserPin(self.workingSetPeak());
                 }
                 if (opts.on_step) |p| {
                     // Live-preview decode allocations (taew weights + scratch) are
@@ -12231,7 +12295,7 @@ pub const Session = struct {
                     p.step(p.ctx, i + 1, nsteps, pv);
                 }
             }
-            self.recordWorkingSet(opts.width, opts.height, ws_peak);
+            self.recordWorkingSet(opts.width, opts.height, self.workingSetPeak());
             const sampling_s = @as(f64, @floatFromInt(std.Io.Clock.real.now(io).nanoseconds - sampling_start.nanoseconds)) / 1e9;
             try note(progress, "sampling {d} steps in {d:.1}s ({d:.2}s/step)\n", .{ nsteps, sampling_s, sampling_s / @as(f64, @floatFromInt(nsteps)) });
             // Peak-of-sampling attribution (the per-image session/workspace is

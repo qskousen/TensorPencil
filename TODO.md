@@ -212,14 +212,16 @@
 - diffusion: a cfg step runs its cond and uncond forwards separately, so each streamed weight
   re-uploads twice per step (SDXL 1024 at 5 GiB on Vulkan: 2 x 1.06 GB). Batching the two
   forwards, or running both per weight, would halve streaming
-- diffusion: `ws_bytes` is the working set after a step, not the peak inside it, so a second
-  image still demotes 16-20 pins on step 0 (no measured step cost) and `residencyNeed`, which
-  reads the same value, under-plans by the same gap. Record a non-weight high-water on both
-  caches instead. The H3 clip loop arms with the estimate and its `replanDenoiserPin` is
-  unmeasured (needs more than an 18G cap)
-- vram: `residencyNeed`'s unmeasured scratch floor (`plannedReserve`) is 512 MB on Vulkan but
-  2.5 GB on CUDA, so tp-gui under-plans a first Vulkan image. A need that tracks the
-  budget-derived attention cap can ratchet down image by image; unify with care
+- diffusion: `residencyNeed` normalizes the working set to the unbudgeted attention scratch cap
+  (`weight_pin.plannedWorkingSet`), assuming the measured scratch filled the budget's cap, so
+  under budgets below 8 GiB it over-plans by up to that gap (SDXL 1024 Vulkan at 4 GiB plans
+  2819 MB scratch against 1282 + 512 measured). Note the bytes each cap site actually cut
+  (CUDA opAttnTCBatched and the rect path, dit_gpu, attn_gpu, minimax_h3_vae_gpu) and add
+  back only those
+- diffusion: the H3 clip loop's arm, high-water reset and `replanDenoiserPin` are unmeasured
+  (need more than an 18G cap)
+- tp-gui: a first Vulkan diffusion image now plans 2560 MB of scratch (was 512), so it asks a
+  resident LLM peer for ~0.8-2 GB more; check the handover with an LLM loaded
 - gui: the VRAM meter's DiT segment is `memTagUsed(.dit)` (pins plus the streaming window
   and deferred frees), so under a squeeze it still moves ~0.7 GB within each step. Draw
   `pinnedWeightBytes` solid and the rest as a "streaming" band
