@@ -55,7 +55,6 @@ pub fn text(d: anytype, cpu: *const siglip.TextModel, io: std.Io, gpa: std.mem.A
     }
 
     const g: Geom = .{ .w = w, .inter = 4 * w, .heads = cfg.n_heads, .hd = cfg.head_dim, .eps = cfg.ln_eps };
-    defer d.done();
     var s = try Scratch(@TypeOf(d)).init(d, gpa, items, n, g, w);
     defer s.deinit(d);
     try d.upload(s.x, x_host);
@@ -114,7 +113,6 @@ pub fn visual(d: anytype, cpu: *const siglip.VisualModel, io: std.Io, gpa: std.m
     for (0..items) |i| @memcpy(pos[i * np * w ..][0 .. np * w], cpu.pos_emb);
 
     const g: Geom = .{ .w = w, .inter = cfg.mlp_dim, .heads = cfg.n_heads, .hd = cfg.head_dim, .eps = cfg.ln_eps };
-    defer d.done();
     var s = try Scratch(@TypeOf(d)).init(d, gpa, items, np, g, @max(w, pin));
     defer s.deinit(d);
     try d.beginBatch();

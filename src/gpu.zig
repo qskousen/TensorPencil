@@ -15,6 +15,8 @@ pub const Context = context.Context;
 /// emitted PTX). Breaks the Vulkan structural ceilings for the int8 GEMM path.
 pub const cuda = @import("gpu/cuda.zig");
 
+pub const Held = @import("gpu/held.zig").Held;
+
 // A file's tests run only if something here references it: one reached only through
 // a call from another test drops out whenever `-Dtest-filter` skips that caller.
 test {

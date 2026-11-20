@@ -2,7 +2,8 @@
 //! demand, transfers, and the handful of ops an encoder block needs, each taking its
 //! dimensions explicitly. Linears run in each weight's storage dtype through
 //! `lin_gpu.towerLinear`, over the CPU model's own weights (the device cache keys on the
-//! host pointer, so nothing is dequantized or copied).
+//! host pointer, so nothing is dequantized or copied). The context scratch a forward
+//! grows stays until the caller releases it (`tp.embed`'s encoders do at close).
 
 const std = @import("std");
 const tower = @import("tower.zig");
@@ -61,8 +62,6 @@ pub const Dev = struct {
         if (d.ctx.batching) d.ctx.abortBatch();
     }
 
-    pub fn done(_: Dev) void {}
-
     pub fn linear(d: Dev, y: Buf, x: Buf, m: usize, w: Weight, bias: ?[]const f32) !void {
         try lin_gpu.towerLinear(d.tl, y, x, m, w, bias);
     }
@@ -117,7 +116,12 @@ pub const Dev = struct {
     }
 
     pub fn rmsNorm(d: Dev, x: Buf, y: Buf, w: []const f32, rows: usize, dim: usize, eps: f32) !void {
-        try d.ctx.opElt(.rmsnorm, x, y, try small(d.ctx, w), null, .{ .u0 = @intCast(rows), .u1 = @intCast(dim), .f0 = eps }, rows, 1, 1);
+        try d.rmsNormBy(x, y, try small(d.ctx, w), rows, dim, eps);
+    }
+
+    /// `rmsNorm` by a scale already on the device, the first `dim` floats of `w`.
+    pub fn rmsNormBy(d: Dev, x: Buf, y: Buf, w: Buf, rows: usize, dim: usize, eps: f32) !void {
+        try d.ctx.opElt(.rmsnorm, x, y, w, null, .{ .u0 = @intCast(rows), .u1 = @intCast(dim), .f0 = eps }, rows, 1, 1);
     }
 
     pub fn gelu(d: Dev, x: Buf, n: usize) !void {

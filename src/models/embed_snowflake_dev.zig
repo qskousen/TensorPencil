@@ -39,7 +39,6 @@ pub fn embed(d: anytype, cpu: *const es.Model, gpa: std.mem.Allocator, ids_list:
     }
     ops.norm.layerNorm(x_host, x_host, cpu.emb_ln_w, cpu.emb_ln_b, cfg.ln_eps);
 
-    defer d.done();
     var freqs = blk: {
         const t = try tower.ropeTable(gpa, rg.longest, hd, cfg.rope_theta);
         defer gpa.free(t);

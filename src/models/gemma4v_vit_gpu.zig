@@ -28,8 +28,8 @@ pub fn encode(vit: *const Vit, ctx: *gpu.Context, io: std.Io, gpa: std.mem.Alloc
     return encodeResident(vit, ctx, io, gpa, rgb, width, height);
 }
 
-/// `encode` leaving the weights cached on the device, for a caller that encodes many
-/// images (an embedding index). The cache keys on `vit`'s host pointers, so `vit`
+/// `encode` leaving the weights cached on the device and the context scratch it grew,
+/// for a caller that encodes many images (an embedding index) and releases both. The cache keys on `vit`'s host pointers, so `vit`
 /// must outlive it or be evicted (`tower_gpu.evictModel`) before it is freed.
 pub fn encodeResident(vit: *const Vit, ctx: *gpu.Context, io: std.Io, gpa: std.mem.Allocator, rgb: []const u8, width: usize, height: usize) !Vit.Encoded {
     var d: Dev = .{ .ctx = ctx, .cfg = vit.cfg, .tl = try lin_gpu.Lin.init(gpa, ctx, lin_gpu.tower_max_out, 0, 0) };

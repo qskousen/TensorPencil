@@ -6,6 +6,8 @@
 //!
 //! No weight scope: the converted GEMM weights stay RESIDENT across calls (they borrow
 //! the mmap-stable CPU model), where a scope would re-upload a whole model per call.
+//! The backend scratch a forward grows stays too, until the caller releases it
+//! (`tp.embed`'s encoders do at close): freeing it per call cost ~10% on Vulkan.
 
 const std = @import("std");
 const tower = @import("tower.zig");
@@ -59,11 +61,6 @@ pub const Dev = struct {
         if (d.be.batching()) d.be.abortBatch();
     }
 
-    pub fn done(d: Dev) void {
-        d.be.freeAttnScratch();
-        d.be.freeConvScratch();
-    }
-
     pub fn linear(d: Dev, y: Buf, x: Buf, m: usize, w: Weight, bias: ?[]const f32) !void {
         try lin_cuda.towerLinear(d.be, y, x, m, w, bias, null);
     }
@@ -105,7 +102,12 @@ pub const Dev = struct {
 
     pub fn rmsNorm(d: Dev, x: Buf, y: Buf, w: []const f32, rows: usize, dim: usize, eps: f32) !void {
         const wb: Buf = .{ .buf = try d.be.smallBuffer(std.mem.sliceAsBytes(w)), .mem = .null_handle, .size = w.len * 4 };
-        try d.be.qkNorm(x, y, wb, rows, dim, eps);
+        try d.rmsNormBy(x, y, wb, rows, dim, eps);
+    }
+
+    /// `rmsNorm` by a scale already on the device, the first `dim` floats of `w`.
+    pub fn rmsNormBy(d: Dev, x: Buf, y: Buf, w: Buf, rows: usize, dim: usize, eps: f32) !void {
+        try d.be.qkNorm(x, y, w, rows, dim, eps);
     }
 
     pub fn gelu(d: Dev, x: Buf, n: usize) !void {

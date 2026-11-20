@@ -3859,7 +3859,15 @@ fn sdCudaTest(gpa: std.mem.Allocator, io: Io, stdout: *Io.Writer, ckpt: []const 
                 cache_dev = null;
                 var dev_run = run;
                 dev_run.empty_cache = &cache_dev;
+                // The tower's weights stay resident by design, so both sides of the held
+                // check are taken with none cached.
+                be.evictWeights();
+                const before = Held.ofCuda(be);
                 try clip_text_cuda.encodePrompt(&enc, be, io, ta, got, &p, dev_run, act);
+                be.evictWeights();
+                var held_bad = false;
+                try before.report(Held.ofCuda(be), stdout, if (libs) "cuda" else "zig-cuda", &held_bad);
+                if (held_bad) failures += 1;
 
                 var name_buf: [96]u8 = undefined;
                 const name = try std.mem.print(&name_buf, "clip_text_cuda {s} {t} {t} (2 chunks, weighted)", .{ tw.name, act, mode });
@@ -8467,27 +8475,7 @@ fn vitReport(out: *Io.Writer, name: []const u8, ref: []const f32, got: []const f
     if (!(min_cos > floor)) fail.* = true;
 }
 
-/// What a tower encode must leave as it found: every device byte outside the scratch
-/// buffers, exactly, and no scratch grown. Scratch is apart because one that grew is
-/// freed whole, so the total alone can hide a held buffer behind a freed one.
-const Held = struct {
-    used: u64,
-    scratch: u64,
-
-    fn ofVk(ctx: *const TensorPencil.gpu.Context) Held {
-        return .{ .used = ctx.device_used, .scratch = ctx.scratchBytes() };
-    }
-
-    fn ofCuda(be: *TensorPencil.gpu.cuda.Backend) Held {
-        return .{ .used = be.deviceUsed(), .scratch = be.scratchBytes() };
-    }
-
-    fn report(before: Held, now: Held, out: *Io.Writer, name: []const u8, bad: *bool) !void {
-        const held = @as(i64, @intCast(now.used - now.scratch)) - @as(i64, @intCast(before.used - before.scratch));
-        try out.print("{s:<9} held after encode {d} B, scratch {d} -> {d} B\n", .{ name, held, before.scratch, now.scratch });
-        if (held != 0 or now.scratch > before.scratch) bad.* = true;
-    }
-};
+const Held = TensorPencil.gpu.Held;
 
 /// The Qwen3.5/3.6 tower on every GPU arm against the CPU one, at a non-square size so
 /// the rope's row and column axes differ.

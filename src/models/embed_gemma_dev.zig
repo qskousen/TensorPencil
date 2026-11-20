@@ -42,7 +42,6 @@ pub fn embed(d: anytype, cpu: *const eg.Model, io: std.Io, gpa: std.mem.Allocato
     const scale = cfg.embedScale();
     for (x_host) |*v| v.* *= scale;
 
-    defer d.done();
     const Buf = @TypeOf(d).Buffer;
     var tables: [2]Buf = undefined;
     var n_tables: usize = 0;

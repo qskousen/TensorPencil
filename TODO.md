@@ -523,10 +523,13 @@
     three axes of ten values each is 1000 renders.
   - Persist a grid (its definition plus references to its images) so it can be
     reopened and extended later.
-- `tower_cuda.Dev.done` (the embed_* encoders) and `clip_text_cuda` teardown still call
-  `freeAttnScratch`/`freeConvScratch` unconditionally, freeing scratch a resident model sized
-  before them, and those encoders have no held check: bracket them with `scratchMark` /
-  `releaseScratchGrown` and add `main.zig` `Held` to their device commands
+- a `tp.embed` encoder's close frees the scratch every model on its backend grew while it
+  was open (one mark per encoder lifetime; freeing per forward cost 5-17% on Vulkan). Before a
+  backend hosts a CUDA-graph-capturing model beside an embed encoder, give it per-owner
+  scratch accounting, or that close frees scratch the graph reads
+- static or backend-owned host buffers handed to `smallBuffer`/`cachedWeight` outlive every
+  model eviction (the zero-bias table and gemma2's static ones were two): grep the device
+  forwards for `smallBuffer` of a `const` array or backend field and give each a held check
 - cuBLASLt 16-bit-D GEMMs WITHOUT a bias that per-shape timing cannot recover: f16
   64x3072x12288 1.3x, 512x1280x5120 1.08x, bf16 m=154/256 k 3-4k 1.11-1.27x
   (`lt16-bench --zero-bias` still runs the epilogue, so time an unbiased GEMM directly). With

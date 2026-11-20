@@ -20,10 +20,9 @@ const hidden = eg2.hidden;
 const ple_dim = eg2.ple_dim;
 const eps = eg2.rms_eps;
 
-// The weightless V norm, one per head width: the device norm-weight cache keys on
-// the host pointer, so the two widths must not share one.
-const ones_local: [eg2.local.head_dim]f32 = @splat(1.0);
-const ones_global: [eg2.global.head_dim]f32 = @splat(1.0);
+// The weightless V norm's scale, uploaded per forward (`rmsNormBy`): cached by its
+// host address it would stay on the device after the model is evicted.
+const ones: [@max(eg2.local.head_dim, eg2.global.head_dim)]f32 = @splat(1.0);
 
 /// `ids_list[i]` (framed `<bos> ... <eos>`) -> `outs[i]` [embed_dim].
 pub fn embed(d: anytype, cpu: *const eg2.Model, io: std.Io, gpa: std.mem.Allocator, ids_list: []const []const u32, outs: [][]f32) !void {
@@ -69,9 +68,8 @@ pub fn encodeRows(d: anytype, cpu: *const eg2.Model, gpa: std.mem.Allocator, x: 
     const rows = rg.total;
     std.debug.assert(x.len == rows * hidden);
 
-    defer d.done();
     const Buf = @TypeOf(d).Buffer;
-    var tables: [2]Buf = undefined;
+    var tables: [3]Buf = undefined;
     var n_tables: usize = 0;
     defer for (tables[0..n_tables]) |*b| d.release(b);
     for ([2]eg2.Geometry{ eg2.local, eg2.global }) |g| {
@@ -80,6 +78,9 @@ pub fn encodeRows(d: anytype, cpu: *const eg2.Model, gpa: std.mem.Allocator, x: 
         tables[n_tables] = try d.table(f32, t);
         n_tables += 1;
     }
+    tables[n_tables] = try d.table(f32, &ones);
+    n_tables += 1;
+    const v_scale = tables[2];
     const nsplit = tower.attnSplit(rows, eg2.n_heads, rg.longest);
     const partials = rows * eg2.n_heads * nsplit * (eg2.global.head_dim + 2);
     var scratch = try d.alloc(partials + 4 * rows);
@@ -121,7 +122,7 @@ pub fn encodeRows(d: anytype, cpu: *const eg2.Model, gpa: std.mem.Allocator, x: 
         try d.linear(v, normed, rows, l.v, null);
         try d.rmsNorm(q, q, l.q_norm, rows * eg2.n_heads, hd, eps);
         try d.rmsNorm(k, k, l.k_norm, rows * g.n_kv, hd, eps);
-        try d.rmsNorm(v, v, if (eg2.isGlobal(li)) &ones_global else &ones_local, rows * g.n_kv, hd, eps);
+        try d.rmsNormBy(v, v, v_scale, rows * g.n_kv, hd, eps);
         for (0..rg.items()) |i| {
             try d.rope(q, freqs, rg.off[i], rg.len(i), eg2.n_heads, qd, half, rg.longest * half);
             try d.rope(k, freqs, rg.off[i], rg.len(i), g.n_kv, kvd, half, rg.longest * half);

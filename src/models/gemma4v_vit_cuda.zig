@@ -5,6 +5,7 @@
 //! f16 GEMM regime, which compounds through the 27 blocks (see the test).
 
 const std = @import("std");
+const tower_cuda = @import("tower_cuda.zig");
 const lin_cuda = @import("lin_cuda.zig");
 const gemma4v_vit = @import("gemma4v_vit.zig");
 const gemma4v_vit_dev = @import("gemma4v_vit_dev.zig");
@@ -27,17 +28,15 @@ fn nbuf(be: *Backend, weights: []const f32) !Buf {
 /// Encode interleaved RGB pixels to Gemma 4 image-token embeddings on CUDA.
 /// Same contract as gemma4v_vit.Vit.encode.
 pub fn encode(vit: *const Vit, be: *Backend, io: std.Io, gpa: std.mem.Allocator, rgb: []const u8, width: usize, height: usize) !Vit.Encoded {
-    be.weightScopeBegin();
-    defer be.weightScopeEnd();
+    const scope = tower_cuda.Scope.begin(be);
+    defer scope.end(be);
     return encodeResident(vit, be, io, gpa, rgb, width, height);
 }
 
-/// `encode` leaving the converted weights cached on the device, for a caller that
-/// encodes many images (an embedding index). The weights borrow `vit`, which must
-/// outlive them.
+/// `encode` leaving the converted weights cached on the device and the scratch it grew,
+/// for a caller that encodes many images (an embedding index) and releases both. The
+/// weights borrow `vit`, which must outlive them.
 pub fn encodeResident(vit: *const Vit, be: *Backend, io: std.Io, gpa: std.mem.Allocator, rgb: []const u8, width: usize, height: usize) !Vit.Encoded {
-    const mark = be.scratchMark();
-    defer be.releaseScratchGrown(mark);
     var d: Dev = .{ .be = be, .cfg = vit.cfg };
     defer d.deinit();
     return gemma4v_vit_dev.encode(&d, vit, io, gpa, rgb, width, height);

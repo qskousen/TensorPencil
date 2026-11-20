@@ -49,6 +49,9 @@ pub fn encodePrompt(
 ) !void {
     // Taken for signature symmetry with the CPU form; nothing here reaches the host GEMM.
     _ = io;
+    // Only the scratch this encode grew is freed; a resident denoiser's stays.
+    const mark = be.scratchMark();
+    defer be.releaseScratchGrown(mark);
     var d: Dev = .{ .be = be, .enc = enc, .act = act };
     try clip_text_dev.encodePrompt(&d, enc, gpa, out, p, r);
 }
@@ -91,8 +94,6 @@ const Dev = struct {
     /// borrow the mmap-stable CPU model), where a scope would re-upload the whole tower
     /// every encode.
     pub fn teardown(d: *Dev) void {
-        d.be.freeAttnScratch();
-        d.be.freeConvScratch();
         inline for (@typeInfo(Bufs).@"struct".field_names) |name| d.be.tensorDestroy(&@field(d.b, name));
     }
 

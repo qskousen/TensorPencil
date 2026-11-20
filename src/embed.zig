@@ -56,6 +56,7 @@ pub const TextEncoder = struct {
     tok: Tokenizer,
     impl: TextImpl,
     backend: Backend,
+    scratch: ScratchMark,
 
     /// Load a text encoder from `dir` (must hold the model's safetensors +
     /// `tokenizer.json`). `io`/allocator lifetimes must outlive the encoder.
@@ -82,7 +83,7 @@ pub const TextEncoder = struct {
             .embeddinggemma2 => .{ .embeddinggemma2 = try models.embed_gemma2.Model.open(gpa, io, dir, .{ .vision = vision }) },
             .siglip2_text => .{ .siglip2_text = try models.embed_siglip.TextModel.open(gpa, io, dir) },
         };
-        return .{ .io = io, .tok = tok, .impl = impl, .backend = backend };
+        return .{ .io = io, .tok = tok, .impl = impl, .backend = backend, .scratch = .of(backend) };
     }
 
     pub fn deinit(self: *TextEncoder) void {
@@ -92,6 +93,7 @@ pub const TextEncoder = struct {
                 m.deinit();
             },
         }
+        self.scratch.release(self.backend);
         self.tok.deinit();
         self.* = undefined;
     }
@@ -223,15 +225,17 @@ pub const ImageEncoder = struct {
     io: std.Io,
     model: models.embed_siglip.VisualModel,
     backend: Backend,
+    scratch: ScratchMark,
 
     /// `dir` holds `open_clip_model.safetensors`. `backend` selects CPU/GPU.
     pub fn open(gpa: std.mem.Allocator, io: std.Io, dir: []const u8, backend: Backend) !ImageEncoder {
-        return .{ .io = io, .model = try models.embed_siglip.VisualModel.open(gpa, io, dir), .backend = backend };
+        return .{ .io = io, .model = try models.embed_siglip.VisualModel.open(gpa, io, dir), .backend = backend, .scratch = .of(backend) };
     }
 
     pub fn deinit(self: *ImageEncoder) void {
         evict(self.backend, &self.model);
         self.model.deinit();
+        self.scratch.release(self.backend);
         self.* = undefined;
     }
 
@@ -334,6 +338,32 @@ pub const MultimodalEncoder = struct {
             .cuda => |be| try models.embed_gemma2_cuda.ModelCuda.init(m).embedImageBatch(be, io, gpa, images, vecs),
         }
         return vecs;
+    }
+};
+
+/// The backend scratch sizes when an encoder opened. Its forwards keep what they grow
+/// (freeing it per call cost ~10% on Vulkan) and its close frees what grew since, which
+/// includes anything another model on the same backend grew meanwhile; that model
+/// regrows it on its next call.
+const ScratchMark = union(enum) {
+    cpu,
+    vulkan: tp_gpu.Context.ScratchMark,
+    cuda: tp_gpu.cuda.Backend.ScratchMark,
+
+    fn of(backend: Backend) ScratchMark {
+        return switch (backend) {
+            .cpu => .cpu,
+            .vulkan => |ctx| .{ .vulkan = ctx.scratchMark() },
+            .cuda => |be| .{ .cuda = be.scratchMark() },
+        };
+    }
+
+    fn release(m: ScratchMark, backend: Backend) void {
+        switch (backend) {
+            .cpu => {},
+            .vulkan => |ctx| ctx.releaseScratchGrown(m.vulkan),
+            .cuda => |be| be.releaseScratchGrown(m.cuda),
+        }
     }
 };
 
@@ -586,4 +616,101 @@ test "embed façade: MultimodalEncoder CUDA matches CPU across reopen" {
     const be = tp_gpu.cuda.Backend.init(std.testing.allocator) catch return error.SkipZigTest;
     defer be.deinit();
     try testMultimodalDevice(.{ .cuda = be });
+}
+
+fn heldOf(backend: Backend) tp_gpu.Held {
+    return switch (backend) {
+        .cpu => unreachable,
+        .vulkan => |ctx| .ofVk(ctx),
+        .cuda => |be| .ofCuda(be),
+    };
+}
+
+fn freeVecs(gpa: std.mem.Allocator, vecs: [][]f32) void {
+    for (vecs) |v| gpa.free(v);
+    gpa.free(vecs);
+}
+
+// Every encoder opened, run on one item and on a batch, and closed: its weights and the
+// scratch its forwards grew go in `deinit`, so the device is left exactly as it was
+// found, beside whatever else is resident there.
+fn testLeavesNothing(backend: Backend) !void {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const texts = [_][]const u8{ "a red fox", "two cats asleep on a sofa in the afternoon sun" };
+    const text_dirs = [_]struct { TextModelKind, []const u8 }{
+        .{ .arctic_embed_m_v2, "../DiffKeep/Models/snowflake-arctic-embed-m-v2.0" },
+        .{ .embeddinggemma, models.embed_gemma.test_dir },
+        .{ .embeddinggemma2, models.embed_gemma2.test_dir },
+        .{ .siglip2_text, "../DiffKeep/Models/ViT-B-16-SigLIP2-timm" },
+    };
+    for (text_dirs) |td| {
+        const kind, const dir = td;
+        try test_gate.requireModelFile(io, dir);
+        errdefer std.debug.print("{t}\n", .{kind});
+        const before = heldOf(backend);
+        {
+            var enc = try TextEncoder.open(gpa, io, kind, dir, backend);
+            defer enc.deinit();
+            gpa.free(try enc.embedText(gpa, texts[0], .{}));
+            freeVecs(gpa, try enc.embedTextBatch(gpa, &texts, .{}));
+        }
+        try before.expectOk(heldOf(backend));
+    }
+
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    {
+        errdefer std.debug.print("siglip2 visual\n", .{});
+        const chw = try arena.allocator().alloc(f32, 3 * 224 * 224);
+        for (chw, 0..) |*v, i| v.* = @as(f32, @floatFromInt(i % 97)) / 48.0 - 1.0;
+        const before = heldOf(backend);
+        {
+            var enc = try ImageEncoder.open(gpa, io, "../DiffKeep/Models/ViT-B-16-SigLIP2-timm", backend);
+            defer enc.deinit();
+            gpa.free(try enc.embedImage(gpa, chw));
+            freeVecs(gpa, try enc.embedImageBatch(gpa, &.{ chw, chw }));
+        }
+        try before.expectOk(heldOf(backend));
+    }
+    {
+        errdefer std.debug.print("embeddinggemma2 images\n", .{});
+        const imgs = [_]Rgb{ try readTestImage(arena.allocator(), io, "up"), try readTestImage(arena.allocator(), io, "tall") };
+        const before = heldOf(backend);
+        {
+            var enc = try MultimodalEncoder.open(gpa, io, models.embed_gemma2.test_dir, backend);
+            defer enc.deinit();
+            gpa.free(try enc.embedImage(gpa, imgs[0]));
+            freeVecs(gpa, try enc.embedImageBatch(gpa, &imgs));
+        }
+        try before.expectOk(heldOf(backend));
+    }
+}
+
+test "embed façade: every Vulkan encoder leaves the device as it found it" {
+    try test_gate.requireIntegration();
+    const ctx = tp_gpu.context.Context.init(std.testing.allocator, std.testing.io) catch return error.SkipZigTest;
+    defer ctx.deinit();
+    try testLeavesNothing(.{ .vulkan = ctx });
+}
+
+test "embed façade: every CUDA encoder leaves the device as it found it" {
+    try test_gate.requireIntegration();
+    const resident = .{ "attn_qh", "attn_kh", "attn_vth", "attn_s", "attn_p", "attn_md", "attn_oh" };
+    inline for (.{ tp_gpu.cuda.Backend.init, tp_gpu.cuda.Backend.initLibs }) |init| {
+        const be = init(std.testing.allocator) catch return error.SkipZigTest;
+        defer be.deinit();
+        // Attention scratch a resident model sized, larger than any encoder here needs:
+        // the encoders must leave it where it is.
+        var kept: [resident.len]tp_gpu.cuda.backend.DeviceBuffer = undefined;
+        inline for (resident, &kept) |f, *k| {
+            try be.ensureDeviceBuffer(&@field(be, f), 32 << 20);
+            k.* = @field(be, f);
+        }
+        try testLeavesNothing(.{ .cuda = be });
+        inline for (resident, kept) |f, k| {
+            errdefer std.debug.print("{s} freed under a resident model\n", .{f});
+            try std.testing.expect(@field(be, f).buf == k.buf and @field(be, f).size == k.size);
+        }
+    }
 }

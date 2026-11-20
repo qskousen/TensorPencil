@@ -9,6 +9,7 @@
 const std = @import("std");
 const tp_core = @import("tp_core");
 const gpu = @import("tp_gpu").context;
+const Held = @import("tp_gpu").Held;
 const ops = @import("tp_ops");
 const clip_tok = tp_core.clip_tokenizer;
 const clip_text = @import("clip_text.zig");
@@ -50,6 +51,9 @@ pub fn encodePrompt(
 ) !void {
     // Taken for signature symmetry with the CPU form; nothing here reaches the host GEMM.
     _ = io;
+    // Only the scratch this encode grew is freed; a resident denoiser's stays.
+    const mark = ctx.scratchMark();
+    defer ctx.releaseScratchGrown(mark);
     var d: Dev = .{ .ctx = ctx, .gpa = gpa, .enc = enc, .act = act };
     try clip_text_dev.encodePrompt(&d, enc, gpa, out, p, r);
 }
@@ -402,12 +406,18 @@ test "gpu clip tower matches the CPU forward on a weighted two-chunk prompt" {
                 .capture_layer = capture,
                 .final_chunk0 = want_final,
             });
+            // The tower's weights stay resident by design, so both sides of the held
+            // check are taken with none cached.
+            ctx.evictWeights();
+            const before = Held.ofVk(ctx);
             try encodePrompt(&enc, ctx, io, gpa, got, &p, .{
                 .empty_cache = &cache_gpu,
                 .pad_id = clip_tok.eos_id,
                 .capture_layer = capture,
                 .final_chunk0 = got_final,
             }, .f32);
+            ctx.evictWeights();
+            try before.expectOk(Held.ofVk(ctx));
 
             const rel = relL2(want, got);
             const rel_f = relL2(want_final, got_final);

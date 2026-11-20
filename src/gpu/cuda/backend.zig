@@ -2152,20 +2152,42 @@ pub const Backend = struct {
         }
         break :blk names;
     };
-    pub const ScratchMark = [scratch_fields.len]u64;
+    /// The scratch fields' sizes, then the device bytes of `zeroBias`'s table.
+    pub const ScratchMark = [scratch_fields.len + 1]u64;
 
     /// The scratch sizes now, for `releaseScratchGrown`.
     pub fn scratchMark(self: *const Backend) ScratchMark {
         var m: ScratchMark = undefined;
         inline for (scratch_fields, 0..) |f, i| m[i] = @field(self, f).size;
+        m[scratch_fields.len] = self.zeroBiasDeviceBytes();
         return m;
     }
 
     /// The bytes every scratch buffer holds, the part of `deviceUsed` that
     /// `releaseScratchGrown` may free.
     pub fn scratchBytes(self: *const Backend) u64 {
-        var n: u64 = 0;
+        var n: u64 = self.zeroBiasDeviceBytes();
         inline for (scratch_fields) |f| n += @field(self, f).size;
+        return n;
+    }
+
+    /// The device copies of `zeroBias`'s table, which the weight cache holds under the
+    /// table's host address: backend state made on first use, like a scratch field.
+    fn zeroBiasDeviceBytes(self: *const Backend) u64 {
+        const lo = @intFromPtr(self.zero_bias_host.ptr);
+        const hi = lo + self.zero_bias_host.len * @sizeOf(f32);
+        var n: u64 = 0;
+        if (hi == lo) return 0;
+        var it = self.weights.iterator();
+        while (it.next()) |e| {
+            const a = e.key_ptr.* & key_addr_mask;
+            if (a >= lo and a < hi) n += e.value_ptr.db.size;
+        }
+        var bit = self.bias16.iterator();
+        while (bit.next()) |e| {
+            const a = e.key_ptr.* & key_addr_mask;
+            if (a >= lo and a < hi) n += e.value_ptr.db.size;
+        }
         return n;
     }
 
@@ -2188,6 +2210,7 @@ pub const Backend = struct {
                 db.dt = dt;
             }
         }
+        if (self.zeroBiasDeviceBytes() > mark[scratch_fields.len]) self.evictWeightRange(std.mem.sliceAsBytes(self.zero_bias_host));
     }
 
     /// Open a weight scope: weights cached from now on are tagged and
