@@ -1738,6 +1738,8 @@ pub const Context = struct {
     pin_floor: u64 = 0,
     /// Largest weight buffer the cache has held, the unit of `pinMeasured`'s window.
     max_weight_bytes: u64 = 0,
+    /// Pins demoted to make room, each costing a DeviceWaitIdle; a count for logs and tests.
+    demotions: u64 = 0,
     device_name: [64]u8,
     device_name_len: usize,
     /// Native subgroup (wave) size the device reported (0 = not queried).
@@ -8329,8 +8331,13 @@ const PinScan = struct {
 
     /// One forward's fixed walk over the weights; the bytes it uploaded.
     fn run(ps: *const PinScan, ctx: *Context, n: usize) !u64 {
+        return ps.walk(ctx, 0, n);
+    }
+
+    /// The walk over weights `from..to`; the bytes it uploaded.
+    fn walk(ps: *const PinScan, ctx: *Context, from: usize, to: usize) !u64 {
         const before = ctx.weight_upload_bytes;
-        for (ps.hosts[0..n]) |h| {
+        for (ps.hosts[from..to]) |h| {
             _ = try ctx.weightBufferRaw(h);
             ctx.dispatch_use = ctx.use_counter; // the op that read it
         }
@@ -8370,7 +8377,7 @@ test "vulkan pinMeasured pins the room a guessed reserve left to streaming" {
 
     const margin = size;
     const cap = ctx.pinMeasured(working_set, margin) orelse return error.TestUnexpectedResult;
-    try std.testing.expectEqual(16 * size - margin - weight_pin.stream_window_weights * size, cap);
+    try std.testing.expectEqual(16 * size - weight_pin.stream_window_weights * size, cap);
     for (0..2) |_| _ = try ps.run(ctx, n);
     const measured = try ps.run(ctx, n);
 
@@ -8413,6 +8420,50 @@ test "vulkan budget refusal demotes pinned weights" {
     _ = try ps.run(ctx, n);
     try std.testing.expect(ctx.pinned_bytes <= (n - 3) * size);
     try std.testing.expect(ctx.device_used <= ctx.budget_override);
+}
+
+// Gated on a Vulkan device: a forward allocates its activations after its first weights
+// pinned. Armed with only a margin for them, the activations take room the pins hold and
+// the budget refusal demotes pins one at a time, each behind a DeviceWaitIdle; armed from
+// the working set an earlier forward measured, nothing demotes.
+test "vulkan a pin cap armed from the measured working set demotes nothing" {
+    const gpa = std.testing.allocator;
+    var ctx = try test_device.vulkanContext(gpa, std.testing.io);
+    defer ctx.deinit();
+    var ps = try PinScan.init(gpa);
+    defer ps.deinit(gpa);
+    defer ctx.evictWeights();
+    const size = PinScan.size;
+    const n = ps.hosts.len;
+    const margin = size;
+
+    _ = try ctx.ensureHostBuffer(&ctx.staging, size);
+    ctx.budget_override = ctx.device_used + 20 * size;
+
+    const Forward = struct {
+        /// From an empty cache, armed with `reserve`: the pins demoted and the peak
+        /// working set, `Session.liveWorkingSet`'s measure.
+        fn run(c: *Context, p: *const PinScan, reserve: u64) !struct { demoted: u64, ws: u64 } {
+            c.evictWeights();
+            c.pin_budget = c.budget_override -| reserve;
+            c.pin_floor = reserve;
+            const d0 = c.demotions;
+            _ = try p.walk(c, 0, 4);
+            var act = try c.tensorCreate(6 * size);
+            defer c.tensorDestroy(&act);
+            _ = try p.walk(c, 4, n);
+            const ws = c.device_used - c.pinnedWeightBytes() - c.evictableWeightBytes();
+            try std.testing.expect(c.device_used <= c.budget_override);
+            return .{ .demoted = c.demotions - d0, .ws = ws };
+        }
+    };
+
+    const guessed = try Forward.run(ctx, &ps, margin);
+    const measured_reserve = weight_pin.reserve(ctx, weight_pin.expectedWorkingSet(.{ .bytes = guessed.ws, .scratch_cap = 0 }, 0), weight_pin.pinMargin(ctx, margin));
+    const measured = try Forward.run(ctx, &ps, measured_reserve);
+    errdefer std.debug.print("demoted: guessed {d}, measured {d}; working set {d} MiB, reserve {d} MiB\n", .{ guessed.demoted, measured.demoted, guessed.ws >> 20, measured_reserve >> 20 });
+    try std.testing.expect(guessed.demoted > 0);
+    try std.testing.expectEqual(@as(u64, 0), measured.demoted);
 }
 
 // Gated on a Vulkan device: an op fetches its weights, then may grow a scratch before it

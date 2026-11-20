@@ -5224,13 +5224,13 @@ fn diffusionProfile(arena: std.mem.Allocator, io: Io, stdout: *Io.Writer, args: 
     // Without it nothing pins, and a denoiser that does not fit beside the encoder
     // re-streams on every forward: the profile then times the transfer. A clip arms
     // after its denoiser, whose workspace is sized by the packed sequence.
-    if (clip == null) sess.armDenoiserResidency(null);
+    if (clip == null) sess.armDenoiserResidency(null, size, size);
     const sigmas = try sess.schedule(gpa, 8, if (clip) |c| c.shifts.video else opts.shift);
     defer gpa.free(sigmas);
     const n = shape.elems();
     var den = try ProfileDen.init(sess, gpa, cond, clip, lat_h, lat_w, sigmas);
     defer den.deinit(gpa);
-    if (clip != null) sess.armDenoiserResidency(null);
+    if (clip != null) sess.armDenoiserResidency(null, 0, 0);
     const act_a = sess.actFor(.denoiser);
     // The second arm's dtype is fixed when its denoiser is built, so both live at once.
     var den_b: ?ProfileDen = null;
@@ -14521,7 +14521,7 @@ fn loraSidecarBench(gpa: std.mem.Allocator, io: Io, stdout: *Io.Writer, ckpt: []
 
     var cond = try sess.encode(gpa, opts.prompt, .{});
     defer cond.deinit(gpa);
-    sess.armDenoiserResidency(null);
+    sess.armDenoiserResidency(null, size, size);
     const sigmas = try sess.schedule(arena, opts.steps, opts.shift);
     const ds = sess.spatialDownscale();
     const lat_h = size / ds;

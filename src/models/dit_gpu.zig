@@ -61,7 +61,7 @@ const use_flash = false;
 /// row with coalesced reads.
 const nchunks = 32;
 /// Cap on the materialized attention-scores buffer; heads batch to fit it.
-const s_bytes_cap: usize = 2 << 30;
+const s_bytes_cap = attn_gpu.s_bytes_cap;
 
 /// Per-sampling-run cache: everything constant across steps, the text
 /// fusion tokens (a full CPU transformer pass), the rope table, and the
@@ -278,7 +278,7 @@ pub const Workspace = struct {
         const flash = use_flash and ctx.pipe_flash_md != .null_handle;
         const s_rows = if (tc_attn) seq_pad else seq;
         const s_esize: usize = if (tc_attn) 2 else 4;
-        const hpb = headsPerBatch(s_rows, s_esize, scoresCap(ctx.budget_override), null);
+        const hpb = headsPerBatch(s_rows, s_esize, attn_gpu.scoresCap(s_bytes_cap, ctx.budget_override), null);
 
         var ws: Workspace = undefined;
         ws.seq_cap = seq;
@@ -336,15 +336,6 @@ fn headsPerBatch(s_rows: usize, s_esize: usize, cap: usize, ws_s_bytes: ?usize) 
     var hb = @max(1, @min(heads, cap / plane));
     if (ws_s_bytes) |c| hb = @max(1, @min(hb, c / plane));
     return hb;
-}
-
-/// Byte budget for the materialized attention-scores buffer. Defaults to the
-/// 2 GiB cap; a `--vram-budget` shrinks it (attention batches over more head
-/// groups, trading a few launches for a much smaller `s_d`, the single biggest
-/// activation buffer at high resolution). Floored so at least one head fits.
-fn scoresCap(budget: u64) usize {
-    if (budget == 0) return s_bytes_cap;
-    return @min(s_bytes_cap, @max(64 << 20, budget / 4));
 }
 
 pub fn forward(

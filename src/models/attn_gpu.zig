@@ -31,11 +31,9 @@ pub fn tensorCores(ctx: *gpu.Context) bool {
     return ctx.pipe_scores != .null_handle;
 }
 
-/// `cap` shrunk under a `--vram-budget`, floored so one plane still fits.
-pub fn scoresCap(cap: usize, budget: u64) usize {
-    if (budget == 0) return cap;
-    return @min(cap, @max(64 << 20, budget / 4));
-}
+/// `cap` shrunk under a `--vram-budget`, floored so one plane still fits; the same
+/// rule as CUDA's, which the pipeline's pin reserve plans from.
+pub const scoresCap = @import("tp_gpu").weight_pin.scratchCap;
 
 /// Heads whose scores planes fit `bytes`, at least one.
 pub fn headsFitting(heads: usize, q_pad: usize, kv_pad: usize, bytes: usize) usize {

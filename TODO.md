@@ -212,16 +212,17 @@
 - diffusion: a cfg step runs its cond and uncond forwards separately, so each streamed weight
   re-uploads twice per step (SDXL 1024 at 5 GiB on Vulkan: 2 x 1.06 GB). Batching the two
   forwards, or running both per weight, would halve streaming
-- vulkan diffusion: `pinReserve` is only the 512 MB margin while SDXL 1024's working set is
-  1282 MB, so step 0 pins ~800 MB too much and demotes it one weight at a time, each with a
-  DeviceWaitIdle (step 0 4.2 s vs 2.2 steady). Seed the reserve from the recorded `ws_bytes`
+- diffusion: `ws_bytes` is the working set after a step, not the peak inside it, so a second
+  image still demotes 16-20 pins on step 0 (no measured step cost) and `residencyNeed`, which
+  reads the same value, under-plans by the same gap. Record a non-weight high-water on both
+  caches instead. The H3 clip loop arms with the estimate and its `replanDenoiserPin` is
+  unmeasured (needs more than an 18G cap)
+- vram: `residencyNeed`'s unmeasured scratch floor (`plannedReserve`) is 512 MB on Vulkan but
+  2.5 GB on CUDA, so tp-gui under-plans a first Vulkan image. A need that tracks the
+  budget-derived attention cap can ratchet down image by image; unify with care
 - gui: the VRAM meter's DiT segment is `memTagUsed(.dit)` (pins plus the streaming window
   and deferred frees), so under a squeeze it still moves ~0.7 GB within each step. Draw
   `pinnedWeightBytes` solid and the rest as a "streaming" band
-- diffusion: `armDenoiserResidency` reserves `attn_scratch_budget` + 512 MB (2.5 GB) even
-  under a budget, where attention scratch is capped at budget/4 and SDXL 1024 measures
-  638 MB, so the first two steps of a squeezed image stream ~2.2 GB more than needed until
-  `replanDenoiserPin` runs. Also: the H3 clip-loop `replanDenoiserPin` call is unmeasured
 - cond noise: a trajectory axis (noise varying over the denoising steps; high sigma sets
   composition, low sigma texture). Needs a per-step re-upload on each device session
   (5 families x 2 backends), or `Cond.Schedule` with K buckets at K sessions' worth of

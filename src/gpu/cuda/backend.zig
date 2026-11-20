@@ -442,6 +442,8 @@ pub const Backend = struct {
     max_alloc_bytes: u64 = 0,
     /// Largest weight buffer the cache has held, the unit `pinMeasured`'s window is in.
     max_weight_bytes: u64 = 0,
+    /// Pins demoted to make room; a count for logs and tests.
+    demotions: u64 = 0,
     /// Live-VRAM floor kept free by first-touch pinning (pinNew) and prefetch
     /// (prefetchWeight). pin_budget is computed BEFORE the per-image working set
     /// (activations + attention scratch, gigabytes at high resolution) is
@@ -7511,7 +7513,7 @@ pub const Backend = struct {
         const per_head = if (fused) mpad * mpad * 2 + mpad * 8 else mpad * mpad * 4;
         // A --vram-budget shrinks the scores scratch (more head-batches), the
         // single biggest activation buffer at high resolution.
-        const cap = if (self.budget_override != 0) @min(self.attn_scratch_budget, @max(64 << 20, self.budget_override / 4)) else self.attn_scratch_budget;
+        const cap = weight_pin.scratchCap(self.attn_scratch_budget, self.budget_override);
         var g = cap / per_head;
         if (g < 1) g = 1;
         if (g > n_heads) g = n_heads;
@@ -7649,10 +7651,7 @@ pub const Backend = struct {
         // Scratch per head in the batch: Q/K tiles, Vᵀ, the S plane and the MD table.
         // S dominates and is what caps the batch, exactly as in the square path.
         const per_head = qpad * hd * 2 + kpad * hd * 2 + hd * kpad * 2 + qpad * kpad * 2 + qpad * 8 + qpad * hd * 4;
-        const cap = if (self.budget_override != 0)
-            @min(self.attn_scratch_budget, @max(64 << 20, self.budget_override / 4))
-        else
-            self.attn_scratch_budget;
+        const cap = weight_pin.scratchCap(self.attn_scratch_budget, self.budget_override);
         var g = cap / per_head;
         if (g < 1) g = 1;
         if (g > n_heads) g = n_heads;
@@ -8288,7 +8287,7 @@ test "pinMeasured pins the room a guessed reserve left to streaming" {
 
     const margin = size;
     const cap = be.pinMeasured(working_set, margin) orelse return error.TestUnexpectedResult;
-    try std.testing.expectEqual(16 * size - margin - weight_pin.stream_window_weights * size, cap);
+    try std.testing.expectEqual(16 * size - weight_pin.stream_window_weights * size, cap);
     for (0..2) |_| _ = try Scan.run(be, &hosts);
     const measured = try Scan.run(be, &hosts);
 

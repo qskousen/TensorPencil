@@ -9,6 +9,7 @@ pub const dual_table = @import("gpu/kernels/dual_table.zig");
 pub const mem_tag = @import("gpu/mem_tag.zig");
 pub const weight_noise = @import("gpu/weight_noise.zig");
 pub const pipe_cache = @import("gpu/pipe_cache.zig");
+pub const weight_pin = @import("gpu/weight_pin.zig");
 pub const Context = context.Context;
 
 /// Experimental CUDA Driver-API backend (pure Zig: dlopen'd libcuda + hand-
@@ -34,7 +35,7 @@ test {
     _ = pipe_cache;
     _ = @import("gpu/host_stamp.zig");
     _ = @import("gpu/host_keyed.zig");
-    _ = @import("gpu/weight_pin.zig");
+    _ = weight_pin;
     _ = cuda;
     _ = test_device;
 }

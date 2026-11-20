@@ -6,6 +6,7 @@
 const std = @import("std");
 const build_options = @import("build_options");
 const gpu_mod = @import("tp_gpu");
+const weight_pin = gpu_mod.weight_pin;
 const mem_tag = @import("tp_gpu").mem_tag;
 pub const MemTag = mem_tag.MemTag;
 
@@ -130,6 +131,7 @@ const lora_mod = @import("tp_models").models.lora;
 const lora_sd = @import("tp_models").models.lora_sd;
 const minimax_h3_vae_cuda = @import("tp_models").models.minimax_h3_vae_cuda;
 const dit_gpu = @import("tp_models").models.dit_gpu;
+const attn_gpu = @import("tp_models").models.attn_gpu;
 const dit_cuda = @import("tp_models").models.dit_cuda;
 const qwen3_cuda = @import("tp_models").models.qwen3_cuda;
 const cuda = @import("tp_gpu").cuda;
@@ -661,7 +663,7 @@ pub const ActDerive = struct {
         // After the encode and before the first forward, like every other sampling
         // entry point: without it nothing pins and the denoiser re-streams from the
         // checkpoint mapping on every step.
-        sess.armDenoiserResidency(null);
+        sess.armDenoiserResidency(null, opts.width, opts.height);
 
         const sigmas = try sess.schedule(gpa, opts.steps, opts.shift);
         defer gpa.free(sigmas);
@@ -4887,9 +4889,9 @@ pub fn supportsPromptWeights(fam: Family) bool {
     };
 }
 
-/// Margin the pin keeps free beyond the attention scratch, and beyond a measured
-/// working set: the per-step allocations the shape does not fix (a preview
-/// decode, library workspaces).
+/// Margin the pin keeps free past the working set where the card rather than a budget
+/// binds (`weight_pin.pinMargin`): the per-step allocations the shape does not fix (a
+/// preview decode, library workspaces).
 const reserve_margin: u64 = 512 << 20;
 
 /// The device bytes a render needs resident, in the arbiter's terms. The scratch
@@ -4995,6 +4997,39 @@ test "residencyNeedFrom: the reserve covers a small working set, a large one add
     try std.testing.expectEqual(@as(u64, (4652 + 4596 + 512) << 20), big.total());
 }
 
+test "the arm reserves the measured working set, and plans pins in what the budget has left after its own" {
+    const Fake = struct {
+        budget_override: u64,
+        min_weights: bool = false,
+        pinned: u64 = 0,
+        max_weight_bytes: u64 = 25 << 20,
+        fn pinnedWeightBytes(f: *const @This()) u64 {
+            return f.pinned;
+        }
+    };
+    const window = weight_pin.stream_window_weights * (25 << 20);
+    var f: Fake = .{ .budget_override = 5 << 30 };
+    // Before any image at this size: the attention scratch the budget allows. Under a
+    // budget no margin, and without one the margin too.
+    try std.testing.expectEqual(@as(u64, (5 << 30) / 4 + window), Session.armReserve(&f, null));
+    f.budget_override = 0;
+    try std.testing.expectEqual(@as(u64, (2 << 30) + reserve_margin + window), Session.armReserve(&f, null));
+    f.budget_override = 5 << 30;
+    // A measured working set replaces the estimate.
+    try std.testing.expectEqual(@as(u64, (616 << 20) + window), Session.armReserve(&f, .{ .bytes = 616 << 20, .scratch_cap = (5 << 30) / 4 }));
+
+    const room: Session.PinRoom = .{ .free = 17 << 30, .evictable = 1 << 30, .total = 18 << 30 };
+    try std.testing.expectEqual(@as(u64, 5 << 30), Session.pinHeadroom(&f, room));
+    // A second image: the first one's pins already count against the budget.
+    f.pinned = 3 << 30;
+    try std.testing.expectEqual(@as(u64, 2 << 30), Session.pinHeadroom(&f, room));
+    // No budget: the card binds, and the pins are not on it as free room.
+    f.budget_override = 0;
+    try std.testing.expectEqual(room.total, Session.pinHeadroom(&f, room));
+    f.min_weights = true;
+    try std.testing.expectEqual(@as(u64, 0), Session.pinHeadroom(&f, room));
+}
+
 test "coldResidencyNeed reads payloads from the headers and keeps a fresh backend's reserve" {
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
@@ -5040,6 +5075,9 @@ pub const Session = struct {
     /// VRAM arbiter reads them from other threads (`residencyNeed`).
     ws_key: std.atomic.Value(u64) = .init(0),
     ws_bytes: std.atomic.Value(u64) = .init(0),
+    /// The attention scratch cap `ws_bytes` was measured under. Only the render
+    /// thread reads it.
+    ws_scratch_cap: u64 = 0,
     /// Weight bytes re-uploaded during the last sampling step after the first,
     /// what streaming costs each step. 0 before step 2 and on Vulkan, which keeps
     /// no upload count.
@@ -5808,12 +5846,33 @@ pub const Session = struct {
         };
     }
 
-    /// Free VRAM the pin keeps under its budget for the forward: the attention
-    /// scratch cap plus a margin. One formula for the pin site and the need it
-    /// is planned from; the LLM side strands layers whenever its two drift.
-    pub fn pinReserve(self: *const Session) u64 {
+    /// The scratch `residencyNeed` plans a render for before its working set is
+    /// measured, and its floor after. The pin itself reserves `armReserve`.
+    fn plannedReserve(self: *const Session) u64 {
         if (self.cu_be) |b| return b.attn_scratch_budget + reserve_margin;
         return reserve_margin;
+    }
+
+    /// Free VRAM the pin leaves beside the denoiser before its first forward
+    /// (`weight_pin.reserve`): the working set `measured` at this size, or with none,
+    /// the attention scratch cap that applies under the budget. Before any image
+    /// has run that is a guess, which `replanDenoiserPin` corrects after step 2.
+    fn armReserve(b: anytype, measured: ?weight_pin.Measured) u64 {
+        return weight_pin.reserve(b, weight_pin.expectedWorkingSet(measured, attnScratchCap(b)), weight_pin.pinMargin(b, reserve_margin));
+    }
+
+    /// The attention scores scratch a forward may hold on `b` under its budget.
+    fn attnScratchCap(b: anytype) u64 {
+        const base: u64 = if (@TypeOf(b) == *cuda.Backend) b.attn_scratch_budget else attn_gpu.s_bytes_cap;
+        return weight_pin.scratchCap(base, b.budget_override);
+    }
+
+    /// The working set the last render at `width` x `height` measured, with the
+    /// scratch cap it ran under.
+    fn measuredWorkingSet(self: *const Session, width: usize, height: usize) ?weight_pin.Measured {
+        const key = wsKey(width, height);
+        if (key == 0 or self.ws_key.load(.acquire) != key) return null;
+        return .{ .bytes = self.ws_bytes.load(.acquire), .scratch_cap = self.ws_scratch_cap };
     }
 
     /// What this pipeline needs resident to render a `width` x `height` image
@@ -5823,7 +5882,7 @@ pub const Session = struct {
     /// Readable from any thread.
     pub fn residencyNeed(self: *const Session, width: usize, height: usize) vram.Bytes {
         const ws = if (self.ws_key.load(.acquire) == wsKey(width, height)) self.ws_bytes.load(.acquire) else 0;
-        return residencyNeedFrom(self.denoiserPayloadLen(), self.decoderPayloadLen(), self.pinReserve(), ws);
+        return residencyNeedFrom(self.denoiserPayloadLen(), self.decoderPayloadLen(), self.plannedReserve(), ws);
     }
 
     /// What it holds, in `residencyNeed`'s terms: the weights it keeps (pinned)
@@ -5840,6 +5899,20 @@ pub const Session = struct {
     /// krea2 as "streamed" while the steps ran at the free card's speed.
     pub fn streamedDenoiserBytes(self: *const Session) u64 {
         return self.step_upload.load(.acquire);
+    }
+
+    /// Pins the device cache has demoted to make room so far.
+    fn pinDemotions(self: *const Session) u64 {
+        return switch (self.pinCache() orelse return 0) {
+            inline else => |b| b.demotions,
+        };
+    }
+
+    /// Whether a VRAM budget, rather than the card, bounds the device cache.
+    fn budgetBound(self: *const Session) bool {
+        return switch (self.pinCache() orelse return false) {
+            inline else => |b| b.budget_override > 0,
+        };
     }
 
     /// Weight bytes the device caches have uploaded so far, on either backend.
@@ -5861,7 +5934,9 @@ pub const Session = struct {
     }
 
     fn recordWorkingSet(self: *Session, width: usize, height: usize, bytes: u64) void {
-        if (self.cu_be == null and self.gpu_ctx == null) return;
+        switch (self.pinCache() orelse return) {
+            inline else => |b| self.ws_scratch_cap = attnScratchCap(b),
+        }
         // Key last: a reader that sees the new key sees the bytes it belongs to.
         self.ws_bytes.store(bytes, .release);
         self.ws_key.store(wsKey(width, height), .release);
@@ -8966,13 +9041,16 @@ pub const Session = struct {
     /// the denoiser. Nothing allocates here, so no OOM ladder would ever reach that
     /// rung on its own, and a short budget meant streaming every step beside an
     /// idle peer that would have yielded for the asking.
-    pub fn armDenoiserResidency(self: *Session, reclaim: ?Reclaim) void {
+    ///
+    /// `width` x `height` finds the working set an earlier image at that size
+    /// measured (`armReserve`); 0 x 0 for a forward whose working set is not recorded.
+    pub fn armDenoiserResidency(self: *Session, reclaim: ?Reclaim, width: usize, height: usize) void {
         switch (self.pinCache() orelse return) {
-            inline else => |b| self.armOn(b, reclaim),
+            inline else => |b| self.armOn(b, reclaim, width, height),
         }
     }
 
-    fn armOn(self: *Session, b: anytype, reclaim: ?Reclaim) void {
+    fn armOn(self: *Session, b: anytype, reclaim: ?Reclaim, width: usize, height: usize) void {
         // Two caps on the pin: the shared BUDGET (b.budget_override, 0 = no cap;
         // the GUI's plan for this image), and what is PHYSICALLY reachable right
         // now. The budget is blind to other processes on the card (desktop, a
@@ -8981,7 +9059,8 @@ pub const Session = struct {
         // = live free VRAM + our own unpinned weights (the text encoder), which
         // evict + re-stream as the DiT pins. The reserve keeps the live activation
         // scratch + a small margin on top.
-        const pin_reserve = self.pinReserve();
+        const measured = self.measuredWorkingSet(width, height);
+        const pin_reserve = armReserve(b, measured);
         // Pinned bytes are denoiser bytes: the encoder and the VAE are left
         // UNPINNED by design (see pin_budget below). Clamped so a stray pin can
         // never make the requirement negative.
@@ -8993,7 +9072,7 @@ pub const Session = struct {
         // thing eviction cannot undo, so it pins nothing however much room the
         // card has. Without this the DiT pins on a big card and `min` reports
         // the whole model resident.
-        var budget: u64 = if (b.min_weights) 0 else if (b.budget_override > 0) @min(b.budget_override, room.total) else room.total;
+        var budget = pinHeadroom(b, room);
         // What pinning the rest of the denoiser with the reserve under it takes.
         // Short of it, ask the peer for the difference and plan against what came
         // back; the next plan reads a raised override as this image's usage, so
@@ -9006,44 +9085,33 @@ pub const Session = struct {
             if (got > 0) {
                 if (b.budget_override > 0) b.budget_override += got;
                 room = pinRoom(b);
-                budget = if (b.budget_override > 0) @min(b.budget_override, room.total) else room.total;
+                budget = pinHeadroom(b, room);
                 std.log.info("[diff-vram] {d}MB short of pinning the denoiser: the peer yielded {d}MB -> budget {d}MB", .{
                     short >> 20, got >> 20, budget >> 20,
                 });
             }
         };
         // `pin_budget` is a TOTAL cap (`weight_pin.claim` tests `pinned_bytes + size >
-        // pin_budget`), but `room` is what is ADDITIONALLY reachable, live free
-        // VRAM plus our own evictable weights, and so excludes whatever is
-        // already pinned. Adding the resident total back is what keeps the two
-        // in the same units.
-        //
-        // Without this, every image after the first stops pinning entirely: a
-        // queued image finds ~11.7 GB of DiT already pinned against a `room`-only
-        // budget of ~1 GB, so `pinned_bytes > pin_budget` on the very first test
-        // and the rest of the DiT streams on every step for the whole image.
-        // Image 1 is unaffected (nothing pinned yet, so total == increment).
-        //
-        // Safe to be generous here: `pin_floor` is the physical backstop and is
-        // still checked per pin, so a budget larger than live VRAM cannot
-        // over-commit, it only stops the cap from being the binding constraint
-        // when it should not be.
+        // pin_budget`) and `budget` is what pins may ADD, so the pins already held
+        // go back on. Under a budget this is the budget less the reserve, the cap
+        // `replanDenoiserPin` re-plans to once the reserve is measured.
         b.pin_budget = b.pinnedWeightBytes() + (budget -| pin_reserve);
         // Same reserve as a LIVE floor for first-touch pinning: `weight_pin.claim` keeps
         // this much VRAM free, so pinning never eats the room the (lazily
         // allocated, per-block) attention scratch + activation workspace need.
         // pin_budget above is blind to the working set not yet allocated at
         // pin time; the floor is the physical backstop that makes streaming
-        // actually fit, the whole point of a tight budget.
-        b.pin_floor = pin_reserve;
+        // actually fit. It keeps the margin a budget drops: on the card a refusal
+        // is an OOM, not a demotion.
+        b.pin_floor = pin_reserve + (reserve_margin - weight_pin.pinMargin(b, reserve_margin));
         // `req` is what the caller ASKED for; `eff` is what physical room
         // allows and what actually governs. Printing only `req` next to a much
         // smaller `pin` reads as a bug ("16 GB budget, pinning 689 MB?") when
         // it is the `@min` above doing its job.
-        std.log.info("[diff-vram] budget req={d}MB room={d}MB -> eff={d}MB · reserve={d}MB pin={d}MB (free={d}MB + evictable={d}MB)", .{
-            b.budget_override >> 20, room.total >> 20,   budget >> 20,
-            pin_reserve >> 20,       b.pin_budget >> 20, room.free >> 20,
-            room.evictable >> 20,
+        std.log.info("[diff-vram] budget req={d}MB room={d}MB -> eff={d}MB · reserve={d}MB ({s}) pin={d}MB (free={d}MB + evictable={d}MB)", .{
+            b.budget_override >> 20, room.total >> 20,                                        budget >> 20,
+            pin_reserve >> 20,       if (measured != null) "measured" else "estimated", b.pin_budget >> 20,
+            room.free >> 20,         room.evictable >> 20,
         });
         // Streaming by design (`min`) is not a squeeze. Anything else is, and it
         // is the one outcome worth shouting: a step that re-uploads part of the
@@ -9158,6 +9226,16 @@ pub const Session = struct {
     }
 
     const PinRoom = struct { free: u64, evictable: u64, total: u64 };
+
+    /// What pins may add: `room`, and under a budget no more than the budget less the
+    /// pins it already holds. Without that subtraction a second image arms its pins
+    /// on top of a budget the first image's pins already fill, and pays for it in
+    /// demotions on its first step.
+    fn pinHeadroom(b: anytype, room: PinRoom) u64 {
+        if (b.min_weights) return 0;
+        if (b.budget_override == 0) return room.total;
+        return @min(b.budget_override -| b.pinnedWeightBytes(), room.total);
+    }
 
     /// Room a pin can reach right now: live free VRAM plus our own evictable
     /// weights. Unknown free VRAM leaves only the evictable weights as provable
@@ -9278,7 +9356,7 @@ pub const Session = struct {
             // still evictable, and leaves `free` already net of it, so the pin shrinks
             // as the clip lengthens and a long one streams instead of failing on a pin
             // that eviction cannot undo.
-            self.armDenoiserResidency(null);
+            self.armDenoiserResidency(null, 0, 0);
             if (cont) |c| {
                 den.video_mask = c.video_mask;
                 den.audio_mask = c.audio_mask;
@@ -11873,7 +11951,7 @@ pub const Session = struct {
         });
         if (n_variants > 1) try note(progress, "prompt schedule: {d} distinct conditionings\n", .{n_variants});
 
-        self.armDenoiserResidency(opts.reclaim);
+        self.armDenoiserResidency(opts.reclaim, opts.width, opts.height);
 
         // Stage 2: flow-matching sampling (reusing the resident DiT). DiT weights
         // (streamed lazily during forward) + per-step attention scratch are tagged
@@ -12075,6 +12153,7 @@ pub const Session = struct {
                 };
                 const start = std.Io.Clock.real.now(io);
                 const uploads_before = self.weightUploads();
+                const demotions_before = self.pinDemotions();
                 try den.predictAt(gpa, v, x, sigmas[i], i, opts.cancel);
                 step_model.step = i;
                 try stepper.step(x, v, sigmas, i, .{ .ctx = &step_model, .predictFn = StepModel.predict });
@@ -12089,6 +12168,9 @@ pub const Session = struct {
                 ws_peak = @max(ws_peak, self.liveWorkingSet());
                 // Step 1 uploads everything once; from step 2 an upload is a re-upload.
                 if (i >= 1) self.step_upload.store(self.weightUploads() - uploads_before, .release);
+                if (self.budgetBound()) std.log.info("[diff-vram] step {d}: {d}MB uploaded, {d} pins demoted", .{
+                    i + 1, (self.weightUploads() - uploads_before) >> 20, self.pinDemotions() - demotions_before,
+                });
                 if (i == 1) {
                     self.topUpDenoiserResidency(opts.reclaim, ws_peak);
                     self.replanDenoiserPin(ws_peak);
