@@ -541,10 +541,6 @@
 - the CPU UNet (every CPU conv with checkpoint-order weights) decodes every conv weight to
   f32 on every forward, 2.2 GB of decode per SD1.5 forward: deliberate to keep quantized
   files small, but its cost against the GEMMs in a CPU render is unmeasured
-- `k2_horizon_cuda` warms and counts `token_embd` in VRAM (`warmWeights`,
-  `nonLayerDeviceBytes`) but gathers on the host (`qwen3.embedTokens`): ~526 MB held for
-  nothing on K2-Horizon Q6_K. Drop the warm and the accounting, or gather with
-  `opEmbedGather`
 - Vulkan `Context.opEmbedGather` is pinned by its device test but no stepper calls it (an
   interleaved qwen35 A/B measured under 0.6% either way); revisit once Vulkan decode is no
   longer dispatch-bound or gets a recorded decode

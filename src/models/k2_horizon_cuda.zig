@@ -1430,7 +1430,6 @@ pub const CudaLM = struct {
 
     pub fn warmWeights(self: *CudaLM) void {
         const be = self.be;
-        be.warmWeight(self.lm.embed.bytes);
         be.warmWeight(self.lm.head.bytes);
         be.warmWeight(std.mem.sliceAsBytes(self.lm.final_norm));
         for (self.lm.layers) |layer_weights| {
@@ -1500,9 +1499,10 @@ pub const CudaLM = struct {
         return total;
     }
 
-    /// Everything resident regardless of placement: fixed weights and the device KV.
+    /// Everything resident regardless of placement: the head, the fixed weights and the
+    /// device KV. The embeddings are looked up on the host.
     pub fn nonLayerDeviceBytes(self: *CudaLM) u64 {
-        var total: u64 = self.lm.embed.bytes.len + self.lm.head.bytes.len;
+        var total: u64 = self.lm.head.bytes.len;
         for (self.lm.layers) |l| total += fixedBytes(l);
         return total + self.kvDeviceBytes();
     }
@@ -1607,6 +1607,16 @@ test "K2 Horizon CUDA produces the expected first token" {
     var gpu = try CudaLM.init(gpa, be, &lm, .fixed(14));
     defer gpu.deinit();
     gpu.warmWeights();
+
+    // What the residency planner is told is resident must be what warming pinned;
+    // the slack covers the uncounted norms and allocation rounding.
+    var counted: u64 = gpu.nonLayerDeviceBytes() - gpu.kvDeviceBytes();
+    for (lm.layers, gpu.host_experts) |layer, on_host| {
+        if (!on_host) counted += CudaLM.routedBytes(layer);
+    }
+    const pinned = be.pinnedWeightBytes();
+    errdefer std.debug.print("pinned {d} MiB, counted {d} MiB\n", .{ pinned >> 20, counted >> 20 });
+    try std.testing.expect(pinned + (64 << 20) >= counted and pinned <= counted + (64 << 20));
 
     var tok = try Tokenizer.initFromGguf(gpa, &gguf);
     defer tok.deinit();

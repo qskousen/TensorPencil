@@ -222,8 +222,8 @@ fn firstForwardScratch(st: anytype) u64 {
 /// so being a chunk out costs a few MiB of estimate, not a layer.
 const prefill_rows_hint = 256;
 
-/// Device bytes a fully-resident model holds that are NOT per-layer: the LM head
-/// and the token embeddings (both land in the backend weight cache on first use).
+/// Device bytes a fully-resident model holds that are NOT per-layer: the LM head,
+/// and the token embeddings only where the stepper gathers them on the device.
 /// `promoteCost` covers layers only, so without this the COLD demand bound reports
 /// less than the model costs the moment it IS fully resident.
 ///
@@ -249,8 +249,7 @@ fn nonLayerBytes(st: anytype) u64 {
 
 /// Device bytes this model cannot give up however small a budget it is handed:
 /// what is left once every layer still on the device has been migrated to the
-/// host. In practice the token embeddings, the LM head and the activation
-/// scratch — none of which migrate.
+/// host: the LM head, any non-layer weights and the activation scratch.
 ///
 /// The committed KV is deliberately NOT in here, and that is the whole point:
 /// `migrateLayer` carries a layer's K/V to the host shadow along with its

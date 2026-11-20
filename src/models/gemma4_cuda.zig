@@ -680,9 +680,6 @@ pub const CudaLM = struct {
         return layerDeviceBytes(&self.lm.layers[l]);
     }
 
-    /// `residency.demand` hook: device-resident weights that are not per-layer.
-    /// A tied head/embedding is ONE cached device buffer (the weight cache keys
-    /// on the byte slice), so count it once.
     /// Upload every device-resident weight NOW, so the one-time host->device copy
     /// is not charged to the first forward. Mirrors `layerDeviceBytes` exactly,
     /// the same tensors it counts are the ones warmed here, so the two cannot
@@ -694,7 +691,6 @@ pub const CudaLM = struct {
     pub fn warmWeights(self: *CudaLM) void {
         const be = self.be;
         be.warmWeight(self.lm.head.bytes);
-        if (self.lm.embed.bytes.ptr != self.lm.head.bytes.ptr) be.warmWeight(self.lm.embed.bytes);
         for (self.lm.layers, 0..) |*layer, l| {
             if (self.split) |*sp| if (!sp.on_gpu[l]) continue;
             be.warmWeight(layer.q.bytes);
@@ -708,10 +704,10 @@ pub const CudaLM = struct {
         }
     }
 
+    /// `residency.demand` hook: the head, the one device weight that is not per-layer.
+    /// The embeddings are looked up on the host.
     pub fn nonLayerDeviceBytes(self: *CudaLM) u64 {
-        const h = self.lm.head.bytes;
-        const e = self.lm.embed.bytes;
-        return h.len + if (e.ptr == h.ptr) 0 else e.len;
+        return self.lm.head.bytes.len;
     }
 
     /// `residency.promoteBack` cost hook: VRAM a promote of layer `l` needs, its
