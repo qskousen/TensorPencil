@@ -212,16 +212,17 @@
 - diffusion: a cfg step runs its cond and uncond forwards separately, so each streamed weight
   re-uploads twice per step (SDXL 1024 at 5 GiB on Vulkan: 2 x 1.06 GB). Batching the two
   forwards, or running both per weight, would halve streaming
-- diffusion: `residencyNeed` normalizes the working set to the unbudgeted attention scratch cap
-  (`weight_pin.plannedWorkingSet`), assuming the measured scratch filled the budget's cap, so
-  under budgets below 8 GiB it over-plans by up to that gap (SDXL 1024 Vulkan at 4 GiB plans
-  2819 MB scratch against 1282 + 512 measured). Note the bytes each cap site actually cut
-  (CUDA opAttnTCBatched and the rect path, dit_gpu, attn_gpu, minimax_h3_vae_gpu) and add
-  back only those
+- diffusion: `residencyNeed` plans a working set measured under a budget as
+  `expectedWorkingSet` at the unbudgeted cap, adding back the whole cap difference, so under
+  budgets below 8 GiB it over-plans by up to that gap when the scratch did not fill the cap
+  (CUDA SDXL 1024: 616 MB measured, 800 planned at a 7.3 GiB grant). Note the bytes each cap
+  site actually cut (CUDA opAttnTCBatched and the rect path, dit_gpu, attn_gpu,
+  minimax_h3_vae_gpu) and add back only those
 - diffusion: the H3 clip loop's arm, high-water reset and `replanDenoiserPin` are unmeasured
   (need more than an 18G cap)
-- tp-gui: a first Vulkan diffusion image now plans 2560 MB of scratch (was 512), so it asks a
-  resident LLM peer for ~0.8-2 GB more; check the handover with an LLM loaded
+- tp-gui: the shared-card handover is checked only with chat and image in turn (driver-probe
+  `--step`); a chat turn sent mid-image (the arbiter's split arm) and families other than SDXL
+  are unmeasured
 - gui: the VRAM meter's DiT segment is `memTagUsed(.dit)` (pins plus the streaming window
   and deferred frees), so under a squeeze it still moves ~0.7 GB within each step. Draw
   `pinnedWeightBytes` solid and the rest as a "streaming" band

@@ -13,6 +13,11 @@
 //! follows the setting, and a reopened transcript runs under its last recorded
 //! prompt.
 //!
+//! `--step m:<text>` and `--step i:<prompt>` (repeatable) run after any
+//! `--message`/`--image`, one at a time in order, each posted only once the one
+//! before it has finished: the chat-then-image handover tp-gui users drive by
+//! hand. Each step prints a `{"probe":"step"}` line with its wall time.
+//!
 //! A message runs until its `turn_end`; an image until its `img` reports a
 //! terminal status, after which its pixels are fetched once and the binary
 //! frame's header is printed. Exits non-zero on an error event, a failed image,
@@ -59,6 +64,7 @@ pub fn main(init: std.process.Init) !void {
     var timeout_s: u64 = 900;
     var concurrent = false;
     var system_scenario = false;
+    var steps: std.ArrayList([]const u8) = .empty;
     var i: usize = 1;
     while (i < args.len) : (i += 1) {
         if (std.mem.eql(u8, args[i], "--config") and i + 1 < args.len) {
@@ -77,8 +83,13 @@ pub fn main(init: std.process.Init) !void {
             concurrent = true;
         } else if (std.mem.eql(u8, args[i], "--system-scenario")) {
             system_scenario = true;
+        } else if (std.mem.eql(u8, args[i], "--step") and i + 1 < args.len and
+            (std.mem.startsWith(u8, args[i + 1], "m:") or std.mem.startsWith(u8, args[i + 1], "i:")))
+        {
+            i += 1;
+            try steps.append(arena, args[i]);
         } else {
-            std.debug.print("usage: driver-probe --config <file> [--message <text>] [--image <prompt>] [--timeout <s>] [--concurrent]\n", .{});
+            std.debug.print("usage: driver-probe --config <file> [--message <text>] [--image <prompt>] [--step m:<text>|i:<prompt>]... [--timeout <s>] [--concurrent]\n", .{});
             return error.BadArgs;
         }
     }
@@ -103,15 +114,7 @@ pub fn main(init: std.process.Init) !void {
     host.postRequest(.snapshot);
     if (system_scenario) return systemScenario(gpa, io, host, &cfg, out, timeout_s);
     if (message) |m| host.postRequest(.{ .chat_submit = .{ .text = .of(m) } });
-    if (image) |p| host.postRequest(.{ .img_enqueue = .{
-        .client_ref = 1,
-        .prompt = .of(p),
-        .width = @intCast(cfg.width),
-        .height = @intCast(cfg.height),
-        .steps = @intCast(cfg.steps),
-        .seed = 1234,
-        .from_studio = true,
-    } });
+    if (image) |p| postImage(host, &cfg, p, 1);
 
     var hammer: Hammer = .{ .host = host, .io = io };
     var hammer_threads: [3]?std.Thread = .{ null, null, null };
@@ -126,6 +129,9 @@ pub fn main(init: std.process.Init) !void {
 
     var want_turn = message != null;
     var want_image = image != null;
+    var image_ref: u64 = 1;
+    var next_step: usize = 0;
+    var step_t0: i96 = 0;
     var image_id: wire.ImageId = 0;
     var want_pixels = false;
     var failed = false;
@@ -133,8 +139,26 @@ pub fn main(init: std.process.Init) !void {
     defer frames.deinit(gpa);
     const deadline = Io.Clock.real.now(io).nanoseconds + @as(i96, @intCast(timeout_s)) * std.time.ns_per_s;
 
-    while (want_turn or want_image or want_pixels) {
-        if (Io.Clock.real.now(io).nanoseconds > deadline) {
+    while (true) {
+        const now = Io.Clock.real.now(io).nanoseconds;
+        if (!(want_turn or want_image or want_pixels)) {
+            if (next_step > 0) try out.print("{{\"probe\":\"step\",\"n\":{d},\"kind\":\"{c}\",\"ms\":{d}}}\n", .{
+                next_step - 1, steps.items[next_step - 1][0], @divTrunc(now - step_t0, std.time.ns_per_ms),
+            });
+            if (next_step == steps.items.len) break;
+            const st = steps.items[next_step];
+            next_step += 1;
+            step_t0 = now;
+            if (st[0] == 'm') {
+                host.postRequest(.{ .chat_submit = .{ .text = .of(st[2..]) } });
+                want_turn = true;
+            } else {
+                image_ref = 1 + next_step;
+                postImage(host, &cfg, st[2..], image_ref);
+                want_image = true;
+            }
+        }
+        if (now > deadline) {
             try out.writeAll("{\"probe\":\"timeout\"}\n");
             try out.flush();
             return error.Timeout;
@@ -153,7 +177,7 @@ pub fn main(init: std.process.Init) !void {
                     switch (ev) {
                         .turn_end => want_turn = false,
                         .err => failed = true,
-                        .img => |im| if (im.client_ref == 1) {
+                        .img => |im| if (im.client_ref == image_ref) {
                             image_id = im.id;
                             switch (im.status) {
                                 .done => if (want_image) {
@@ -194,6 +218,19 @@ pub fn main(init: std.process.Init) !void {
     }
     try out.flush();
     if (failed) return error.ProbeFailed;
+}
+
+fn postImage(host: *host_mod.Host, cfg: *const config.Config, prompt: []const u8, ref: u64) void {
+    host.postRequest(.{ .img_enqueue = .{
+        .client_ref = ref,
+        .prompt = .of(prompt),
+        .width = @intCast(cfg.width),
+        .height = @intCast(cfg.height),
+        .steps = @intCast(cfg.steps),
+        .cfg = cfg.cfg_scale,
+        .seed = 1234,
+        .from_studio = true,
+    } });
 }
 
 /// What the last `transcript` event said, owned.

@@ -4903,10 +4903,11 @@ comptime {
 const reserve_margin: u64 = 512 << 20;
 
 /// The device bytes a render needs resident, in the arbiter's terms: the denoiser and
-/// decoder payloads, and the working set `weight_pin.plannedWorkingSet` plans from the
-/// `measured` one and the backend's unbudgeted attention scratch cap, plus a margin.
+/// decoder payloads, and the `measured` working set at the backend's unbudgeted attention
+/// scratch cap, plus a margin. At the unbudgeted cap rather than the budget's, so a need
+/// granted under a squeeze does not shrink the next one.
 pub fn residencyNeedFrom(dit_payload: u64, vae_payload: u64, measured: ?weight_pin.Measured, unbudgeted_cap: u64) vram.Bytes {
-    return .{ .weights = dit_payload + vae_payload, .scratch = weight_pin.plannedWorkingSet(measured, unbudgeted_cap) + reserve_margin };
+    return .{ .weights = dit_payload + vae_payload, .scratch = weight_pin.expectedWorkingSet(measured, unbudgeted_cap) + reserve_margin };
 }
 
 /// `Session.residencyNeed` for a pipeline that is not loaded: the same formula over
@@ -4993,13 +4994,15 @@ fn sidePayloadLen(m: anytype, comptime field: []const u8) usize {
     };
 }
 
-test "residencyNeedFrom plans the unbudgeted scratch cap until a larger working set is measured" {
+test "residencyNeedFrom plans the unbudgeted scratch cap until a working set is measured, then that set" {
     const cap: u64 = 2 << 30;
     const unmeasured = residencyNeedFrom(4008 << 20, 644 << 20, null, cap);
     try std.testing.expectEqual(@as(u64, 4652 << 20), unmeasured.weights);
     try std.testing.expectEqual(cap + reserve_margin, unmeasured.scratch);
-    const small = residencyNeedFrom(4008 << 20, 644 << 20, .{ .bytes = 1700 << 20, .scratch_cap = cap }, cap);
-    try std.testing.expectEqual(cap + reserve_margin, small.scratch);
+    // Below the cap, as measured: SDXL 1024 on CUDA takes 616 MB, and planning the cap
+    // would evict ~1.4 GB more of a resident LLM per image.
+    const small = residencyNeedFrom(4008 << 20, 644 << 20, .{ .bytes = 616 << 20, .scratch_cap = cap }, cap);
+    try std.testing.expectEqual((616 << 20) + reserve_margin, small.scratch);
     const big = residencyNeedFrom(4008 << 20, 644 << 20, .{ .bytes = 4596 << 20, .scratch_cap = cap }, cap);
     try std.testing.expectEqual(@as(u64, (4596 + 512) << 20), big.scratch);
     try std.testing.expectEqual(@as(u64, (4652 + 4596 + 512) << 20), big.total());
