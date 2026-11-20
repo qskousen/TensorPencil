@@ -12,6 +12,7 @@
 //! prefix up to `head`, so such a hit is compared over the longest prefix both cover.
 
 const std = @import("std");
+const static_data = @import("tp_core").static_data;
 
 pub const enabled = @import("build_options").cache_check orelse std.debug.runtime_safety;
 
@@ -31,8 +32,17 @@ pub const Stamp = if (enabled) struct {
     prefix: [ladder]u64 = @splat(0),
 } else struct {};
 
+/// Taken as an entry is cached, so it also refuses bytes in the binary's static data: no
+/// model's eviction covers those, so their device copy would outlive every model. A
+/// constant table goes through `constBuffer` instead, and a fixture's weights get a heap
+/// copy.
 pub fn take(bytes: []const u8) Stamp {
     if (!enabled) return .{};
+    if (static_data.contains(bytes)) std.debug.panic(
+        "a pointer-keyed device cache was handed {d} bytes of static data at 0x{x}; " ++
+            "upload a constant table with `constBuffer`, or give the data a heap copy",
+        .{ bytes.len, @intFromPtr(bytes.ptr) },
+    );
     var s: Stamp = .{ .len = bytes.len, .head = hashHead(bytes, bytes.len), .tail = hashTail(bytes) };
     for (&s.prefix, 0..) |*p, k| {
         const n = @as(usize, 1) << @intCast(k);

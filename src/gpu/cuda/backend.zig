@@ -12,6 +12,7 @@ const std = @import("std");
 const cu = @import("cu.zig");
 const ctxmod = @import("context.zig");
 const host_stamp = @import("../host_stamp.zig");
+const static_data = @import("tp_core").static_data;
 const kernels = @import("kernels.zig");
 const n_igemm_kinds = @typeInfo(kernels.IgemmKind).@"enum".field_names.len;
 const sage = @import("sage.zig");
@@ -275,6 +276,7 @@ const WeightAlias = struct {
 
 /// A `bias16` entry and the f32 host bias it was converted from.
 const Bias16 = struct { db: DeviceBuffer, stamp: host_stamp.Stamp = .{} };
+const ConstEntry = struct { key: usize, db: DeviceBuffer };
 
 /// A queued weight upload for the prefetch thread: memcpy `bytes` (mmap) into a
 /// pinned slot then async-DMA into `db`, recording `ev` (compute waits on it).
@@ -352,6 +354,8 @@ pub const Backend = struct {
     // streaming: under memory pressure the least-recently-used weights are
     // evicted and re-uploaded on next use, see reserveForWeights/evictOneWeight).
     weights: std.AutoHashMapUnmanaged(usize, WeightEntry) = .empty,
+    /// `constBuffer`'s uploads, in upload order, so a mark is a count.
+    consts: std.ArrayList(ConstEntry) = .empty,
     weight_aliases: std.AutoHashMapUnmanaged(usize, WeightAlias) = .empty,
     use_counter: u64 = 0,
     /// Device addresses of cached weights a caller holds across launches (`hold`).
@@ -464,14 +468,9 @@ pub const Backend = struct {
     pf_wake: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
     pf_gen: u64 = 0, // last assigned generation (main-only)
 
-    // fp8-e4m3 GEMM state (opMatmulFp8): the 256-entry e4m3->f32 LUT (uploaded
-    // once), and reused f16 scratch for the decoded weight + converted activations.
-    // Weights stay fp8 in the cache (streaming-friendly); decoded per GEMM into
-    // w16 scratch, activations converted into a16, then the validated f16 buildHgemm.
-    fp8_lut: DeviceBuffer = .{},
-    /// `iq_grid.blob`, the IQ codebook tables, uploaded once on first use. The
-    /// four codebook formats decode nothing without it.
-    iq_tbl: DeviceBuffer = .{},
+    // fp8-e4m3 GEMM scratch (opMatmulFp8): the decoded weight and converted
+    // activations. Weights stay fp8 in the cache (streaming-friendly); decoded per GEMM
+    // into w16, activations converted into a16, then the validated f16 buildHgemm.
     fp8_w16: DeviceBuffer = .{},
     /// The W·A32 weight-only GEMM's f32 weight (`intRowF32`).
     wo_w32: DeviceBuffer = .{},
@@ -654,9 +653,9 @@ pub const Backend = struct {
     // `bq_prep_mods` computes a whole row's scale, `bq_dec_mods` decodes a chunk with it.
     bq_prep_mods: std.AutoHashMapUnmanaged(usize, cu.CUfunction) = .empty,
     bq_dec_mods: std.AutoHashMapUnmanaged(usize, cu.CUfunction) = .empty,
-    /// Per-weight row scales, keyed by the weight's host pointer and output width. A weight's scale is a
+    /// Per-weight row scales, keyed by the weight's host pointer and bit width. A weight's scale is a
     /// property of the weight, so it is computed on first use and kept; only an
-    /// activation's has to be recomputed every call.
+    /// activation's has to be recomputed every call. Evicted with the weight's range.
     bq_scales: std.AutoHashMapUnmanaged(BqScaleKey, DeviceBuffer) = .empty,
     bq_mods_owned: std.ArrayList(ctxmod.Module) = .empty,
     // int4 (W4A4) variants: prep quantizes to s4 and the GEMM is m16n8k64.s4.
@@ -973,6 +972,8 @@ pub const Backend = struct {
         self.dual_fns.deinit(self.gpa);
         for (self.irescale_mods) |mm| if (mm) |m| m.unload(self.ctx);
         inline for (scratch_fields) |f| self.tensorDestroy(&@field(self, f));
+        for (self.consts.items) |*c| self.tensorDestroy(&c.db);
+        self.consts.deinit(self.gpa);
         if (self.ptimer) |t| self.ctx.timerDestroy(t);
         self.ctx.deinit();
         self.gpa.destroy(self.ctx);
@@ -1481,6 +1482,18 @@ pub const Backend = struct {
             self.evictWeightKey(key);
         }
         var synced = false;
+        while (true) {
+            var it = self.bq_scales.keyIterator();
+            const key = while (it.next()) |k| {
+                if (k.ptr >= lo and k.ptr < hi) break k.*;
+            } else break;
+            if (!synced) {
+                _ = self.ctx.api.cuStreamSynchronize(self.ctx.stream);
+                synced = true;
+            }
+            var b = self.bq_scales.fetchRemove(key).?.value;
+            self.tensorDestroy(&b);
+        }
         while (true) {
             var it = self.bias16.keyIterator();
             const key = while (it.next()) |k| {
@@ -2152,23 +2165,41 @@ pub const Backend = struct {
         }
         break :blk names;
     };
-    /// The scratch fields' sizes, then the device bytes of `zeroBias`'s table.
-    pub const ScratchMark = [scratch_fields.len + 1]u64;
+    /// The scratch fields' sizes, the device bytes of `zeroBias`'s table, then how many
+    /// `constBuffer` tables there were.
+    pub const ScratchMark = [scratch_fields.len + 2]u64;
 
     /// The scratch sizes now, for `releaseScratchGrown`.
     pub fn scratchMark(self: *const Backend) ScratchMark {
         var m: ScratchMark = undefined;
         inline for (scratch_fields, 0..) |f, i| m[i] = @field(self, f).size;
         m[scratch_fields.len] = self.zeroBiasDeviceBytes();
+        m[scratch_fields.len + 1] = self.consts.items.len;
         return m;
     }
 
-    /// The bytes every scratch buffer holds, the part of `deviceUsed` that
-    /// `releaseScratchGrown` may free.
+    /// The bytes every scratch buffer and constant table holds, the part of
+    /// `deviceUsed` that `releaseScratchGrown` may free.
     pub fn scratchBytes(self: *const Backend) u64 {
         var n: u64 = self.zeroBiasDeviceBytes();
         inline for (scratch_fields) |f| n += @field(self, f).size;
+        for (self.consts.items) |c| n += c.db.size;
         return n;
+    }
+
+    /// The device copy of `bytes`, a table in the binary's static data (comptime or a
+    /// global), which no model owns and the weight caches refuse. Uploaded on first use
+    /// and counted with the scratch, so `releaseScratchGrown` frees one a forward made.
+    pub fn constBuffer(self: *Backend, bytes: []const u8) Error!DeviceBuffer {
+        const key = @intFromPtr(bytes.ptr);
+        for (self.consts.items) |c| if (c.key == key and c.db.size >= bytes.len) return c.db;
+        if (std.debug.runtime_safety and static_data.supported) std.debug.assert(static_data.contains(bytes));
+        self.consts.ensureUnusedCapacity(self.gpa, 1) catch return error.OutOfMemory;
+        var db = try self.tensorCreate(bytes.len);
+        errdefer self.tensorDestroy(&db);
+        try self.tensorUpload(db, bytes);
+        self.consts.appendAssumeCapacity(.{ .key = key, .db = db });
+        return db;
     }
 
     /// The device copies of `zeroBias`'s table, which the weight cache holds under the
@@ -2211,6 +2242,12 @@ pub const Backend = struct {
             }
         }
         if (self.zeroBiasDeviceBytes() > mark[scratch_fields.len]) self.evictWeightRange(std.mem.sliceAsBytes(self.zero_bias_host));
+        const keep: usize = @intCast(mark[scratch_fields.len + 1]);
+        if (self.consts.items.len > keep) {
+            if (!synced) _ = self.ctx.api.cuStreamSynchronize(self.ctx.stream);
+            for (self.consts.items[keep..]) |*c| self.tensorDestroy(&c.db);
+            self.consts.shrinkRetainingCapacity(keep);
+        }
     }
 
     /// Open a weight scope: weights cached from now on are tagged and
@@ -2331,6 +2368,9 @@ pub const Backend = struct {
         var bit = self.bias16.valueIterator();
         while (bit.next()) |b| self.tensorDestroy(&b.db);
         self.bias16.clearRetainingCapacity();
+        var sit = self.bq_scales.valueIterator();
+        while (sit.next()) |b| self.tensorDestroy(b);
+        self.bq_scales.clearRetainingCapacity();
         self.drainPool();
         self.pinned_bytes = 0;
         self.streamed_bytes = 0;
@@ -2769,10 +2809,7 @@ pub const Backend = struct {
     /// their own dtypes. The weight decodes per call into an `op` scratch (exact in bf16;
     /// f16 holds e4m3 times a typical scale) and runs `opGemm16`.
     pub fn opMatmulFp8(self: *Backend, y: DeviceBuffer, x: DeviceBuffer, m: usize, w_bytes: []const u8, scale: f32, rows: usize, cols: usize, bias: []const f32, op: Dt) Error!void {
-        if (self.fp8_lut.buf == .null_handle) {
-            self.fp8_lut = try self.tensorCreate(256 * 4);
-            try self.tensorUpload(self.fp8_lut, std.mem.sliceAsBytes(&dtypes.f8_e4m3_to_f32_table));
-        }
+        const fp8_lut = try self.constBuffer(std.mem.sliceAsBytes(&dtypes.f8_e4m3_to_f32_table));
         const w_db = try self.cachedWeight(w_bytes);
         {
             self.ptic();
@@ -2780,9 +2817,9 @@ pub const Backend = struct {
             try self.ensureDeviceBuffer(&self.fp8_w16, rows * cols * 2);
             const u = [7]u32{ @intCast(rows * cols), 0, 0, 0, 0, 0, 0 };
             if (op == .bf16)
-                try self.dualPairs("dequant_fp8_bf16", w_db, self.fp8_w16, self.fp8_lut, null, u, .{ scale, 0 }, rows * cols)
+                try self.dualPairs("dequant_fp8_bf16", w_db, self.fp8_w16, fp8_lut, null, u, .{ scale, 0 }, rows * cols)
             else
-                try self.dualPairs("dequant_fp8_f16", w_db, self.fp8_w16, self.fp8_lut, null, u, .{ scale, 0 }, rows * cols);
+                try self.dualPairs("dequant_fp8_f16", w_db, self.fp8_w16, fp8_lut, null, u, .{ scale, 0 }, rows * cols);
         }
         try self.opGemm16(y, 0, x, m, self.fp8_w16.as(op), rows, cols, bias, 1.0, op);
     }
@@ -2893,13 +2930,10 @@ pub const Backend = struct {
         self.ptic();
         defer self.ptoc(.matmul);
         std.debug.assert(cols % 8 == 0);
-        if (self.fp8_lut.buf == .null_handle) {
-            self.fp8_lut = try self.tensorCreate(256 * 4);
-            try self.tensorUpload(self.fp8_lut, std.mem.sliceAsBytes(&dtypes.f8_e4m3_to_f32_table));
-        }
+        const fp8_lut = try self.constBuffer(std.mem.sliceAsBytes(&dtypes.f8_e4m3_to_f32_table));
         const w_db = try self.cachedWeight(w_bytes);
         const f = try self.eltFn(elt.gemv_fp8_ptx, "gemv_fp8");
-        try self.rowLaunch(f, w_db, x, y, self.fp8_lut, .{ @intCast(rows), @intCast(cols), 0, 0, 0, 0 }, .{ scale, 0 }, rows);
+        try self.rowLaunch(f, w_db, x, y, fp8_lut, .{ @intCast(rows), @intCast(cols), 0, 0, 0, 0 }, .{ scale, 0 }, rows);
     }
 
     /// Multi-input fused fp8 GEMV: y[i][rows] f32 = scale * (W @ x_i) for
@@ -2912,13 +2946,10 @@ pub const Backend = struct {
         self.ptic();
         defer self.ptoc(.matmul);
         std.debug.assert(cols % 8 == 0 and rows % 8 == 0 and n >= 1 and n <= 4);
-        if (self.fp8_lut.buf == .null_handle) {
-            self.fp8_lut = try self.tensorCreate(256 * 4);
-            try self.tensorUpload(self.fp8_lut, std.mem.sliceAsBytes(&dtypes.f8_e4m3_to_f32_table));
-        }
+        const fp8_lut = try self.constBuffer(std.mem.sliceAsBytes(&dtypes.f8_e4m3_to_f32_table));
         const w_db = try self.cachedWeight(w_bytes);
         const f = try self.eltFn(elt.gemv_fp8n_ptx, "gemv_fp8n");
-        try self.rowLaunch(f, w_db, x, y, self.fp8_lut, .{ @intCast(rows), @intCast(cols), @intCast(n), 0, 0, 0 }, .{ scale, 0 }, rows / 8);
+        try self.rowLaunch(f, w_db, x, y, fp8_lut, .{ @intCast(rows), @intCast(cols), @intCast(n), 0, 0, 0 }, .{ scale, 0 }, rows / 8);
     }
 
     /// Whether this block-quant dtype has BOTH CUDA entry points a model needs:
@@ -2948,11 +2979,7 @@ pub const Backend = struct {
             .iq2_xxs, .iq2_xs, .iq3_xxs, .iq3_s, .iq4_nl, .iq4_xs => {},
             else => return null,
         }
-        if (self.iq_tbl.buf == .null_handle) {
-            self.iq_tbl = try self.tensorCreate(iq_grid.blob.len);
-            try self.tensorUpload(self.iq_tbl, &iq_grid.blob);
-        }
-        return self.iq_tbl;
+        return try self.constBuffer(&iq_grid.blob);
     }
 
     /// Fused ggml block-quant GEMV for m=1 decode: y[rows] f32 =

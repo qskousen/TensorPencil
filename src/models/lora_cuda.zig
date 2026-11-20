@@ -268,7 +268,7 @@ pub fn applyTarget(be: *Backend, ws: *Workspace, dst: Buf, x: Buf, m: usize, t: 
 
 /// `dst[p][off + o] += g * h[p][o]` over `rows` channels of an `[m][stride]` `dst`.
 pub fn addPlane(be: *Backend, dst: Buf, h: Buf, m: usize, rows: usize, stride: usize, off: usize, g: f32) !void {
-    try be.opKronMix(dst, h, try hostVec(be, &one), m, 1, rows, 1, stride, off, rows, 0, g);
+    try be.opKronMix(dst, h, try be.constBuffer(std.mem.sliceAsBytes(&one)), m, 1, rows, 1, stride, off, rows, 0, g);
 }
 
 const one = [_]f32{1};

@@ -13,6 +13,7 @@ const pipe_cache_file = @import("pipe_cache.zig");
 const builtin = @import("builtin");
 const dynlib = @import("tp_core").dynlib;
 const tp_core = @import("tp_core");
+const static_data = tp_core.static_data;
 const build_options = @import("build_options");
 pub const vk = @import("vk.zig");
 const spv = @import("spv.zig");
@@ -1655,6 +1656,7 @@ const WeightEntry = struct {
 
 /// A `smallBuffer` upload and the host bytes it came from.
 const SmallEntry = struct { db: DeviceBuffer, stamp: host_stamp.Stamp = .{} };
+const ConstEntry = struct { key: usize, db: DeviceBuffer };
 
 /// One storage binding of a recorded descriptor set.
 const Bind = struct { buf: vk.Buffer = .null_handle, off: u64 = 0 };
@@ -1997,6 +1999,11 @@ pub const Context = struct {
     pen_wire: DeviceBuffer = .{ .buf = .null_handle, .mem = .null_handle, .size = 0 },
     /// Small cached device uploads (biases, norm weights), keyed by host ptr.
     small_bufs: std.AutoHashMapUnmanaged(usize, SmallEntry) = .empty,
+    /// `constBuffer`'s uploads, in upload order, so a mark is a count.
+    consts: std.ArrayList(ConstEntry) = .empty,
+    /// The bias `verifyGemms` hands its GEMMs: a field, not a static, since the weight
+    /// caches refuse static data, and the checks' `evictWeights` drops its copy.
+    check_bias: [gemm_check.rows]f32 = @splat(0),
     /// Device-local transposed weight buffers, keyed by host weight pointer,
     /// LRU-evicted when the device memory budget runs out.
     weights: std.AutoHashMapUnmanaged(WeightKey, WeightEntry) = .empty,
@@ -3149,14 +3156,13 @@ pub const Context = struct {
             }
             self.small_bufs.deinit(self.gpa);
         }
-        for ([_]*DeviceBuffer{ &self.x_dev, &self.y_dev, &self.raw_dev, &self.finite_flag, &self.deq_rows, &self.q8_act, &self.deq_f16k, &self.dummy, &self.pen_wire, &self.x_h16, &self.stage_in32, &self.stage_out32, &self.y_pad, &self.i8_xr, &self.i8_scale, &self.i8_x, &self.i8_acc, &self.i8_acc1, &self.i8_acc2, &self.i8_acc3, &self.i8_hadamard, &self.i8_partials, &self.wo32_t, &self.wo32_r, &self.wo32_p, &self.i8_scalecat, &self.w4a8_t, &self.i4_t, &self.nvfp4_w16, &self.pad_zeros }) |db| {
-            if (db.buf != .null_handle) {
-                self.freeDeviceBuffer(db.*);
-            }
+        for (self.consts.items) |c| self.freeDeviceBuffer(c.db);
+        self.consts.deinit(self.gpa);
+        inline for (scratch_fields) |f| {
+            const db = &@field(self, f);
+            if (db.buf != .null_handle) self.freeDeviceBuffer(db.*);
         }
-        for ([_]*HostBuffer{ &self.x_buf, &self.y_buf, &self.bias_buf, &self.staging, &self.readback, &self.batch_up, &self.batch_down }) |hb| {
-            self.destroyHostBuffer(hb);
-        }
+        inline for (host_scratch_fields) |f| self.destroyHostBuffer(&@field(self, f));
         self.d.DestroyDescriptorPool(self.device, self.batch_pool, null);
         self.gpa.free(self.batch_sets);
         self.gpa.free(self.batch_binds);
@@ -4101,6 +4107,24 @@ pub const Context = struct {
         try self.tensorUpload(db, bytes);
         try self.small_bufs.put(self.gpa, key, .{ .db = db, .stamp = host_stamp.take(bytes) });
         self.weight_upload_bytes += db.size;
+        return db.buf;
+    }
+
+    /// The device copy of `bytes`, a table in the binary's static data (comptime or a
+    /// global), which no model owns and the weight caches refuse. Uploaded on first use
+    /// and counted with the scratch, so `releaseScratchGrown` frees one a forward made.
+    pub fn constBuffer(self: *Context, bytes: []const u8) Error!vk.Buffer {
+        const key = @intFromPtr(bytes.ptr);
+        for (self.consts.items) |c| if (c.key == key and c.db.size >= bytes.len) return c.db.buf;
+        if (std.debug.runtime_safety and static_data.supported) std.debug.assert(static_data.contains(bytes));
+        try self.consts.ensureUnusedCapacity(self.gpa, 1);
+        const db = try self.tensorCreate(std.mem.alignForward(u64, bytes.len, 4));
+        errdefer {
+            var mut = db;
+            self.tensorDestroy(&mut);
+        }
+        try self.tensorUpload(db, bytes);
+        self.consts.appendAssumeCapacity(.{ .key = key, .db = db });
         return db.buf;
     }
 
@@ -5845,8 +5869,7 @@ pub const Context = struct {
     fn gemmCheckF16W(self: *Context) Error!bool {
         return self.gemmCheckF32Out(struct {
             fn run(c: *Context, y: DeviceBuffer, x: DeviceBuffer, ws: []const f32) Error!void {
-                const zeros: [gemm_check.rows]f32 = @splat(0);
-                try c.opMatmulCoopF16W(y, 0, x, gemm_check.m, ws, gemm_check.rows, gemm_check.cols, &zeros);
+                try c.opMatmulCoopF16W(y, 0, x, gemm_check.m, ws, gemm_check.rows, gemm_check.cols, &c.check_bias);
             }
         }.run);
     }
@@ -5854,22 +5877,19 @@ pub const Context = struct {
     fn gemmCheckBf16W(self: *Context) Error!bool {
         return self.gemmCheckF32Out(struct {
             fn run(c: *Context, y: DeviceBuffer, x: DeviceBuffer, ws: []const f32) Error!void {
-                const zeros: [gemm_check.rows]f32 = @splat(0);
                 const wb = c.gpa.alloc(u8, ws.len * 2) catch return error.OutOfMemory;
                 defer c.gpa.free(wb);
                 tp_core.dtype.f32ToBf16Row(ws, wb);
-                try c.opMatmulCoopBf16(y, 0, x, gemm_check.m, wb, gemm_check.rows, gemm_check.cols, &zeros);
+                try c.opMatmulCoopBf16(y, 0, x, gemm_check.m, wb, gemm_check.rows, gemm_check.cols, &c.check_bias);
             }
         }.run);
     }
 
     /// Static, because a bias reaches the device by host pointer (`smallBuffer`).
-    const check_zero_bias: [gemm_check.rows]f32 = @splat(0);
-
     /// The fp8 GEMM the checks hold to the known answer: whichever build this device runs.
     fn fp8CheckGemm(self: *Context, y: DeviceBuffer, x: DeviceBuffer, wb: []const u8, scale: f32) Error!void {
         const G = gemm_check;
-        if (self.fp8_wide) return self.opMatmulFp8Wide(y, 0, x, G.m, wb, G.rows, G.cols, scale, &check_zero_bias);
+        if (self.fp8_wide) return self.opMatmulFp8Wide(y, 0, x, G.m, wb, G.rows, G.cols, scale, &self.check_bias);
         return self.opMatmulCoop(y, x, G.m, G.m_pad, wb, G.rows, G.cols, scale);
     }
 
@@ -6576,10 +6596,8 @@ pub const Context = struct {
         return dualGemv(dt);
     }
 
-    /// The codebook blob the four IQ formats decode through, as a raw weight
-    /// buffer (`iq_grid.blob` is a stable comptime address, so the pointer-keyed
-    /// weight cache holds it like any other). Null for every format whose decode
-    /// is arithmetic, whose kernels leave the table slot unread.
+    /// The codebook blob the four IQ formats decode through. Null for every format
+    /// whose decode is arithmetic, whose kernels leave the table slot unread.
     fn iqTable(self: *Context, dt: @import("tp_core").dtype.DType) Error!?DeviceBuffer {
         switch (dt) {
             // The four grid formats, plus the two that index the 16-value
@@ -6587,7 +6605,7 @@ pub const Context = struct {
             .iq2_xxs, .iq2_xs, .iq3_xxs, .iq3_s, .iq4_nl, .iq4_xs => {},
             else => return null,
         }
-        return .{ .buf = try self.weightBufferRaw(&iq_grid.blob), .mem = .null_handle, .size = 0 };
+        return .{ .buf = try self.constBuffer(&iq_grid.blob), .mem = .null_handle, .size = 0 };
     }
 
     /// Whether `opEmbedGather` reads an embedding table stored at `dt`.
@@ -6844,7 +6862,7 @@ pub const Context = struct {
         const elems = rows * cols;
         // fp8 decodes through its e4m3 table, unscaled (`f0`): every e4m3 value is exact
         // at 16 bits, and the per-tensor scale is the caller's to apply after the GEMM.
-        const tbl: ?DeviceBuffer = if (dt == .f8_e4m3) .{ .buf = try self.smallBuffer(std.mem.sliceAsBytes(&fp8_table)), .mem = .null_handle, .size = 0 } else try self.iqTable(dt);
+        const tbl: ?DeviceBuffer = if (dt == .f8_e4m3) .{ .buf = try self.constBuffer(std.mem.sliceAsBytes(&fp8_table)), .mem = .null_handle, .size = 0 } else try self.iqTable(dt);
         try self.opElt(entry, w_db, self.deq_rows, tbl, null, .{ .u0 = @intCast(elems), .u6 = self.noiseKey(w_bytes), .f0 = 1.0, .f1 = self.weight_noise.sigma() }, elems / 2, 1, 1);
         if (bench_bq_skip == .pack) return self.deq_f16k.buf;
 
@@ -7431,31 +7449,39 @@ pub const Context = struct {
         _ = self.d.DeviceWaitIdle(self.device);
     }
 
-    /// The per-call scratch, each grown to the largest call it served and kept: the
-    /// host-visible staging (allocated like device memory and counted with it), then
-    /// the device buffers. A grow-on-demand buffer missing here stays at its largest
-    /// size after a vision tower's encode.
-    const host_scratch_fields = [_][]const u8{ "x_buf", "y_buf", "bias_buf", "staging", "readback", "batch_up", "batch_down" };
-    const scratch_fields = [_][]const u8{
-        "x_dev",       "y_dev",       "x_h16",  "stage_in32", "stage_out32", "y_pad",   "raw_dev",
-        "deq_rows",    "q8_act",      "deq_f16k", "i8_xr",    "i8_scale",    "i8_x",    "i8_acc",
-        "i8_acc1",     "i8_acc2",     "i8_acc3", "i8_partials", "wo32_t",    "wo32_r",  "wo32_p",
-        "i8_scalecat", "w4a8_t",      "i4_t",   "nvfp4_w16", "pad_zeros",
-    };
-    pub const ScratchMark = [host_scratch_fields.len + scratch_fields.len]u64;
+    /// Every `HostBuffer` field (host-visible staging, allocated like device memory and
+    /// counted with it), then every `DeviceBuffer` field: scratch grown on demand or a
+    /// table made on first use, each recreated when null, so any may be freed between
+    /// calls. A buffer that must survive that cannot be a plain field here.
+    const host_scratch_fields = fieldsOf(HostBuffer);
+    const scratch_fields = fieldsOf(DeviceBuffer);
+
+    fn fieldsOf(comptime T: type) []const []const u8 {
+        const info = @typeInfo(Context).@"struct";
+        var names: []const []const u8 = &.{};
+        for (info.field_names, info.field_types) |name, F| {
+            if (F == T) names = names ++ &[_][]const u8{name};
+        }
+        return names;
+    }
+
+    /// The scratch fields' sizes, then how many `constBuffer` tables there were.
+    pub const ScratchMark = [host_scratch_fields.len + scratch_fields.len + 1]u64;
 
     /// The scratch sizes now, for `releaseScratchGrown`.
     pub fn scratchMark(self: *const Context) ScratchMark {
         var m: ScratchMark = undefined;
         inline for (host_scratch_fields ++ scratch_fields, 0..) |f, i| m[i] = @field(self, f).size;
+        m[m.len - 1] = self.consts.items.len;
         return m;
     }
 
-    /// The bytes every scratch buffer holds, the part of `device_used` that
-    /// `releaseScratchGrown` may free.
+    /// The bytes every scratch buffer and constant table holds, the part of
+    /// `device_used` that `releaseScratchGrown` may free.
     pub fn scratchBytes(self: *const Context) u64 {
         var n: u64 = 0;
         inline for (host_scratch_fields ++ scratch_fields) |f| n += @field(self, f).size;
+        for (self.consts.items) |c| n += c.db.size;
         return n;
     }
 
@@ -7487,6 +7513,12 @@ pub const Context = struct {
                 db.* = .{ .buf = .null_handle, .mem = .null_handle, .size = 0 };
                 db.dt = dt;
             }
+        }
+        const keep: usize = @intCast(mark[mark.len - 1]);
+        if (self.consts.items.len > keep) {
+            if (!waited) _ = self.d.DeviceWaitIdle(self.device);
+            for (self.consts.items[keep..]) |c| self.freeDeviceBuffer(c.db);
+            self.consts.shrinkRetainingCapacity(keep);
         }
     }
 

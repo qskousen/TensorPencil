@@ -12051,6 +12051,75 @@ fn loraRestackTest(arena: std.mem.Allocator, io: Io, stdout: *Io.Writer, ckpt: [
     try stdout.print("ok\n", .{});
 }
 
+/// Forwards to `child` and records every allocation, so a device check can evict what it
+/// handed the pointer-keyed device caches the way a model's unload does, then hold the
+/// device to `Held`. Not thread-safe, like the arena it wraps.
+const HostTrack = struct {
+    child: std.mem.Allocator,
+    ranges: std.ArrayList([]const u8) = .empty,
+
+    fn allocator(self: *HostTrack) std.mem.Allocator {
+        return .{ .ptr = self, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
+    }
+
+    fn note(self: *HostTrack, p: [*]u8, len: usize) bool {
+        self.ranges.append(std.heap.page_allocator, p[0..len]) catch return false;
+        return true;
+    }
+
+    fn alloc(ctx: *anyopaque, len: usize, a: std.mem.Alignment, ra: usize) ?[*]u8 {
+        const self: *HostTrack = @ptrCast(@alignCast(ctx));
+        const p = self.child.rawAlloc(len, a, ra) orelse return null;
+        if (!self.note(p, len)) {
+            self.child.rawFree(p[0..len], a, ra);
+            return null;
+        }
+        return p;
+    }
+
+    fn resize(ctx: *anyopaque, memory: []u8, a: std.mem.Alignment, new_len: usize, ra: usize) bool {
+        const self: *HostTrack = @ptrCast(@alignCast(ctx));
+        if (new_len > memory.len and !self.note(memory.ptr, new_len)) return false;
+        return self.child.rawResize(memory, a, new_len, ra);
+    }
+
+    fn remap(ctx: *anyopaque, memory: []u8, a: std.mem.Alignment, new_len: usize, ra: usize) ?[*]u8 {
+        const self: *HostTrack = @ptrCast(@alignCast(ctx));
+        const p = self.child.rawRemap(memory, a, new_len, ra) orelse return null;
+        // Too late to refuse: a lost record shows as held bytes, not as a pass.
+        _ = self.note(p, new_len);
+        return p;
+    }
+
+    fn free(ctx: *anyopaque, memory: []u8, a: std.mem.Alignment, ra: usize) void {
+        const self: *HostTrack = @ptrCast(@alignCast(ctx));
+        self.child.rawFree(memory, a, ra);
+    }
+
+    /// Evict every device copy keyed inside a recorded allocation, overlapping and
+    /// abutting ones merged first so each cache is scanned a handful of times.
+    fn evictAll(self: *HostTrack, backend: anytype) void {
+        const r = self.ranges.items;
+        std.mem.sort([]const u8, r, {}, struct {
+            fn lt(_: void, x: []const u8, y: []const u8) bool {
+                return @intFromPtr(x.ptr) < @intFromPtr(y.ptr);
+            }
+        }.lt);
+        var i: usize = 0;
+        while (i < r.len) {
+            const lo = @intFromPtr(r[i].ptr);
+            var hi = lo + r[i].len;
+            i += 1;
+            while (i < r.len and @intFromPtr(r[i].ptr) <= hi) : (i += 1) hi = @max(hi, @intFromPtr(r[i].ptr) + r[i].len);
+            backend.evictWeightRange(@as([*]const u8, @ptrFromInt(lo))[0 .. hi - lo]);
+        }
+    }
+
+    fn deinit(self: *HostTrack) void {
+        self.ranges.deinit(std.heap.page_allocator);
+    }
+};
+
 /// Forwards to `child`, failing every allocation from the `fail_at`-th on; the count
 /// is shared by every thread the session runs.
 const FaultAllocator = struct {
@@ -12088,15 +12157,29 @@ const FaultAllocator = struct {
 /// fused-linear shapes `lora-cuda-test` uses and every rank real files ship. No
 /// checkpoint. Exits 1 on any failure.
 fn loraVkTest(arena: std.mem.Allocator, io: Io, stdout: *Io.Writer) !void {
-    const lora = TensorPencil.models.lora;
-    const lora_gpu = TensorPencil.models.lora_gpu;
-    const Weight = TensorPencil.ops.matmul.Weight;
     const ctx = TensorPencil.gpu.Context.init(arena, io) catch |err| {
         try stdout.print("vulkan unavailable: {t}\n", .{err});
         std.process.exit(1);
     };
     defer ctx.deinit();
     try stdout.print("== lora-vk-test ==\nvulkan device: {s}\n", .{ctx.deviceName()});
+    var track: HostTrack = .{ .child = arena };
+    defer track.deinit();
+    const mark = ctx.scratchMark();
+    const before = Held.ofVk(ctx);
+    try loraVkChecks(track.allocator(), io, stdout, ctx);
+    if (try heldAfter(ctx, &track, mark, before, stdout, "lora-vk-test") != 0) {
+        try stdout.print("FAILED\n", .{});
+        try stdout.flush();
+        std.process.exit(1);
+    }
+    try stdout.print("OK\n", .{});
+}
+
+fn loraVkChecks(arena: std.mem.Allocator, io: Io, stdout: *Io.Writer, ctx: *TensorPencil.gpu.Context) !void {
+    const lora = TensorPencil.models.lora;
+    const lora_gpu = TensorPencil.models.lora_gpu;
+    const Weight = TensorPencil.ops.matmul.Weight;
 
     const m: usize = 150;
     const mpad = std.mem.alignForward(usize, m, 128);
@@ -12109,7 +12192,8 @@ fn loraVkTest(arena: std.mem.Allocator, io: Io, stdout: *Io.Writer) !void {
     const zb = try arena.alloc(f32, 32768);
     @memset(zb, 0);
 
-    const Case = struct { name: []const u8, in_dim: usize, out: usize, rank: usize, groups: usize, split: usize };
+    // `diff`: a full-weight diff beside the factors, the path a LyCORIS `diff` takes.
+    const Case = struct { name: []const u8, in_dim: usize, out: usize, rank: usize, groups: usize, split: usize, diff: bool = false };
     var cases: std.ArrayList(Case) = .empty;
     // A fused qkv split three ways into block-diagonal factors, an fc1 asked for in two
     // halves, plain linears; then every rank real files ship, padded as `Sidecar.load`
@@ -12118,6 +12202,7 @@ fn loraVkTest(arena: std.mem.Allocator, io: Io, stdout: *Io.Writer) !void {
         .{ .name = "qkv", .in_dim = 3072, .out = 3 * 3072, .rank = 96, .groups = 3, .split = 3 },
         .{ .name = "fc1", .in_dim = 3072, .out = 2 * 8192, .rank = 64, .groups = 1, .split = 2 },
         .{ .name = "out", .in_dim = 3072, .out = 3072, .rank = 128, .groups = 1, .split = 1 },
+        .{ .name = "diff", .in_dim = 3072, .out = 3072, .rank = 64, .groups = 1, .split = 1, .diff = true },
     });
     for ([_]usize{ 8, 32, 96, 128 }) |rank| for ([_][2]usize{ .{ 3072, 3072 }, .{ 4096, 1024 }, .{ 1280, 320 } }) |sh|
         try cases.append(arena, .{ .name = "rank sweep", .in_dim = sh[0], .out = sh[1], .rank = rank, .groups = 1, .split = 1 });
@@ -12137,8 +12222,13 @@ fn loraVkTest(arena: std.mem.Allocator, io: Io, stdout: *Io.Writer) !void {
             d.* = try lora.padRank(arena, f.*);
             d.out_off = f.out_off;
         }
-        const host_t: lora.Target = .{ .factors = file_f, .in_dim = c.in_dim, .out_dim = c.out, .scale = scale, .tag = c.name };
-        const t: lora.Target = .{ .factors = dev_f, .in_dim = c.in_dim, .out_dim = c.out, .scale = scale, .tag = c.name };
+        const diffs: []const lora.Diff = if (c.diff) blk: {
+            const d = try arena.alloc(u8, c.out * c.in_dim * 2);
+            for (0..d.len / 2) |k| std.mem.writeInt(u16, d[k * 2 ..][0..2], f32ToBf16(rnd.floatNorm(f32) * 0.002), .little);
+            break :blk try arena.dupe(lora.Diff, &.{.{ .w = Weight.init(d, .bf16, c.out, c.in_dim) }});
+        } else &.{};
+        const host_t: lora.Target = .{ .factors = file_f, .diffs = diffs, .in_dim = c.in_dim, .out_dim = c.out, .scale = scale, .tag = c.name };
+        const t: lora.Target = .{ .factors = dev_f, .diffs = diffs, .in_dim = c.in_dim, .out_dim = c.out, .scale = scale, .tag = c.name };
         if (!lora_gpu.supported(&t)) {
             try stdout.print("FAIL: {s} has no device path\n", .{c.name});
             std.process.exit(1);
@@ -12167,7 +12257,7 @@ fn loraVkTest(arena: std.mem.Allocator, io: Io, stdout: *Io.Writer) !void {
             const base = try arena.alloc(f32, mpad * n);
             for (base) |*v| v.* = rnd.floatNorm(f32) * 0.01;
             try ctx.tensorUpload(yd, std.mem.sliceAsBytes(base));
-            try lora_gpu.apply(ctx, &scratch, zb, yd, xd, m, &t, strength, r * n, n);
+            try lora_gpu.applyTarget(ctx, &scratch, zb, yd, xd, m, &t, strength, r * n, n);
             const got = try arena.alloc(f32, mpad * n);
             try ctx.tensorDownload(yd, std.mem.sliceAsBytes(got));
             var l2_ref: f64 = 0;
@@ -12200,7 +12290,6 @@ fn loraVkTest(arena: std.mem.Allocator, io: Io, stdout: *Io.Writer) !void {
         try stdout.print("FAILED\n", .{});
         std.process.exit(1);
     };
-    try stdout.print("OK\n", .{});
 }
 
 /// `lora-cuda-test`: the device LoRA sidecar against its host twin, at the real
@@ -12213,16 +12302,30 @@ fn loraVkTest(arena: std.mem.Allocator, io: Io, stdout: *Io.Writer) !void {
 /// merged LoRA, so host-agrees-with-device closes the loop.
 fn loraCudaTest(arena: std.mem.Allocator, io: Io, stdout: *Io.Writer, libs: bool) !void {
     const cuda = TensorPencil.gpu.cuda;
-    const lora = TensorPencil.models.lora;
-    const lora_cuda = TensorPencil.models.lora_cuda;
-    const Weight = TensorPencil.ops.matmul.Weight;
-
     var be = (if (libs) cuda.Backend.initLibs(arena) else cuda.Backend.init(arena)) catch |err| {
         try stdout.print("cuda unavailable: {t}\n", .{err});
         return;
     };
     defer be.deinit();
     try stdout.print("== lora-cuda-test ==\ncuda device: {s} (kernels: {t})\n", .{ be.deviceName(), be.kernels });
+    var track: HostTrack = .{ .child = arena };
+    defer track.deinit();
+    const mark = be.scratchMark();
+    const before = Held.ofCuda(be);
+    try loraCudaChecks(track.allocator(), io, stdout, be);
+    if (try heldAfter(be, &track, mark, before, stdout, "lora-cuda-test") != 0) {
+        try stdout.print("FAILED\n", .{});
+        try stdout.flush();
+        std.process.exit(1);
+    }
+    try stdout.print("OK\n", .{});
+}
+
+fn loraCudaChecks(arena: std.mem.Allocator, io: Io, stdout: *Io.Writer, be: *TensorPencil.gpu.cuda.Backend) !void {
+    const cuda = TensorPencil.gpu.cuda;
+    const lora = TensorPencil.models.lora;
+    const lora_cuda = TensorPencil.models.lora_cuda;
+    const Weight = TensorPencil.ops.matmul.Weight;
 
     // The real turbo LoRA's shapes, plus the fused qkv split into its three
     // block-diagonal factors. `m` is deliberately not 128-aligned: `opGemmBf16`
@@ -12231,11 +12334,13 @@ fn loraCudaTest(arena: std.mem.Allocator, io: Io, stdout: *Io.Writer, libs: bool
     const hidden: usize = 5376;
     const inner: usize = 7168;
     const ffn: usize = 14336;
-    const cases = [_]struct { name: []const u8, in_dim: usize, out: usize, rank: usize, groups: usize }{
+    // `diff`: a full-weight diff beside the factors, the path a LyCORIS `diff` takes.
+    const cases = [_]struct { name: []const u8, in_dim: usize, out: usize, rank: usize, groups: usize, diff: bool = false }{
         .{ .name = "attn.qkv_proj", .in_dim = hidden, .out = 3 * inner, .rank = 384, .groups = 3 },
         .{ .name = "attn.out_proj", .in_dim = inner, .out = hidden, .rank = 128, .groups = 1 },
         .{ .name = "mlp.fc1", .in_dim = hidden, .out = 2 * ffn, .rank = 128, .groups = 1 },
         .{ .name = "mlp.fc2", .in_dim = ffn, .out = hidden, .rank = 128, .groups = 1 },
+        .{ .name = "diff", .in_dim = 3072, .out = 3072, .rank = 64, .groups = 1, .diff = true },
     };
     const m: usize = 150;
     const scale: f32 = 0.0625;
@@ -12265,7 +12370,12 @@ fn loraCudaTest(arena: std.mem.Allocator, io: Io, stdout: *Io.Writer, libs: bool
                 .out_off = g * go,
             };
         }
-        const t: lora.Target = .{ .factors = factors, .in_dim = c.in_dim, .out_dim = c.out, .scale = scale, .tag = c.name };
+        const diffs: []const lora.Diff = if (c.diff) blk: {
+            const d = try arena.alloc(u8, c.out * c.in_dim * 2);
+            for (0..d.len / 2) |k| std.mem.writeInt(u16, d[k * 2 ..][0..2], f32ToBf16(rnd.floatNorm(f32) * 0.002), .little);
+            break :blk try arena.dupe(lora.Diff, &.{.{ .w = Weight.init(d, .bf16, c.out, c.in_dim) }});
+        } else &.{};
+        const t: lora.Target = .{ .factors = factors, .diffs = diffs, .in_dim = c.in_dim, .out_dim = c.out, .scale = scale, .tag = c.name };
         if (!lora_cuda.supported(&t)) {
             try stdout.print("FAIL: {s} shapes have no device path\n", .{c.name});
             return error.Unsupported;
@@ -12320,7 +12430,7 @@ fn loraCudaTest(arena: std.mem.Allocator, io: Io, stdout: *Io.Writer, libs: bool
 
             try be.beginBatch();
             errdefer if (be.batching()) be.abortBatch();
-            try lora_cuda.applyRange(be, &ws, yd, xd, m, &t, strength, r.off, r.n);
+            try lora_cuda.applyTarget(be, &ws, yd, xd, m, &t, strength, r.off, r.n, .{});
             try be.endBatch();
 
             const got = try arena.alloc(f32, m * r.n);
@@ -12473,7 +12583,9 @@ fn loraCudaTest(arena: std.mem.Allocator, io: Io, stdout: *Io.Writer, libs: bool
                     try stdout.print("  rank {d:>3} (pad {d:>3})  {d:>5} -> {d:>5}  {s:<6} A  {t} in/out  rel {e}\n", .{ rank, rank_pad, sh.in, sh.out, if (int8_a) "int8" else "bf16", sdt, rel });
                 }
             }
-            be.evictWeights();
+            // By range, as a stack's unload does: dropping the whole cache would also
+            // drop whatever no unload reaches, which the held check is there to see.
+            for ([_][]const u8{ a_b, b_b, pad_f[0].a.bytes, pad_f[0].b.bytes }) |b| be.evictWeightRange(b);
         }
     }
 
@@ -12491,7 +12603,6 @@ fn loraCudaTest(arena: std.mem.Allocator, io: Io, stdout: *Io.Writer, libs: bool
         defer ws.deinit(be);
         try loraDtypeSweep(arena, io, stdout, LoraCudaDev{ .be = be, .ws = &ws, .has_f32 = be.kernels == .libs });
     }
-    try stdout.print("OK\n", .{});
 }
 
 /// The factor-dtype half of `lora-cuda-test` and `lora-vk-test`: every factor dtype a
@@ -12590,13 +12701,15 @@ fn loraDtypeSweep(arena: std.mem.Allocator, io: Io, stdout: *Io.Writer, dev: any
                 const xdt = arm.x;
                 lora.device_math = mt;
                 lora.operand = arm.operand;
-                const xd = try dev.upload(try encode.act(arena, x, xdt), xdt);
+                var xd = try dev.upload(try encode.act(arena, x, xdt), xdt);
+                defer dev.free(&xd);
                 var l2_ref: f64 = 0;
                 var l2_err: f64 = 0;
                 for (0..c.split) |r| {
                     const zeros = try arena.alloc(f32, m * n);
                     @memset(zeros, 0);
-                    const yd = try dev.upload(try encode.act(arena, zeros, xdt), xdt);
+                    var yd = try dev.upload(try encode.act(arena, zeros, xdt), xdt);
+                    defer dev.free(&yd);
                     try dev.apply(&t, yd, xd, m, r * n, n);
                     const got = try dev.download(arena, yd, m * n * xdt.bytes());
                     for (0..m) |i| for (0..n) |j| {
@@ -12614,7 +12727,6 @@ fn loraDtypeSweep(arena: std.mem.Allocator, io: Io, stdout: *Io.Writer, dev: any
             try stdout.print("\n", .{});
             try stdout.flush();
         }
-        dev.evict();
     }
     // f32 math on an f32 activation sums in f32 in another order than the host: ~1e-6.
     // Everything else rounds the activation, the factor or the output to 16 bits. An
@@ -12651,8 +12763,8 @@ const LoraCudaDev = struct {
         try d.be.tensorDownload(b, out);
         return out;
     }
-    fn evict(d: LoraCudaDev) void {
-        d.be.evictWeights();
+    fn free(d: LoraCudaDev, b: *Buf) void {
+        d.be.tensorDestroy(b);
     }
 };
 
@@ -12678,7 +12790,9 @@ const LoraVkDev = struct {
         try d.ctx.tensorDownload(b, out);
         return out;
     }
-    fn evict(_: LoraVkDev) void {}
+    fn free(d: LoraVkDev, b: *Buf) void {
+        d.ctx.tensorDestroy(b);
+    }
 };
 
 /// `velocity-diff <ckpt> [--text-encoder P] [--text-encoder-2 P] [--vae P] [--size N]
@@ -13044,18 +13158,41 @@ fn linTestEmulated(stdout: *Io.Writer, io: Io, gpa: std.mem.Allocator, arena: st
 /// Exits 1 on any failure.
 /// `shape` is { m, rows, cols } of the main weight set (`--shape M ROWS COLS`).
 fn linVkTest(arena: std.mem.Allocator, io: Io, stdout: *Io.Writer, shape: [3]usize) !void {
-    const gpu_mod = TensorPencil.gpu;
-    const ops = TensorPencil.ops;
-    const lin_gpu = TensorPencil.models.lin_gpu;
-    const gpa = std.heap.smp_allocator;
-
-    const ctx = gpu_mod.Context.init(arena, io) catch |err| {
+    const ctx = TensorPencil.gpu.Context.init(arena, io) catch |err| {
         try stdout.print("vulkan unavailable: {t}\n", .{err});
         std.process.exit(1);
     };
     defer ctx.deinit();
     try stdout.print("== lin-vk-test ==\nvulkan device: {s}\n", .{ctx.deviceName()});
     try ctx.writeCoopStatus(stdout);
+    var track: HostTrack = .{ .child = arena };
+    defer track.deinit();
+    const mark = ctx.scratchMark();
+    const before = Held.ofVk(ctx);
+    var failures = try linVkChecks(track.allocator(), io, stdout, ctx, shape);
+    failures += try heldAfter(ctx, &track, mark, before, stdout, "lin-vk-test");
+    try stdout.print("{s}\n", .{if (failures == 0) "OK" else "FAILED"});
+    try stdout.flush();
+    if (failures != 0) std.process.exit(1);
+}
+
+/// After a device check: evict what its host allocations put in the device caches, as a
+/// model's unload does, free the scratch it grew, and count a failure unless the device
+/// holds exactly what it held before (`Held`).
+fn heldAfter(backend: anytype, track: *HostTrack, mark: anytype, before: Held, stdout: *Io.Writer, name: []const u8) !usize {
+    track.evictAll(backend);
+    backend.releaseScratchGrown(mark);
+    const now = if (@TypeOf(backend) == *TensorPencil.gpu.Context) Held.ofVk(backend) else Held.ofCuda(backend);
+    var bad = false;
+    try before.report(now, stdout, name, &bad);
+    return @intFromBool(bad);
+}
+
+fn linVkChecks(arena: std.mem.Allocator, io: Io, stdout: *Io.Writer, ctx: *TensorPencil.gpu.Context, shape: [3]usize) !usize {
+    const gpu_mod = TensorPencil.gpu;
+    const ops = TensorPencil.ops;
+    const lin_gpu = TensorPencil.models.lin_gpu;
+    const gpa = std.heap.smp_allocator;
 
     const m, const rows, const cols = shape;
     try stdout.print("m {d}, rows {d}, cols {d}\n", .{ m, rows, cols });
@@ -13208,9 +13345,7 @@ fn linVkTest(arena: std.mem.Allocator, io: Io, stdout: *Io.Writer, shape: [3]usi
     }
     failures += try attnRowsGroupedCheck(ctx, arena, stdout);
     failures += try fusedPrepCheck(ctx, io, arena, stdout);
-    try stdout.print("{s}\n", .{if (failures == 0) "OK" else "FAILED"});
-    try stdout.flush();
-    if (failures != 0) std.process.exit(1);
+    return failures;
 }
 
 /// `vk-wo-bench`: one int8 convrot linear three ways through `lin_gpu`, alternating in
@@ -13471,18 +13606,30 @@ fn attnRowsGroupedCheck(ctx: *TensorPencil.gpu.Context, arena: std.mem.Allocator
 /// quantizes, to catch one that returns garbage. Exits 1 on any failure.
 fn linCudaTest(arena: std.mem.Allocator, io: Io, stdout: *Io.Writer, libs: bool) !void {
     const cuda = TensorPencil.gpu.cuda;
-    const ops = TensorPencil.ops;
-    const lin_cuda = TensorPencil.models.lin_cuda;
-    const dtype = TensorPencil.dtype;
-    const Weight = ops.matmul.Weight;
-    const gpa = std.heap.smp_allocator;
-
     var be = (if (libs) cuda.Backend.initLibs(arena) else cuda.Backend.init(arena)) catch |err| {
         try stdout.print("cuda unavailable: {t}\n", .{err});
         std.process.exit(1);
     };
     defer be.deinit();
     try stdout.print("== lin-cuda-test ==\ncuda device: {s} (kernels: {t})\n", .{ be.deviceName(), be.kernels });
+    var track: HostTrack = .{ .child = arena };
+    defer track.deinit();
+    const mark = be.scratchMark();
+    const before = Held.ofCuda(be);
+    var failures = try linCudaChecks(track.allocator(), io, stdout, be, libs);
+    failures += try heldAfter(be, &track, mark, before, stdout, "lin-cuda-test");
+    try stdout.print("{s}\n", .{if (failures == 0) "OK" else "FAILED"});
+    try stdout.flush();
+    if (failures != 0) std.process.exit(1);
+}
+
+fn linCudaChecks(arena: std.mem.Allocator, io: Io, stdout: *Io.Writer, be: *TensorPencil.gpu.cuda.Backend, libs: bool) !usize {
+    const cuda = TensorPencil.gpu.cuda;
+    const ops = TensorPencil.ops;
+    const lin_cuda = TensorPencil.models.lin_cuda;
+    const dtype = TensorPencil.dtype;
+    const Weight = ops.matmul.Weight;
+    const gpa = std.heap.smp_allocator;
 
     // An out-of-memory eviction must not take a weight an op still reads: one held
     // across launches (a conv's bands), or one fetched since the last launch.
@@ -13888,10 +14035,7 @@ fn linCudaTest(arena: std.mem.Allocator, io: Io, stdout: *Io.Writer, libs: bool)
         if (libs) try stdout.print("conv pipe vs the library GEMM: {d} of {d} within the reorder bound  {s}\n", .{ piped - off_bound, piped, if (off_bound == 0) "ok" else "FAIL" });
         try stdout.print("conv stride 1 vs cpu: {d} off  {s}\n", .{ off_cpu, if (off_cpu == 0) "ok" else "FAIL" });
     }
-
-    try stdout.print("{s}\n", .{if (failures == 0) "OK" else "FAILED"});
-    try stdout.flush();
-    if (failures != 0) std.process.exit(1);
+    return failures;
 }
 
 /// A device conv output at its stored width, widened to f32.
@@ -15232,15 +15376,17 @@ const H3VaeTest = struct {
     fn init(arena: std.mem.Allocator) !H3VaeTest {
         const h3vae = TensorPencil.models.minimax_h3_vae;
         const image = std.c.getenv("TP_VAE_IMAGE") != null;
-        var st = try TensorPencil.SafeTensors.initFromSlice(arena, if (image)
+        // A heap copy: the device weight caches refuse the binary's static data.
+        const bytes = try arena.dupe(u8, if (image)
             @embedFile("models/assets/minimax_h3_image_vae.safetensors")
         else
             @embedFile("models/assets/minimax_h3_vae.safetensors"));
+        var st = try TensorPencil.SafeTensors.initFromSlice(arena, bytes);
         errdefer st.deinit();
         // The image fixture is 128 wide, where the release is 1024.
         const cfg = if (image) try h3vae.Config.detectWith(.{ .safetensors = &st }, 128) else try h3vae.Config.detect(.{ .safetensors = &st });
-        // The weights point into the embedded bytes, not into `st`, so both can
-        // be returned by value.
+        // The weights point into `bytes`, not into `st`, so both can be returned by
+        // value.
         const dec = try h3vae.VideoDecoder.loadAs(arena, .{ .safetensors = &st }, cfg);
         return .{ .st = st, .dec = dec, .image = image };
     }

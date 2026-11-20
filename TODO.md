@@ -527,9 +527,15 @@
   was open (one mark per encoder lifetime; freeing per forward cost 5-17% on Vulkan). Before a
   backend hosts a CUDA-graph-capturing model beside an embed encoder, give it per-owner
   scratch accounting, or that close frees scratch the graph reads
-- static or backend-owned host buffers handed to `smallBuffer`/`cachedWeight` outlive every
-  model eviction (the zero-bias table and gemma2's static ones were two): grep the device
-  forwards for `smallBuffer` of a `const` array or backend field and give each a held check
+- CUDA's other host-pointer-keyed side maps (`weight_aliases`; `bq_scales` until now) were
+  missed by the range eviction: audit every map in `cuda/backend.zig` and `context.zig` keyed
+  by a host address for range eviction, and consider one keyed-cache abstraction so a new one
+  cannot skip it
+- the Vulkan fp8 LUT path (`opMatmulFp8Wide`, devices that flush f16 subnormals) has no held
+  check that reaches it on the 3090: run lin-vk-test with `force_fp8_wide`, or on the Arc/AMD
+  boxes
+- held checks cover lin-*-test and lora-*-test; the per-family forward commands
+  (`*-cuda-test` / `*-vk-test`) still have none. Extend `HostTrack` + `heldAfter` to them
 - cuBLASLt 16-bit-D GEMMs WITHOUT a bias that per-shape timing cannot recover: f16
   64x3072x12288 1.3x, 512x1280x5120 1.08x, bf16 m=154/256 k 3-4k 1.11-1.27x
   (`lt16-bench --zero-bias` still runs the epilogue, so time an unbiased GEMM directly). With

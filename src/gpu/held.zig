@@ -1,7 +1,8 @@
-//! What a one-off device forward (a tower or encoder) must leave as it found: every
-//! device byte outside the scratch buffers, exactly, and no scratch grown. Scratch is
-//! apart because one that grew is freed whole, so the total alone can hide a held
-//! buffer behind a freed one.
+//! What a one-off device forward (a tower, an encoder, a device check) must leave as it
+//! found once its owner's host buffers are evicted: every device byte outside the scratch
+//! buffers, exactly, and no scratch grown. Scratch is apart because one that grew is freed
+//! whole, so the total alone can hide a held buffer behind a freed one. The backend's
+//! constant tables (`constBuffer`) count as scratch: shared by every model, owned by none.
 
 const std = @import("std");
 const Context = @import("context.zig").Context;
@@ -29,13 +30,13 @@ pub const Held = struct {
     }
 
     pub fn report(before: Held, now: Held, out: *std.Io.Writer, name: []const u8, bad: *bool) !void {
-        try out.print("{s:<9} held after encode {d} B, scratch {d} -> {d} B\n", .{ name, before.heldBytes(now), before.scratch, now.scratch });
+        try out.print("{s:<9} held after {d} B, scratch {d} -> {d} B\n", .{ name, before.heldBytes(now), before.scratch, now.scratch });
         if (!before.ok(now)) bad.* = true;
     }
 
     /// For a test: fails, printing both sides, unless `ok`.
     pub fn expectOk(before: Held, now: Held) !void {
-        errdefer std.debug.print("held after encode {d} B, scratch {d} -> {d} B\n", .{ before.heldBytes(now), before.scratch, now.scratch });
+        errdefer std.debug.print("held after {d} B, scratch {d} -> {d} B\n", .{ before.heldBytes(now), before.scratch, now.scratch });
         try std.testing.expect(before.ok(now));
     }
 };

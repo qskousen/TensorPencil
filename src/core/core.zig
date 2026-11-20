@@ -20,6 +20,7 @@ pub const filemap = @import("filemap.zig");
 pub const diskspace = @import("diskspace.zig");
 pub const dynlib = @import("dynlib.zig");
 pub const rawtty = @import("rawtty.zig");
+pub const static_data = @import("static_data.zig");
 pub const safetensors = @import("safetensors.zig");
 pub const gguf = @import("gguf.zig");
 pub const pth = @import("pth.zig");
@@ -79,6 +80,7 @@ test {
     _ = diskspace;
     _ = dynlib;
     _ = rawtty;
+    _ = static_data;
     _ = safetensors;
     _ = gguf;
     _ = pth;

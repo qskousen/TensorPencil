@@ -50,10 +50,6 @@ const eps: f32 = 1e-5;
 /// (512 MiB -> 128 MiB each at 1 MP). The MLP is per-row so chunks are independent.
 const mlp_tile: usize = 2048;
 
-/// The bias of the text-fusion linears, which have none. Static: the weight cache keys
-/// on its address, which a per-call allocation would hand to the next upload.
-const txt_zero_bias: [txt_mlp_dim]f32 = @splat(0);
-
 /// Use the tensor-core GQA attention path (hgemm+softmax_row) instead of the
 /// naive one-thread-per-(q,head) kernel. On by default, it is O(seq²) faster on
 /// the tensor cores and the naive path is O(seq²) latency-bound. Toggle for A/B.
@@ -99,22 +95,22 @@ const TxtScratch = struct {
 /// One text-fusion linear, under `Plan.tower`: every dense weight and the integer
 /// weights expanded to f16 on the f16 tensor cores, so the text-fusion precision is f16's
 /// whatever the checkpoint stores, with its LoRA hits.
-fn txtGemm(be: *Backend, stack: ?*const lora_mod.Stack, y: DeviceBuffer, x: DeviceBuffer, m: usize, w: Weight, bias: []const f32) !void {
+fn txtGemm(be: *Backend, stack: ?*const lora_mod.Stack, y: DeviceBuffer, x: DeviceBuffer, m: usize, w: Weight, bias: ?[]const f32) !void {
     try lin_cuda.towerLinear(be, y, x, m, w, bias, stack);
 }
 
 /// One TextFusionBlock on the backend: x += attn(rmsnorm(x)); x += mlp(rmsnorm(x)).
 /// `x_d` holds n_seqs sequences of seq_len rows of txt_dim (no RoPE, no mask, no
 /// modulation). qkNorm with hd=txt_dim is a plain per-row RMS-norm×weight.
-fn txtBlockCuda(be: *Backend, stack: ?*const lora_mod.Stack, blk: anytype, x_d: DeviceBuffer, s: *const TxtScratch, zero: []const f32, n_seqs: usize, seq_len: usize) !void {
+fn txtBlockCuda(be: *Backend, stack: ?*const lora_mod.Stack, blk: anytype, x_d: DeviceBuffer, s: *const TxtScratch, n_seqs: usize, seq_len: usize) !void {
     const rows = n_seqs * seq_len;
 
     // --- attention ---
     try be.qkNorm(x_d, s.normed, try normBuf(be, blk.prenorm), rows, txt_dim, eps);
-    try txtGemm(be, stack, s.q, s.normed, rows, blk.attn.wq, zero);
-    try txtGemm(be, stack, s.k, s.normed, rows, blk.attn.wk, zero);
-    try txtGemm(be, stack, s.v, s.normed, rows, blk.attn.wv, zero);
-    try txtGemm(be, stack, s.g, s.normed, rows, blk.attn.gate, zero);
+    try txtGemm(be, stack, s.q, s.normed, rows, blk.attn.wq, null);
+    try txtGemm(be, stack, s.k, s.normed, rows, blk.attn.wk, null);
+    try txtGemm(be, stack, s.v, s.normed, rows, blk.attn.wv, null);
+    try txtGemm(be, stack, s.g, s.normed, rows, blk.attn.gate, null);
     try be.qkNorm(s.q, s.q, try normBuf(be, blk.attn.qnorm), rows * txt_heads, hd, eps);
     try be.qkNorm(s.k, s.k, try normBuf(be, blk.attn.knorm), rows * txt_heads, hd, eps);
     // Each of the n_seqs sequences attends only within itself (12-long layerwise,
@@ -125,15 +121,15 @@ fn txtBlockCuda(be: *Backend, stack: ?*const lora_mod.Stack, blk: anytype, x_d: 
         try be.attn(s.q.viewBytes(off), s.k.viewBytes(off), s.v.viewBytes(off), s.attn.viewBytes(off), seq_len, seq_len, txt_heads, txt_heads, hd, attn_scale, false);
     }
     try be.sigmoidMul(s.attn, s.g, rows * txt_dim);
-    try txtGemm(be, stack, s.t1, s.attn, rows, blk.attn.wo, zero);
+    try txtGemm(be, stack, s.t1, s.attn, rows, blk.attn.wo, null);
     try be.opAdd(x_d, s.t1, rows * txt_dim);
 
     // --- mlp (swiglu) ---
     try be.qkNorm(x_d, s.normed, try normBuf(be, blk.postnorm), rows, txt_dim, eps);
-    try txtGemm(be, stack, s.gate, s.normed, rows, blk.mlp.gate, zero);
-    try txtGemm(be, stack, s.up, s.normed, rows, blk.mlp.up, zero);
+    try txtGemm(be, stack, s.gate, s.normed, rows, blk.mlp.gate, null);
+    try txtGemm(be, stack, s.up, s.normed, rows, blk.mlp.up, null);
     try be.siluMul(s.gate, s.up, rows * txt_mlp_dim);
-    try txtGemm(be, stack, s.t1, s.gate, rows, blk.mlp.down, zero);
+    try txtGemm(be, stack, s.t1, s.gate, rows, blk.mlp.down, null);
     try be.opAdd(x_d, s.t1, rows * txt_dim);
 }
 
@@ -175,13 +171,11 @@ pub fn textTokensCuda(model: *const DiT, be: *Backend, io: std.Io, gpa: std.mem.
 
     try be.tensorUpload(x_d, std.mem.sliceAsBytes(cond));
 
-    const zero: []const f32 = &txt_zero_bias;
-
     // Layerwise blocks: seq_txt independent 12-long sequences (across the encoder
     // layer axis per token).
     try be.beginBatch();
     errdefer if (be.batching()) be.abortBatch();
-    for (&model.txt_layerwise) |*blk| try txtBlockCuda(be, stack, blk, x_d, &s, zero, seq_txt, txt_layers);
+    for (&model.txt_layerwise) |*blk| try txtBlockCuda(be, stack, blk, x_d, &s, seq_txt, txt_layers);
     try be.endBatch();
 
     // Projector: collapse the 12-layer axis (projected[tok][d] = Σ_l pw[l]*x[tok*12+l][d]).
@@ -205,7 +199,7 @@ pub fn textTokensCuda(model: *const DiT, be: *Backend, io: std.Io, gpa: std.mem.
 
     try be.beginBatch();
     // Refiner blocks: one sequence of length seq_txt.
-    for (&model.txt_refiner) |*blk| try txtBlockCuda(be, stack, blk, x_d, &s, zero, 1, seq_txt);
+    for (&model.txt_refiner) |*blk| try txtBlockCuda(be, stack, blk, x_d, &s, 1, seq_txt);
 
     // txtmlp: rmsnorm -> Linear(2560->6144) -> geluTanh -> Linear(6144->6144).
     try be.qkNorm(x_d, s.normed, try normBuf(be, model.txtmlp_norm), seq_txt, txt_dim, eps);

@@ -107,7 +107,7 @@ pub fn kronMix(ctx: *gpu.Context, y: Buf, h: Buf, w1: Buf, rows: usize, ol: usiz
 
 /// `dst[p][off + o] += g * h[p][o]` over `rows` channels of an `[m][stride]` `dst`.
 pub fn addPlane(ctx: *gpu.Context, dst: Buf, h: Buf, m: usize, rows: usize, stride: usize, off: usize, g: f32) !void {
-    try kronMix(ctx, dst, h, try hostVec(ctx, &one), m, 1, rows, 1, stride, off, rows, 0, g);
+    try kronMix(ctx, dst, h, .{ .buf = try ctx.constBuffer(std.mem.sliceAsBytes(&one)), .mem = .null_handle, .size = 4 }, m, 1, rows, 1, stride, off, rows, 0, g);
 }
 
 /// Groups `[j0, j0 + im)` of `src` (`[h][w][ci]`) stacked as `[im][h + 1][w][in_n]` with

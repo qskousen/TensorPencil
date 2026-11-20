@@ -1009,6 +1009,16 @@ A comptime generator returning `struct { inline fn run(...) void {...} }.run` as
 parameter that takes a function accepts an inline one that way (the dual kernel table's
 `quant.GemvN(.q4_k).run`).
 
+## A comptime-known local `const` array lives in static data, not on the stack
+
+`const zeros: [256]f32 = @splat(0);` inside a function is a comptime value, and taking
+its address gives a pointer into the binary's read-only data, the same as a module-level
+`const`. It is never freed and keeps its address for the life of the process, which is
+what made such tables look safe to hand the pointer-keyed device caches: nothing
+recycles the address. The trap is the other way round: no model owns the bytes, so no
+model's eviction reaches the device copy. The caches refuse static data in safety-checked
+builds (`core/static_data.zig`); a table goes through `constBuffer`.
+
 ## A Windows host: things that only break there
 
 - **0.16 could not emit a SPIR-V object from a Compile step on a Windows host**
