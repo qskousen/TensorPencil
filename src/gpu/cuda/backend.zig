@@ -321,6 +321,10 @@ const PfTest = struct {
 /// path may still reclaim them when they are the only available weights.
 const evict_min_size: u64 = 4 << 20;
 
+/// Room `pinMeasured` leaves for streamed weights, in units of the largest weight: the
+/// one in use, the next, and slack for the deferred frees.
+const stream_window_weights = 4;
+
 /// A weight buffer evicted but not yet freed: its `ev` (recorded on the compute
 /// stream at eviction) signals once the weight's last GEMM finishes, at which
 /// point cuMemFree is safe. Deferring the free avoids a per-eviction full sync,
@@ -439,6 +443,8 @@ pub const Backend = struct {
     weight_tag: ?ctxmod.MemTag = null,
     /// Largest single `tensorCreate` request seen (see `largestAllocation`).
     max_alloc_bytes: u64 = 0,
+    /// Largest weight buffer the cache has held, the unit `pinMeasured`'s window is in.
+    max_weight_bytes: u64 = 0,
     /// Live-VRAM floor kept free by first-touch pinning (pinNew) and prefetch
     /// (prefetchWeight). pin_budget is computed BEFORE the per-image working set
     /// (activations + attention scratch, gigabytes at high resolution) is
@@ -1351,6 +1357,25 @@ pub const Backend = struct {
         return self.ctx.device_used;
     }
 
+    /// Raise the pin cap to what the budget holds beside a measured `working_set`, a
+    /// `margin` and a few weights of streaming room; the new cap, or null when it would
+    /// not rise. Room a cap set before the first forward over-reserved can only hold
+    /// streamed weights, which a forward's fixed walk evicts before reaching them
+    /// again, so it saves no upload until a re-uploaded weight pins into it. Never
+    /// lowered; an over-commit is what the budget ceiling's demotion rung is for.
+    pub fn pinMeasured(self: *Backend, working_set: u64, margin: u64) ?u64 {
+        if (self.min_weights or self.pin_budget == std.math.maxInt(u64)) return null;
+        const total = if (self.budget_override > 0)
+            self.budget_override
+        else if (self.ctx.memGetInfo()) |mi| mi.free + self.ctx.device_used else return null;
+        const cap = total -| (working_set + margin + stream_window_weights * self.max_weight_bytes);
+        if (cap <= self.pin_budget) return null;
+        self.pin_budget = cap;
+        // The floor stood in for a working set not yet allocated; it is now.
+        self.pin_floor = @min(self.pin_floor, margin);
+        return cap;
+    }
+
     /// Host-to-device weight bytes this backend has uploaded so far, prefetched or
     /// on a miss. A step's difference is what re-streamed during it, which no
     /// cache count can say: a weight that is not cached may be one nobody reads.
@@ -1761,6 +1786,7 @@ pub const Backend = struct {
     /// handful of sizes every step, and cuMemAlloc/cuMemFree under an active
     /// DMA queue cost more than the transfers they serve.
     fn weightBufAcquire(self: *Backend, size: u64, pinned: bool) Error!DeviceBuffer {
+        self.max_weight_bytes = @max(self.max_weight_bytes, size);
         if (self.poolPop(size)) |db| {
             if (pinned) self.streamed_bytes -|= size; // leaves streamed circulation
             return db;
@@ -8257,6 +8283,59 @@ test "every block quant's dual device decode matches ggml" {
             try std.testing.expectApproxEqAbs(@as(f32, @floatCast(acc)), y[r], 3e-3);
         }
     }
+}
+
+// Gated on a CUDA device: under a budget, a pin cap set before the working set existed
+// leaves room that streamed weights only churn through, and `pinMeasured` turns it into
+// pins, so only what cannot fit re-uploads each pass.
+test "pinMeasured pins the room a guessed reserve left to streaming" {
+    const gpa = std.testing.allocator;
+    const be = try test_device.cudaBackend(gpa);
+    defer be.deinit();
+    const n = 24;
+    const size = 8 << 20;
+    var hosts: [n][]u8 = undefined;
+    for (&hosts, 0..) |*h, i| {
+        h.* = try gpa.alloc(u8, size);
+        @memset(h.*, @intCast(i));
+    }
+    defer for (hosts) |h| gpa.free(h);
+    // The cache keys on these host buffers, so it lets go of them before they are freed.
+    defer be.evictWeights();
+
+    var ws = try be.tensorCreate(64 << 20);
+    defer be.tensorDestroy(&ws);
+    const working_set = be.deviceUsed();
+    be.budget_override = working_set + 16 * size;
+    be.pin_budget = 4 * size;
+
+    const Scan = struct {
+        fn run(b: *Backend, hs: []const []u8) !u64 {
+            const before = b.weightUploadBytes();
+            for (hs) |h| {
+                _ = try b.cachedWeight(h);
+                b.ctx.launch_seq += 1; // the op that read it
+            }
+            return b.weightUploadBytes() - before;
+        }
+    };
+    for (0..2) |_| _ = try Scan.run(be, &hosts);
+    const guessed = try Scan.run(be, &hosts);
+
+    const margin = size;
+    const cap = be.pinMeasured(working_set, margin) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(16 * size - margin - stream_window_weights * size, cap);
+    for (0..2) |_| _ = try Scan.run(be, &hosts);
+    const measured = try Scan.run(be, &hosts);
+
+    errdefer std.debug.print("uploads per pass: guessed {d} MiB, measured {d} MiB; pinned {d} MiB\n", .{ guessed >> 20, measured >> 20, be.pinnedWeightBytes() >> 20 });
+    try std.testing.expectEqual(@as(u64, cap), be.pinnedWeightBytes());
+    // Every weight past the pins re-uploads each pass, and nothing pinned does.
+    try std.testing.expectEqual(@as(u64, n * size - 4 * size), guessed);
+    try std.testing.expectEqual(@as(u64, n * size - cap), measured);
+    try std.testing.expect(be.deviceUsed() <= be.budget_override);
+    // Nothing left to raise.
+    try std.testing.expectEqual(@as(?u64, null), be.pinMeasured(working_set, margin));
 }
 
 // Gated on a CUDA device: a weight dropped while its prefetch is still queued must not

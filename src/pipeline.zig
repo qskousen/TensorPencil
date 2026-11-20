@@ -9109,6 +9109,18 @@ pub const Session = struct {
         });
     }
 
+    /// Pin what the budget holds once the working set is measured, after the peer has
+    /// had its chance to raise the budget; `armDenoiserResidency` could only guess it.
+    fn replanDenoiserPin(self: *Session, working_set: u64) void {
+        const b = self.cu_be orelse return;
+        if (b.pinnedWeightBytes() >= self.denoiserPayloadLen()) return;
+        const before = b.pin_budget;
+        const cap = b.pinMeasured(working_set, reserve_margin) orelse return;
+        std.log.info("[diff-vram] after step 2: working set {d}MB, {d}MB re-uploaded in the step: pin cap {d} -> {d}MB", .{
+            working_set >> 20, self.streamedDenoiserBytes() >> 20, before >> 20, cap >> 20,
+        });
+    }
+
     const PinRoom = struct { free: u64, evictable: u64, total: u64 };
 
     /// Room a pin can reach right now: live free VRAM plus our own evictable
@@ -9268,6 +9280,7 @@ pub const Session = struct {
                     return err;
                 };
                 try self.checkFinite(.denoiser, v, i);
+                if (i == 1) self.replanDenoiserPin(self.liveWorkingSet());
                 // Euler for flow matching: the trajectory derivative IS the velocity.
                 const dt = sigmas[i + 1] - sigmas[i];
                 for (x, v) |*xi, vi| xi.* += dt * vi;
@@ -12042,7 +12055,10 @@ pub const Session = struct {
                 ws_peak = @max(ws_peak, self.liveWorkingSet());
                 // Step 1 uploads everything once; from step 2 an upload is a re-upload.
                 if (i >= 1) self.step_upload.store(self.weightUploads() - uploads_before, .release);
-                if (i == 1) self.topUpDenoiserResidency(opts.reclaim, ws_peak);
+                if (i == 1) {
+                    self.topUpDenoiserResidency(opts.reclaim, ws_peak);
+                    self.replanDenoiserPin(ws_peak);
+                }
                 if (opts.on_step) |p| {
                     // Live-preview decode allocations (taew weights + scratch) are
                     // working memory, not DiT.

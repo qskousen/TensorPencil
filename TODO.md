@@ -206,7 +206,18 @@
   is still its own pass (~1.5 ms of a ~21 ms 1024x1024 decode): `coopmat.ConvGemm` has no
   binding left for the residual in the shared 4-buffer layout
 - even a tiny bit of offloading of gemma4 31b is extremely slow
-- diffusion model weights are "bouncing" during steps, vram-wise
+- vulkan: diffusion under a `--vram-budget` pins nothing (`armDenoiserResidency` /
+  `replanDenoiserPin` are CUDA-only), so the whole denoiser re-uploads every forward: SDXL
+  1024 at 5 GiB re-uploads 9.7 GB/step, 5.25 s/step vs 1.31 fitting. Needs a pin cap on the
+  Vulkan context plus a pin-demotion rung in `createBuffer`'s budget refusal (CUDA's
+  `reclaimRung` has one) before pinning is safe; validate on the AMD and Intel boxes
+- gui: the VRAM meter's DiT segment is `memTagUsed(.dit)` (pins plus the streaming window
+  and deferred frees), so under a squeeze it still moves ~0.7 GB within each step. Draw
+  `pinnedWeightBytes` solid and the rest as a "streaming" band
+- diffusion: `armDenoiserResidency` reserves `attn_scratch_budget` + 512 MB (2.5 GB) even
+  under a budget, where attention scratch is capped at budget/4 and SDXL 1024 measures
+  638 MB, so the first two steps of a squeezed image stream ~2.2 GB more than needed until
+  `replanDenoiserPin` runs. Also: the H3 clip-loop `replanDenoiserPin` call is unmeasured
 - cond noise: a trajectory axis (noise varying over the denoising steps; high sigma sets
   composition, low sigma texture). Needs a per-step re-upload on each device session
   (5 families x 2 backends), or `Cond.Schedule` with K buckets at K sessions' worth of
