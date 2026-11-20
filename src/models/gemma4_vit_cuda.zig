@@ -5,6 +5,7 @@
 
 const std = @import("std");
 const lin_cuda = @import("lin_cuda.zig");
+const tower_cuda = @import("tower_cuda.zig");
 const gemma4_vit = @import("gemma4_vit.zig");
 const gemma4_vit_dev = @import("gemma4_vit_dev.zig");
 const cuda = @import("tp_gpu").cuda;
@@ -23,11 +24,8 @@ fn sized(b: Buf, off_bytes: usize, size: usize) Buf {
 /// Same contract as gemma4_vit.Vit.encode.
 pub fn encode(vit: *const Vit, be: *Backend, io: std.Io, gpa: std.mem.Allocator, rgb: []const u8, width: usize, height: usize) !Vit.Encoded {
     _ = io;
-    be.weightScopeBegin();
-    defer {
-        be.weightScopeEnd();
-        be.freeConvScratch();
-    }
+    const scope = tower_cuda.Scope.begin(be);
+    defer scope.end(be);
     var d: Dev = .{ .be = be, .gpa = gpa, .cfg = vit.cfg };
     defer d.deinit();
     return gemma4_vit_dev.encode(&d, vit, gpa, rgb, width, height);

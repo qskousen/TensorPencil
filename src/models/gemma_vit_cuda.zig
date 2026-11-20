@@ -4,6 +4,7 @@
 
 const std = @import("std");
 const lin_cuda = @import("lin_cuda.zig");
+const tower_cuda = @import("tower_cuda.zig");
 const gemma_vit = @import("gemma_vit.zig");
 const gemma_vit_dev = @import("gemma_vit_dev.zig");
 const cuda = @import("tp_gpu").cuda;
@@ -22,12 +23,8 @@ pub fn encode(vit: *const Vit, be: *Backend, io: std.Io, gpa: std.mem.Allocator,
     const np = cfg.side() * cfg.side();
 
     // ViT weights and scratch are scoped, so nothing image-sized stays under the LLM.
-    be.weightScopeBegin();
-    defer {
-        be.weightScopeEnd();
-        be.freeAttnScratch();
-        be.freeConvScratch();
-    }
+    const scope = tower_cuda.Scope.begin(be);
+    defer scope.end(be);
     var d: Dev = .{ .be = be, .cfg = cfg, .hd_pad = hd_pad };
     defer d.deinit();
     const sizes = [_]usize{

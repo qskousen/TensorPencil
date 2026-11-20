@@ -8467,21 +8467,24 @@ fn vitReport(out: *Io.Writer, name: []const u8, ref: []const f32, got: []const f
     if (!(min_cos > floor)) fail.* = true;
 }
 
-/// What a Vulkan tower encode must leave as it found: every device byte outside the
-/// scratch buffers, exactly. Scratch is apart because one that grew is freed whole, so
-/// the total alone can hide a held buffer behind a freed one.
-const VkHeld = struct {
+/// What a tower encode must leave as it found: every device byte outside the scratch
+/// buffers, exactly, and no scratch grown. Scratch is apart because one that grew is
+/// freed whole, so the total alone can hide a held buffer behind a freed one.
+const Held = struct {
     used: u64,
     scratch: u64,
 
-    fn of(ctx: *const TensorPencil.gpu.Context) VkHeld {
+    fn ofVk(ctx: *const TensorPencil.gpu.Context) Held {
         return .{ .used = ctx.device_used, .scratch = ctx.scratchBytes() };
     }
 
-    fn report(before: VkHeld, out: *Io.Writer, ctx: *const TensorPencil.gpu.Context, bad: *bool) !void {
-        const now = of(ctx);
+    fn ofCuda(be: *TensorPencil.gpu.cuda.Backend) Held {
+        return .{ .used = be.deviceUsed(), .scratch = be.scratchBytes() };
+    }
+
+    fn report(before: Held, now: Held, out: *Io.Writer, name: []const u8, bad: *bool) !void {
         const held = @as(i64, @intCast(now.used - now.scratch)) - @as(i64, @intCast(before.used - before.scratch));
-        try out.print("vulkan    held after encode {d} B, scratch {d} -> {d} B\n", .{ held, before.scratch, now.scratch });
+        try out.print("{s:<9} held after encode {d} B, scratch {d} -> {d} B\n", .{ name, held, before.scratch, now.scratch });
         if (held != 0 or now.scratch > before.scratch) bad.* = true;
     }
 };
@@ -8521,17 +8524,19 @@ fn vit35Test(arena: std.mem.Allocator, io: Io, stdout: *Io.Writer, path: []const
             continue;
         };
         defer be.deinit();
+        const before = Held.ofCuda(be);
         var got = try models.vit35_cuda.encode(&vit, be, arena, &pixels, w, h);
         defer got.deinit(arena);
         try vitReport(stdout, if (libs) "cuda" else "zig-cuda", want.embeds, got.embeds, pd, 0.999, &bad);
+        try before.report(Held.ofCuda(be), stdout, if (libs) "cuda" else "zig-cuda", &bad);
     }
     if (TensorPencil.gpu.Context.init(arena, io)) |ctx| {
         defer ctx.deinit();
-        const before = VkHeld.of(ctx);
+        const before = Held.ofVk(ctx);
         var got = try models.vit35_gpu.encode(&vit, ctx, arena, &pixels, w, h);
         defer got.deinit(arena);
         try vitReport(stdout, "vulkan", want.embeds, got.embeds, pd, 0.999, &bad);
-        try before.report(stdout, ctx, &bad);
+        try before.report(Held.ofVk(ctx), stdout, "vulkan", &bad);
     } else |err| try stdout.print("vulkan: unavailable ({t})\n", .{err});
     try stdout.flush();
     if (bad) std.process.exit(1);
@@ -8574,17 +8579,19 @@ fn gemma4VitTest(arena: std.mem.Allocator, io: Io, stdout: *Io.Writer, path: []c
                     continue;
                 };
                 defer be.deinit();
+                const before = Held.ofCuda(be);
                 var got = try Cuda.encode(&vit, be, io_, a, px, w, h);
                 defer got.deinit(a);
                 try vitReport(out, if (libs) "cuda" else "zig-cuda", want.embeds, got.embeds, pd, floor, &bad);
+                try before.report(Held.ofCuda(be), out, if (libs) "cuda" else "zig-cuda", &bad);
             }
             if (TensorPencil.gpu.Context.init(a, io_)) |ctx| {
                 defer ctx.deinit();
-                const before = VkHeld.of(ctx);
+                const before = Held.ofVk(ctx);
                 var got = try Gpu.encode(&vit, ctx, io_, a, px, w, h);
                 defer got.deinit(a);
                 try vitReport(out, "vulkan", want.embeds, got.embeds, pd, floor, &bad);
-                try before.report(out, ctx, &bad);
+                try before.report(Held.ofVk(ctx), out, "vulkan", &bad);
             } else |err| try out.print("vulkan: unavailable ({t})\n", .{err});
             return bad;
         }
@@ -8630,19 +8637,21 @@ fn gemmaVitTest(arena: std.mem.Allocator, io: Io, stdout: *Io.Writer, path: []co
             continue;
         };
         defer be.deinit();
+        const before = Held.ofCuda(be);
         var got = try models.gemma_vit_cuda.encode(&vit, be, io, arena, &pixels, w, h);
         defer got.deinit(arena);
         try vitReport(stdout, if (libs) "cuda" else "zig-cuda", want.embeds, got.embeds, pd, 0.999, &bad);
+        try before.report(Held.ofCuda(be), stdout, if (libs) "cuda" else "zig-cuda", &bad);
     }
     if (TensorPencil.gpu.Context.init(arena, io)) |ctx| {
         defer ctx.deinit();
         var dev = try models.gemma_vit_gpu.VitGpu.load(arena, &vit);
         defer dev.deinit();
-        const before = VkHeld.of(ctx);
+        const before = Held.ofVk(ctx);
         var got = try dev.encode(ctx, io, arena, &pixels, w, h);
         defer got.deinit(arena);
         try vitReport(stdout, "vulkan", want.embeds, got.embeds, pd, 0.999, &bad);
-        try before.report(stdout, ctx, &bad);
+        try before.report(Held.ofVk(ctx), stdout, "vulkan", &bad);
     } else |err| try stdout.print("vulkan: unavailable ({t})\n", .{err});
     try stdout.flush();
     if (bad) std.process.exit(1);

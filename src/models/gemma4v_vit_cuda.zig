@@ -36,10 +36,8 @@ pub fn encode(vit: *const Vit, be: *Backend, io: std.Io, gpa: std.mem.Allocator,
 /// encodes many images (an embedding index). The weights borrow `vit`, which must
 /// outlive them.
 pub fn encodeResident(vit: *const Vit, be: *Backend, io: std.Io, gpa: std.mem.Allocator, rgb: []const u8, width: usize, height: usize) !Vit.Encoded {
-    defer {
-        be.freeAttnScratch();
-        be.freeConvScratch();
-    }
+    const mark = be.scratchMark();
+    defer be.releaseScratchGrown(mark);
     var d: Dev = .{ .be = be, .cfg = vit.cfg };
     defer d.deinit();
     return gemma4v_vit_dev.encode(&d, vit, io, gpa, rgb, width, height);

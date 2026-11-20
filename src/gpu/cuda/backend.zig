@@ -971,58 +971,8 @@ pub const Backend = struct {
         self.sage_fns.deinit(self.gpa);
         if (self.dual_mod) |m| m.unload(self.ctx);
         self.dual_fns.deinit(self.gpa);
-        self.tensorDestroy(&self.fp8_lut);
-        self.tensorDestroy(&self.iq_tbl);
-        self.tensorDestroy(&self.fp8_w16);
-        self.tensorDestroy(&self.wo_w32);
-        self.tensorDestroy(&self.rot_act);
-        self.tensorDestroy(&self.fp8_a16);
-        self.tensorDestroy(&self.q8_act);
-        self.tensorDestroy(&self.pen_wire);
-        self.tensorDestroy(&self.conv_w16);
-        self.tensorDestroy(&self.conv_a16);
-        self.tensorDestroy(&self.conv_c);
-        self.tensorDestroy(&self.hg_wpad);
-        self.tensorDestroy(&self.hg_zero);
-        self.tensorDestroy(&self.conv_stage);
-        self.tensorDestroy(&self.conv_wk);
-        self.tensorDestroy(&self.i8_x);
-        self.tensorDestroy(&self.i8_rot);
-        self.tensorDestroy(&self.i8_scale);
-        self.tensorDestroy(&self.i8_acc);
-        self.tensorDestroy(&self.w4a8_i8);
-        self.tensorDestroy(&self.f4_sa);
-        self.tensorDestroy(&self.f4_sb);
-        self.tensorDestroy(&self.bq_i8);
-        self.tensorDestroy(&self.lora_lo);
-        self.tensorDestroy(&self.lora_hi);
-        self.tensorDestroy(&self.lora_out);
-        self.tensorDestroy(&self.lora_in);
-        self.tensorDestroy(&self.lin_x32);
-        self.tensorDestroy(&self.lin_xs);
-        self.tensorDestroy(&self.lin_y32);
-        self.tensorDestroy(&self.finite_flag);
-        self.tensorDestroy(&self.cudnn_q16);
-        self.tensorDestroy(&self.cudnn_k16);
-        self.tensorDestroy(&self.cudnn_v16);
-        self.tensorDestroy(&self.cudnn_o16);
-        self.tensorDestroy(&self.cudnn_ws);
-        self.tensorDestroy(&self.fa_q16);
-        self.tensorDestroy(&self.fa_k16);
-        self.tensorDestroy(&self.fa_v16);
         for (self.irescale_mods) |mm| if (mm) |m| m.unload(self.ctx);
-        self.tensorDestroy(&self.attn_qh);
-        self.tensorDestroy(&self.attn_kh);
-        self.tensorDestroy(&self.attn_vth);
-        self.tensorDestroy(&self.attn_s);
-        self.tensorDestroy(&self.attn_p);
-        self.tensorDestroy(&self.attn_md);
-        self.tensorDestroy(&self.attn_oh);
-        self.tensorDestroy(&self.xattn_qp);
-        self.tensorDestroy(&self.xattn_kp);
-        self.tensorDestroy(&self.xattn_vp);
-        self.tensorDestroy(&self.xattn_op);
-        inline for (.{ "sage_q8", "sage_k8", "sage_v8", "sage_qs", "sage_ks", "sage_vs", "sage_vmax", "sage_anchor" }) |f| self.tensorDestroy(&@field(self, f));
+        inline for (scratch_fields) |f| self.tensorDestroy(&@field(self, f));
         if (self.ptimer) |t| self.ctx.timerDestroy(t);
         self.ctx.deinit();
         self.gpa.destroy(self.ctx);
@@ -2178,23 +2128,66 @@ pub const Backend = struct {
         }
     }
 
-    /// Free the tensor-core attention scratch (the ~seq² scores plane dominates).
-    /// The VAE calls this after its mid-block attention so the plane doesn't stay
-    /// resident through the 8× upsampling. Syncs first (recorded ops may read it).
+    /// Free the attention scratch (the ~seq² scores plane dominates). The VAE calls
+    /// this after its mid-block attention so the plane doesn't stay resident through
+    /// the 8x upsampling. Syncs first (recorded ops may read it).
     pub fn freeAttnScratch(self: *Backend) void {
         _ = self.ctx.api.cuStreamSynchronize(self.ctx.stream);
-        self.tensorDestroy(&self.attn_qh);
-        self.tensorDestroy(&self.attn_kh);
-        self.tensorDestroy(&self.attn_vth);
-        self.tensorDestroy(&self.attn_s);
-        self.tensorDestroy(&self.attn_p);
-        self.tensorDestroy(&self.attn_md);
-        self.tensorDestroy(&self.attn_oh);
-        self.tensorDestroy(&self.xattn_qp);
-        self.tensorDestroy(&self.xattn_kp);
-        self.tensorDestroy(&self.xattn_vp);
-        self.tensorDestroy(&self.xattn_op);
-        inline for (.{ "sage_q8", "sage_k8", "sage_v8", "sage_qs", "sage_ks", "sage_vs", "sage_vmax", "sage_anchor" }) |f| self.tensorDestroy(&@field(self, f));
+        inline for (.{
+            "attn_qh",   "attn_kh",   "attn_vth",  "attn_s",    "attn_p",  "attn_md",   "attn_oh",
+            "xattn_qp",  "xattn_kp",  "xattn_vp",  "xattn_op",  "fa_q16",  "fa_k16",    "fa_v16",
+            "cudnn_q16", "cudnn_k16", "cudnn_v16", "cudnn_o16", "sage_q8", "sage_k8",   "sage_v8",
+            "sage_qs",   "sage_ks",   "sage_vs",   "sage_vmax", "sage_anchor",
+        }) |f| self.tensorDestroy(&@field(self, f));
+    }
+
+    /// Every `DeviceBuffer` field: scratch grown by `ensureDeviceBuffer` or a table made
+    /// on first use, each recreated when null, so any may be freed between calls. A
+    /// buffer that must survive that cannot be a plain `DeviceBuffer` field here.
+    const scratch_fields = blk: {
+        const info = @typeInfo(Backend).@"struct";
+        var names: []const []const u8 = &.{};
+        for (info.field_names, info.field_types) |name, T| {
+            if (T == DeviceBuffer) names = names ++ &[_][]const u8{name};
+        }
+        break :blk names;
+    };
+    pub const ScratchMark = [scratch_fields.len]u64;
+
+    /// The scratch sizes now, for `releaseScratchGrown`.
+    pub fn scratchMark(self: *const Backend) ScratchMark {
+        var m: ScratchMark = undefined;
+        inline for (scratch_fields, 0..) |f, i| m[i] = @field(self, f).size;
+        return m;
+    }
+
+    /// The bytes every scratch buffer holds, the part of `deviceUsed` that
+    /// `releaseScratchGrown` may free.
+    pub fn scratchBytes(self: *const Backend) u64 {
+        var n: u64 = 0;
+        inline for (scratch_fields) |f| n += @field(self, f).size;
+        return n;
+    }
+
+    /// Free every scratch buffer that grew since `mark`: what a one-off forward (a
+    /// vision tower) sized must not stay resident under the model that runs next, which
+    /// regrows what it needs. A buffer that did not grow keeps its address, so a
+    /// captured graph reading it stays valid. Not inside a capture.
+    pub fn releaseScratchGrown(self: *Backend, mark: ScratchMark) void {
+        std.debug.assert(!self.capturing);
+        var synced = false;
+        inline for (scratch_fields, 0..) |f, i| {
+            const db = &@field(self, f);
+            if (db.size > mark[i]) {
+                if (!synced) {
+                    _ = self.ctx.api.cuStreamSynchronize(self.ctx.stream);
+                    synced = true;
+                }
+                const dt = db.dt;
+                self.tensorDestroy(db);
+                db.dt = dt;
+            }
+        }
     }
 
     /// Open a weight scope: weights cached from now on are tagged and

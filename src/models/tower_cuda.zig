@@ -117,6 +117,23 @@ pub const Dev = struct {
     }
 };
 
+/// What a one-off tower encode leaves behind, undone: `begin` before the encode, `end`
+/// after it. The weights it cached and the scratch it grew are freed, so nothing
+/// image-sized stays under the LLM and no cache entry outlives the caller's model.
+pub const Scope = struct {
+    mark: Backend.ScratchMark,
+
+    pub fn begin(be: *Backend) Scope {
+        be.weightScopeBegin();
+        return .{ .mark = be.scratchMark() };
+    }
+
+    pub fn end(s: Scope, be: *Backend) void {
+        be.weightScopeEnd();
+        be.releaseScratchGrown(s.mark);
+    }
+};
+
 /// Free every device copy made of `model`'s weights and vectors
 /// (`tower.forEachHostBuffer`), before the host buffers they key on are freed.
 pub fn evictModel(be: *Backend, model: anytype) void {

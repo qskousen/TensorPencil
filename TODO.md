@@ -523,11 +523,10 @@
     three axes of ten values each is 1000 renders.
   - Persist a grid (its definition plus references to its images) so it can be
     reopened and extended later.
-- the CUDA vision towers keep ~0.7-1 MiB after their first encode (vit35: zig-cuda 720 KiB,
-  cuda 960 KiB; later encodes hold 0): the backend has no counterpart to Vulkan's
-  `scratchMark`/`releaseScratchGrown`, only `freeAttnScratch`/`freeConvScratch`. Give it one
-  and add the exact held check (`main.zig` `VkHeld`) to the CUDA arms of
-  vit35/gemma4/gemma-vit-test
+- `tower_cuda.Dev.done` (the embed_* encoders) and `clip_text_cuda` teardown still call
+  `freeAttnScratch`/`freeConvScratch` unconditionally, freeing scratch a resident model sized
+  before them, and those encoders have no held check: bracket them with `scratchMark` /
+  `releaseScratchGrown` and add `main.zig` `Held` to their device commands
 - cuBLASLt 16-bit-D GEMMs WITHOUT a bias that per-shape timing cannot recover: f16
   64x3072x12288 1.3x, 512x1280x5120 1.08x, bf16 m=154/256 k 3-4k 1.11-1.27x
   (`lt16-bench --zero-bias` still runs the epilogue, so time an unbiased GEMM directly). With

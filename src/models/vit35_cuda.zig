@@ -5,13 +5,14 @@
 //! PV GEMM applies; the pads are exact zeros end to end (K pads don't perturb scores, V
 //! pads produce zero output dims that the compaction drops).
 //!
-//! The ViT's weights are cached under a weight scope and released after encoding, along
-//! with the attention/GEMM scratch: image-sized state must not stay resident under the
-//! LLM, the cache must not hold pointers into a Vit the caller may free, and a resident
-//! LLM's weights and captured decode graph must survive the encode.
+//! The ViT's weights and the scratch it grew are released after encoding
+//! (`tower_cuda.Scope`): image-sized state must not stay resident under the LLM, the
+//! cache must not hold pointers into a Vit the caller may free, and a resident LLM's
+//! weights and captured decode graph must survive the encode.
 
 const std = @import("std");
 const lin_cuda = @import("lin_cuda.zig");
+const tower_cuda = @import("tower_cuda.zig");
 const vit35 = @import("vit35.zig");
 const vit35_dev = @import("vit35_dev.zig");
 const cuda = @import("tp_gpu").cuda;
@@ -25,12 +26,8 @@ const Weight = ops.matmul.Weight;
 /// Encode interleaved RGB pixels to LLM embeddings on the CUDA backend.
 /// Same contract as Vit.encode; numerics differ by the f16 GEMM regime.
 pub fn encode(vit: *const Vit, be: *Backend, gpa: std.mem.Allocator, rgb: []const u8, width: usize, height: usize) !Vit.Encoded {
-    be.weightScopeBegin();
-    defer {
-        be.weightScopeEnd();
-        be.freeAttnScratch();
-        be.freeConvScratch();
-    }
+    const scope = tower_cuda.Scope.begin(be);
+    defer scope.end(be);
     var d: Dev = .{ .be = be, .cfg = vit.cfg };
     defer d.deinit();
     return vit35_dev.encode(&d, vit, gpa, rgb, width, height);

@@ -22,12 +22,13 @@
 //!    PRE-merge one** (`Merger.post_merge_norm`). Same weights, same GEMMs, and
 //!    normalizing at the wrong width is finite and wrong.
 //!
-//! The tower leaves nothing resident: its weights are cached under a scope and
-//! dropped as a group, with the attention and conv scratch, because an image-sized
-//! working set must not survive under the DiT that follows it.
+//! The tower leaves nothing resident (`tower_cuda.Scope`): its weights and the scratch
+//! it grew are dropped as a group, because an image-sized working set must not survive
+//! under the DiT that follows it.
 
 const std = @import("std");
 const lin_cuda = @import("lin_cuda.zig");
+const tower_cuda = @import("tower_cuda.zig");
 const h3vit = @import("minimax_h3_vit.zig");
 const cuda = @import("tp_gpu").cuda;
 const ops = @import("tp_ops");
@@ -93,12 +94,8 @@ pub fn encode(
     std.debug.assert(patches.len == np * cfg.patchDim());
     if (gh % cfg.merge != 0 or gw % cfg.merge != 0) return error.UnsupportedShape;
 
-    be.weightScopeBegin();
-    defer {
-        be.weightScopeEnd();
-        be.freeAttnScratch();
-        be.freeConvScratch();
-    }
+    const scope = tower_cuda.Scope.begin(be);
+    defer scope.end(be);
 
     var bufs: [8]Buf = @splat(.{});
     defer for (&bufs) |*b| be.tensorDestroy(b);
