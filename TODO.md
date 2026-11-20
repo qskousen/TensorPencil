@@ -528,12 +528,16 @@
   `scratchMark`/`releaseScratchGrown`, only `freeAttnScratch`/`freeConvScratch`. Give it one
   and add the exact held check (`main.zig` `VkHeld`) to the CUDA arms of
   vit35/gemma4/gemma-vit-test
-- cuBLASLt 16-bit-D GEMMs that per-shape timing cannot recover (no accurate candidate is
-  faster): f16 64x3072x12288 1.3x, 512x1280x5120 1.08x, bf16 m=154/256 k 3-4k 1.11-1.27x
-  (`lt16-bench`). A hand split-K with an f32 workspace reduction, or OUTPUT_TYPE where the
-  split count is small enough for a stated bound, would close it
-- a cuBLASLt split-K with a bias epilogue on a 16-bit D rounds twice (1.5 ulps; 0.5 with no
-  bias, `lt16-bench --zero-bias`): add the bias in f32 after the GEMM for split-K algorithms
+- cuBLASLt 16-bit-D GEMMs WITHOUT a bias that per-shape timing cannot recover: f16
+  64x3072x12288 1.3x, 512x1280x5120 1.08x, bf16 m=154/256 k 3-4k 1.11-1.27x
+  (`lt16-bench --zero-bias` still runs the epilogue, so time an unbiased GEMM directly). With
+  a bias the race's no-split candidates recover 64x3072x12288 to 0.75x and 512x1280x5120 to
+  0.87-0.89x, so racing the reduction-NONE top 8 beside the COMPUTE_TYPE list may close the
+  unbiased case too (assumed: the fast no-split algorithm sits outside the COMPUTE_TYPE top 8)
+- the cuBLASLt prefill route's separate bias fill costs 1-3 us on the smallest biased bf16
+  GEMMs (24x320, 77x768, 16x1024; `lt16-bench`). A C layout with ld 0 broadcasts the bias for
+  free and measured 0.50 ulps, but cuBLASLt documents ld as non-overlapping: adopt it only
+  behind a per-plan known-answer check, or fuse the fill into the input's producer
 - the timed cuBLASLt 16-bit-D pick (`ltTime`) can differ between processes where candidates
   are within noise (1 of 17 shapes over 3 runs), so one seed can differ by summation order
   across runs. A persisted per-device pick table would fix it, but is a new tp-serve write

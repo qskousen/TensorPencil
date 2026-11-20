@@ -28,12 +28,20 @@ the dual `embed_gather_*`.
   the shape's first GEMM races the top 8 such candidates (`ltTime`) and keeps the fastest if
   it beats the top pick by 5%. On a 3090 (`lt16-bench`) that brings m 154-1024, k 3-4k from
   1.4-1.6x of the 16-bit reduction's time back to 0.91-1.03x in f16 and 1.01-1.27x in bf16;
-  f16 m=64 k=12288 stays 1.3x, no accurate candidate being faster. A split-K with a bias
-  can still round twice (1.5 ulps, 0.5 with none). The pick holds for the `Backend`'s life:
-  two processes, or a reloaded session, may pick differently where candidates are within
-  noise, and then differ by summation order.
+  f16 m=64 k=12288 stays 1.3x without a bias, no accurate candidate being faster. The pick
+  holds for the `Backend`'s life: two processes, or a reloaded session, may pick differently
+  where candidates are within noise, and then differ by summation order.
+- ⚠️ **A cuBLASLt split-K with the bias epilogue on a 16-bit D rounds twice**, to D before
+  the bias and again after (1.5 ulps, against 0.5 for the same algorithm with no epilogue).
+  So a biased 16-bit D plan takes no split-K on its epilogue descriptor; the race adds
+  split-K algorithms with no epilogue, over a D `ltLaunch` first fills with the bias, and
+  beta 1 (`LtPlan.prefill`), the fill timed with them. Every arm is then 0.5 ulps against
+  the bias at D's width (`lt16-bench` fails above 0.75); the fill costs 1-3 us on the
+  smallest bf16 shapes, and SDXL 1024² is 2.6% (f16) and 3.4% (bf16) faster per forward
+  than split-K under the epilogue. A C layout with ld 0 broadcasts the bias at no cost
+  and measured the same, but cuBLASLt documents ld as non-overlapping.
 - Under `.libs`, `opGemm16` and `opConvGemm16` go through `ltGemmHalfBias` (no padding, bias
-  in the epilogue) when `k % 8 == 0`. Otherwise, and on `zig-cuda`, the padded
+  in the epilogue or the prefill) when `k % 8 == 0`. Otherwise, and on `zig-cuda`, the padded
   `[m_pad][k_pad]` path runs, padded to the hand-PTX tile.
 - A weight feeding a 16-bit GEMM is converted once to the operand width and cached beside
   its bytes (`weight16`).

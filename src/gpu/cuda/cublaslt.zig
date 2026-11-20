@@ -94,6 +94,9 @@ pub const PREF_REDUCTION_SCHEME_MASK: c_int = 3;
 pub const REDUCTION_SCHEME_INPLACE: u32 = 1;
 pub const REDUCTION_SCHEME_COMPUTE_TYPE: u32 = 2;
 pub const REDUCTION_SCHEME_OUTPUT_TYPE: u32 = 4;
+// cublasLtMatmulAlgoConfigAttributes_t
+pub const ALGO_CONFIG_SPLITK_NUM: c_int = 2;
+pub const ALGO_CONFIG_REDUCTION_SCHEME: c_int = 3;
 
 // ---- Function-pointer types --------------------------------------------------
 const PFN_Create = *const fn (*Handle) callconv(.c) Status;
@@ -109,6 +112,7 @@ const PFN_MatrixLayoutSetAttribute = *const fn (MatrixLayout, c_int, *const anyo
 const PFN_MatmulPreferenceCreate = *const fn (*MatmulPreference) callconv(.c) Status;
 const PFN_MatmulPreferenceDestroy = *const fn (MatmulPreference) callconv(.c) Status;
 const PFN_MatmulPreferenceSetAttribute = *const fn (MatmulPreference, c_int, *const anyopaque, usize) callconv(.c) Status;
+const PFN_MatmulAlgoConfigGetAttribute = *const fn (*const MatmulAlgo, c_int, *anyopaque, usize, ?*usize) callconv(.c) Status;
 const PFN_MatmulAlgoGetHeuristic = *const fn (
     Handle,
     MatmulDesc,
@@ -160,6 +164,7 @@ pub const Api = struct {
     cublasLtMatmulPreferenceDestroy: PFN_MatmulPreferenceDestroy,
     cublasLtMatmulPreferenceSetAttribute: PFN_MatmulPreferenceSetAttribute,
     cublasLtMatmulAlgoGetHeuristic: PFN_MatmulAlgoGetHeuristic,
+    cublasLtMatmulAlgoConfigGetAttribute: PFN_MatmulAlgoConfigGetAttribute,
     cublasLtMatmul: PFN_Matmul,
 
     /// dlopen cuBLASLt and resolve every symbol. Prefers the versioned
@@ -194,6 +199,7 @@ pub const Api = struct {
             "cublasLtMatmulPreferenceDestroy",
             "cublasLtMatmulPreferenceSetAttribute",
             "cublasLtMatmulAlgoGetHeuristic",
+            "cublasLtMatmulAlgoConfigGetAttribute",
             "cublasLtMatmul",
         }) |name| {
             const T = @TypeOf(@field(api, name));

@@ -2281,9 +2281,11 @@ fn i8ShapeBench(arena: std.mem.Allocator, stdout: *Io.Writer, args: []const []co
 /// `lt16-bench [--rounds N] [--candidates N] [--zero-bias]`: the `.libs` 16-bit GEMM with a 16-bit D
 /// (`Backend.opGemm16`) under each `Lt16Pick`, in one process, rounds alternating the
 /// arm order. Each arm's time is its fastest round's mean per call; its error is the
-/// worst distance from an f32-D GEMM of the same operands, in 16-bit ulps of the larger
-/// of the value and the output's rms. Exits non-zero if an arm that adds split-K
-/// partials in f32 is over two. `TP_LT_TIME_LOG=1` prints what the timed arm raced.
+/// worst distance from an f32-D GEMM of the same operands and the bias at D's width (what
+/// a 16-bit D adds), in 16-bit ulps of the larger of the value and the output's rms.
+/// Exits non-zero if an accurate arm is over 0.75: it rounds once, to half an ulp, and
+/// one rounding to D before the bias as well lands near 1.5. `TP_LT_TIME_LOG=1` prints
+/// what the timed arm raced.
 fn lt16Bench(gpa: std.mem.Allocator, arena: std.mem.Allocator, stdout: *Io.Writer, args: []const []const u8) !void {
     const cuda = TensorPencil.gpu.cuda;
     const Dt = cuda.backend.Dt;
@@ -2346,6 +2348,8 @@ fn lt16Bench(gpa: std.mem.Allocator, arena: std.mem.Allocator, stdout: *Io.Write
             // The device bias cache keys on the host pointer, so no bias is freed early.
             const bias = try arena.alloc(f32, s.co);
             for (bias) |*v| v.* = if (zero_bias) 0 else rnd.floatNorm(f32);
+            const bias_at_d = try arena.alloc(f32, s.co);
+            for (bias_at_d, bias) |*o, v| o.* = if (op == .bf16) @bitCast(@as(u32, TensorPencil.dtype.f32ToBf16(v)) << 16) else @floatCast(@as(f16, @floatCast(v)));
 
             var da = try be.tensorCreate(s.m * s.k * 2);
             defer be.tensorDestroy(&da);
@@ -2359,7 +2363,7 @@ fn lt16Bench(gpa: std.mem.Allocator, arena: std.mem.Allocator, stdout: *Io.Write
             const w16 = dw.as(op);
 
             // the reference: the same operands into an f32 D
-            try be.opGemm16(dd.as(.f32), 0, a16, s.m, w16, s.co, s.k, bias, 1.0, op);
+            try be.opGemm16(dd.as(.f32), 0, a16, s.m, w16, s.co, s.k, bias_at_d, 1.0, op);
             try be.tensorDownload(dd, std.mem.sliceAsBytes(ref_val));
 
             // An output that cancels to near zero is judged at the output's typical size,
@@ -2381,9 +2385,7 @@ fn lt16Bench(gpa: std.mem.Allocator, arena: std.mem.Allocator, stdout: *Io.Write
                     ulps[ai] = @max(ulps[ai], @abs(got - r) / ulp);
                 }
             }
-            // f32 partials round into D, and a split-K may round once more around the
-            // bias: an ulp and a half where the second rounding crosses a binade.
-            for (ulps[1..]) |u| if (u > 2.0) {
+            for (ulps[1..]) |u| if (u > 0.75) {
                 bad += 1;
             };
 
@@ -2410,7 +2412,7 @@ fn lt16Bench(gpa: std.mem.Allocator, arena: std.mem.Allocator, stdout: *Io.Write
         }
     }
     if (bad > 0) {
-        try stdout.print("{d} f32-reduction GEMMs more than two ulps from the f32 reference\n", .{bad});
+        try stdout.print("{d} accurate GEMMs more than 0.75 ulps from the f32 reference\n", .{bad});
         try stdout.flush();
         return error.Lt16Mismatch;
     }
