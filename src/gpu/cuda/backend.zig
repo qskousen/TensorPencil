@@ -9,6 +9,7 @@
 //! against `@TypeOf(ctx)`.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const cu = @import("cu.zig");
 const ctxmod = @import("context.zig");
 const host_stamp = @import("../host_stamp.zig");
@@ -308,6 +309,11 @@ fn releaseBqScale(be: *Backend, _: BqScaleKey, b: *BqScale) void {
 const PrefetchReq = struct { bytes: []const u8, db: DeviceBuffer, ev: cu.CUevent, gen: u64, after: ?cu.CUevent = null };
 const pf_ring_sz = 512;
 
+const PfTest = struct {
+    hold: std.atomic.Value(bool) = .init(false),
+    waited: std.atomic.Value(bool) = .init(false),
+};
+
 /// Routine streaming eviction skips entries at or below this size. The OOM
 /// path may still reclaim them when they are the only available weights.
 const evict_min_size: u64 = 4 << 20;
@@ -505,6 +511,9 @@ pub const Backend = struct {
     // empty ring, a resident-but-idle CUDA session otherwise pinned a core.
     pf_wake: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
     pf_gen: u64 = 0, // last assigned generation (main-only)
+    /// Test builds only: `hold` parks the prefetch thread before it takes a request,
+    /// and `waited` is set once the main thread blocks on an unissued one.
+    pf_test: if (builtin.is_test) PfTest else void = if (builtin.is_test) .{} else {},
 
     // fp8-e4m3 GEMM scratch (opMatmulFp8): the decoded weight and converted
     // activations. Weights stay fp8 in the cache (streaming-friendly); decoded per GEMM
@@ -1073,6 +1082,7 @@ pub const Backend = struct {
                 self.pfWaitForWork(w);
                 continue;
             }
+            if (builtin.is_test) while (self.pf_test.hold.load(.acquire)) std.Thread.yield() catch {};
             const req = self.pf_ring[tail % pf_ring_sz];
             const cb = ctxmod.Buffer{ .ptr = req.db.ptr(), .bytes = @intCast(req.db.size) };
             if (req.after) |after| _ = self.ctx.api.cuStreamWaitEvent(self.ctx.xfer_stream, after, 0);
@@ -1527,13 +1537,31 @@ pub const Backend = struct {
     }
 
     fn releaseWeight(self: *Backend, _: usize, e: *WeightEntry) void {
-        if (e.upload_ev) |ev| {
-            self.ctx.computeWaitEvent(ev) catch {};
-            self.ctx.eventDestroy(ev);
-        }
+        self.retireUpload(e);
         _ = self.ctx.api.cuStreamSynchronize(self.ctx.stream);
         if (e.pinned) self.pinned_bytes -|= e.db.size else self.streamed_bytes -|= e.db.size;
         self.tensorDestroy(&e.db);
+    }
+
+    /// Wait until the prefetch thread has issued every request up to `gen`: it no
+    /// longer reads that request's host bytes, and its DMA and event are queued.
+    fn awaitIssued(self: *Backend, gen: u64) void {
+        if (self.pf_completed.load(.acquire) >= gen) return;
+        if (builtin.is_test) self.pf_test.waited.store(true, .release);
+        const t0 = ctxmod.monoNs();
+        while (self.pf_completed.load(.acquire) < gen) std.Thread.yield() catch {};
+        self.wt_stall_ns += ctxmod.monoNs() -% t0;
+    }
+
+    /// Order the compute stream after `e`'s upload and drop its event. Whatever frees
+    /// `e.db` must come through here first: a prefetch still in the ring has not
+    /// recorded the event yet, so waiting on it alone would not wait at all.
+    fn retireUpload(self: *Backend, e: *WeightEntry) void {
+        self.awaitIssued(e.pf_gen);
+        const ev = e.upload_ev orelse return;
+        self.ctx.computeWaitEvent(ev) catch {};
+        self.ctx.eventDestroy(ev);
+        e.upload_ev = null;
     }
 
     /// `pins` also takes pinned weights, demoting them to streamed: the last thing
@@ -1541,8 +1569,8 @@ pub const Backend = struct {
     /// an LLM backend (`pinAllWeights`), whose weights must never stream.
     fn evictOneWeight(self: *Backend, allow_small: bool, pins: bool) bool {
         const take_pins = pins and self.pin_budget != std.math.maxInt(u64);
-        // In-flight prefetches (pf_gen > pf_completed) must not be freed, the
-        // prefetch thread is about to DMA into them.
+        // An unissued prefetch is passed over rather than waited for, which would
+        // block this thread on every request queued ahead of it.
         const completed = self.pf_completed.load(.acquire);
         var mru_use: u64 = 0;
         var it0 = self.weights.map.valueIterator();
@@ -1573,7 +1601,7 @@ pub const Backend = struct {
             if (e.value_ptr.pf_gen > completed) {
                 sk_pf += 1;
                 continue;
-            } // protect in-flight prefetch
+            }
             if (!allow_small and e.value_ptr.db.size <= evict_min_size) {
                 sk_small += 1;
                 continue;
@@ -1600,15 +1628,9 @@ pub const Backend = struct {
             self.streamed_bytes += e.value.db.size;
             self.pin_budget = @min(self.pin_budget, self.pinned_bytes);
         }
-        if (e.value.upload_ev) |ev| {
-            // The buffer may still be the target of an in-flight prefetch DMA
-            // (evicted before any GEMM consumed it): make the compute stream
-            // wait on the upload event first, so the deferred-free event below
-            // cannot signal before the transfer-stream write has finished.
-            self.ctx.computeWaitEvent(ev) catch {};
-            self.ctx.eventDestroy(ev);
-        }
-        const db = e.value.db;
+        var ent = e.value;
+        self.retireUpload(&ent); // the deferred-free event below then follows the DMA
+        const db = ent.db;
         if (self.async_uploads) {
             if (self.ctx.eventCreate()) |rev| {
                 _ = self.ctx.api.cuEventRecord(rev, self.ctx.stream); // after this weight's last GEMM
@@ -1637,12 +1659,9 @@ pub const Backend = struct {
     /// disruptive, it just re-streams synchronously much later, once nearer
     /// weights have freed room. Returns false if no safe candidate exists.
     ///
-    /// SAFETY: only `pf_gen <= pf_completed` weights are touchable. A weight with a
-    /// higher gen is either still queued in the ring or has the transfer stream
-    /// mid-write into its buffer, freeing it is the use-after-free the teardown
-    /// reorder fixed. Completed prefetches are ring-drained (pf_tail passed their
-    /// slot); we still wait on the upload event so the enqueued DMA finishes before
-    /// the free. Frees synchronously (a stall is fine on the about-to-OOM path).
+    /// Only prefetches the thread has issued are taken, since dropping one still in
+    /// the ring waits for every request ahead of it. Frees synchronously (a stall
+    /// is fine on the about-to-OOM path).
     fn evictNewestPrefetch(self: *Backend) bool {
         const completed = self.pf_completed.load(.acquire);
         var best_key: usize = undefined;
@@ -1662,15 +1681,8 @@ pub const Backend = struct {
         }
         if (!found) return false;
         self.evictions += 1; // invalidate any captured graph (matches evictOneWeight)
-        const e = self.weights.map.fetchRemove(best_key).?;
-        std.log.info("[vram] out of room: dropped the farthest-out prefetch gen={d} ({d}MB), it re-streams when reached", .{ best_gen, e.value.db.size >> 20 });
-        if (e.value.upload_ev) |ev| {
-            _ = self.ctx.api.cuEventSynchronize(ev); // the DMA into this buffer must finish before we free it
-            self.ctx.eventDestroy(ev);
-        }
-        self.streamed_bytes -|= e.value.db.size;
-        var db = e.value.db;
-        self.tensorDestroy(&db);
+        std.log.info("[vram] out of room: dropped the farthest-out prefetch gen={d} ({d}MB), it re-streams when reached", .{ best_gen, self.weights.map.get(best_key).?.db.size >> 20 });
+        _ = self.weights.remove(self, best_key);
         return true;
     }
 
@@ -1728,13 +1740,9 @@ pub const Backend = struct {
             }
             if (lru_use == std.math.maxInt(u64)) break; // only protected entries left
             self.evictions += 1;
-            const e = self.weights.map.fetchRemove(lru_key).?;
-            if (e.value.upload_ev) |ev| self.ctx.eventDestroy(ev);
-            if (e.value.pinned) self.pinned_bytes -|= e.value.db.size else self.streamed_bytes -|= e.value.db.size;
-            var db = e.value.db;
-            freed += db.size;
+            freed += self.weights.map.get(lru_key).?.db.size;
             n += 1;
-            self.tensorDestroy(&db);
+            _ = self.weights.remove(self, lru_key);
         }
         std.log.info("[evict] evictToFree freed={d}MB in {d} weights ({d} protected, cache now {d}, free={d}MB)", .{
             freed >> 20, n, skipped_protected, self.weights.map.count(), self.ctx.freeMiB(),
@@ -2101,7 +2109,7 @@ pub const Backend = struct {
     /// Make the compute stream wait for an `uploadInto`, then release its event.
     pub fn uploadIntoWait(self: *Backend, u: StagedUpload) void {
         const ev = u.ev orelse return;
-        while (self.pf_completed.load(.acquire) < u.gen) std.Thread.yield() catch {};
+        self.awaitIssued(u.gen);
         self.ctx.computeWaitEvent(ev) catch {};
         self.ctx.eventDestroy(ev);
     }
@@ -2302,12 +2310,8 @@ pub const Backend = struct {
         }
         var freed: u64 = 0;
         for (doomed.items) |key| {
-            const e = self.weights.map.fetchRemove(key).?.value;
-            if (e.upload_ev) |ev| self.ctx.eventDestroy(ev);
-            self.streamed_bytes -|= e.db.size;
-            freed += e.db.size;
-            var db = e.db;
-            self.tensorDestroy(&db);
+            freed += self.weights.map.get(key).?.db.size;
+            _ = self.weights.remove(self, key);
         }
         return freed;
     }
@@ -2334,12 +2338,8 @@ pub const Backend = struct {
         var freed: u64 = 0;
         for (candidates.items) |candidate| {
             if (self.streamed_bytes <= limit) break;
-            const e = self.weights.map.fetchRemove(candidate.key).?.value;
-            if (e.upload_ev) |ev| self.ctx.eventDestroy(ev);
-            self.streamed_bytes -|= e.db.size;
-            freed += e.db.size;
-            var db = e.db;
-            self.tensorDestroy(&db);
+            freed += self.weights.map.get(candidate.key).?.db.size;
+            _ = self.weights.remove(self, candidate.key);
         }
         return freed;
     }
@@ -2416,15 +2416,7 @@ pub const Backend = struct {
             const gen = e.pf_gen;
             const ev = e.upload_ev;
             const db = e.db;
-            // If prefetched (in flight), wait until the thread has queued its DMA +
-            // recorded the event (block-ahead: usually already done, no wait). The
-            // map isn't mutated during the wait (single main thread), so `e` stays
-            // valid, but we already copied what we need.
-            if (gen != 0) {
-                const stall_t0 = ctxmod.monoNs();
-                while (self.pf_completed.load(.acquire) < gen) std.Thread.yield() catch {};
-                self.wt_stall_ns += ctxmod.monoNs() -% stall_t0;
-            }
+            self.awaitIssued(gen); // block-ahead: usually already issued
             if (ev) |x| self.ctx.computeWaitEvent(x) catch {};
             return db;
         }
@@ -8249,6 +8241,56 @@ test "every block quant's dual device decode matches ggml" {
             errdefer std.debug.print("{s} q8 gemv row {d}: got {d}, want {d}\n", .{ @tagName(dt), r, y[r], acc });
             try std.testing.expectApproxEqAbs(@as(f32, @floatCast(acc)), y[r], 3e-3);
         }
+    }
+}
+
+// Gated on a CUDA device: a weight dropped while its prefetch is still queued must not
+// be freed before the prefetch thread has issued it, or the thread later reads the
+// caller's freed host bytes and DMAs into a freed or recycled device buffer.
+test "every way of dropping a weight waits out a prefetch still queued for it" {
+    const gpa = std.testing.allocator;
+    const be = Backend.init(gpa) catch return error.SkipZigTest;
+    defer be.deinit();
+    be.enableAsyncStreaming(std.testing.io);
+    if (!be.async_uploads) return error.SkipZigTest;
+    const host = try gpa.alloc(u8, 1 << 20);
+    defer gpa.free(host);
+    @memset(host, 0x5a);
+    const key = @intFromPtr(host.ptr);
+    // With no launch yet, every entry counts as fetched since the last one (`opHolds`).
+    be.ctx.launch_seq = 1;
+
+    const Drop = enum { range, scope_end, unpinned, trim, all };
+    for (std.enums.values(Drop)) |drop| {
+        errdefer std.debug.print("drop path: {t}\n", .{drop});
+        if (drop == .scope_end) be.weightScopeBegin();
+        be.pf_test.waited.store(false, .release);
+        be.pf_test.hold.store(true, .release);
+        errdefer be.pf_test.hold.store(false, .release);
+        be.prefetchWeight(host);
+        const gen = (be.weights.map.get(key) orelse return error.TestUnexpectedResult).pf_gen;
+        try std.testing.expect(gen != 0 and be.pf_completed.load(.acquire) < gen);
+
+        // Opens the gate once the drop blocks on the request, or has returned without.
+        var returned: std.atomic.Value(bool) = .init(false);
+        const opener = try std.Thread.spawn(.{}, struct {
+            fn run(b: *Backend, r: *std.atomic.Value(bool)) void {
+                while (!b.pf_test.waited.load(.acquire) and !r.load(.acquire)) std.Thread.yield() catch {};
+                b.pf_test.hold.store(false, .release);
+            }
+        }.run, .{ be, &returned });
+        switch (drop) {
+            .range => be.evictWeightRange(host),
+            .scope_end => be.weightScopeEnd(),
+            .unpinned => _ = be.evictUnpinned(),
+            .trim => _ = be.trimUnpinned(0),
+            .all => be.evictWeights(),
+        }
+        const issued = be.pf_completed.load(.acquire) >= gen;
+        returned.store(true, .release);
+        opener.join();
+        try std.testing.expect(issued);
+        try std.testing.expect(!be.weights.map.contains(key));
     }
 }
 

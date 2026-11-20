@@ -534,9 +534,12 @@
 - CUDA group views (`weight_aliases`) go invalid when their owner is LRU-evicted, and each
   member then uploads as its own buffer. LLMs pin everything so it does not bite today, but a
   streamed group loses its single allocation
-- CUDA range eviction frees a weight whose prefetch DMA is queued but not yet issued
-  (`releaseWeight` / `evictWeightKey`); `evictOneWeight` skips such weights, the range path
-  does not
+- CUDA `prefetchWeight` ignores a failed `weights.put` (`catch {}`) after the request is
+  queued: the device buffer and its upload event leak with no owner. On failure, `awaitIssued`,
+  sync the event, pool the buffer and refund its pin claim
+- K2 `stageDeinit` frees its staging buffers right after `uploadIntoWait`, which only orders the
+  compute stream after the DMA; nothing host-syncs first, so it leans on `cuMemFree` waiting.
+  Sync the event or stream there (teardown only)
 - an `-Dintegration` run once had 36 of 37 `tp_gpu` CUDA tests skip on `cuCtxCreate`
   LAUNCH_FAILED (a sticky fault from earlier in that process) after the root binary peaked at
   the 20G cgroup cap; it did not reproduce. A device test that skips on a failed init reads
