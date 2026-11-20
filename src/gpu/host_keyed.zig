@@ -39,6 +39,19 @@ pub fn HostKeyed(comptime Owner: type, comptime K: type, comptime V: type, compt
             try self.map.put(gpa, key, e);
         }
 
+        /// Room for `n` more `putAssumeCapacity` calls, for a caller that must not fail
+        /// once it has committed to inserting.
+        pub fn ensureUnusedCapacity(self: *Self, gpa: std.mem.Allocator, n: u32) error{OutOfMemory}!void {
+            try self.map.ensureUnusedCapacity(gpa, n);
+        }
+
+        /// `put` into room reserved by `ensureUnusedCapacity`.
+        pub fn putAssumeCapacity(self: *Self, key: K, bytes: []const u8, v: V) void {
+            var e = v;
+            e.stamp = host_stamp.take(bytes);
+            self.map.putAssumeCapacity(key, e);
+        }
+
         /// Release and drop the entry under `key`; false when there is none.
         pub fn remove(self: *Self, owner: *Owner, key: K) bool {
             var kv = self.map.fetchRemove(key) orelse return false;

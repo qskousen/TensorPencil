@@ -524,7 +524,11 @@ pub const CudaLM = struct {
 
     fn stageDeinit(self: *CudaLM) void {
         const st = &(self.stage orelse return);
+        // stageWait only queues the compute stream behind the staging DMAs, and that
+        // stream may still be reading the buffers, so the host waits it out before
+        // freeing them.
         self.stageWait(st.layer);
+        self.be.ctx.synchronize() catch {};
         self.be.tensorDestroy(&st.gate);
         self.be.tensorDestroy(&st.up);
         self.be.tensorDestroy(&st.down);

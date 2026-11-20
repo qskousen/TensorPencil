@@ -534,12 +534,10 @@
 - CUDA group views (`weight_aliases`) go invalid when their owner is LRU-evicted, and each
   member then uploads as its own buffer. LLMs pin everything so it does not bite today, but a
   streamed group loses its single allocation
-- CUDA `prefetchWeight` ignores a failed `weights.put` (`catch {}`) after the request is
-  queued: the device buffer and its upload event leak with no owner. On failure, `awaitIssued`,
-  sync the event, pool the buffer and refund its pin claim
-- K2 `stageDeinit` frees its staging buffers right after `uploadIntoWait`, which only orders the
-  compute stream after the DMA; nothing host-syncs first, so it leans on `cuMemFree` waiting.
-  Sync the event or stream there (teardown only)
+- CUDA OOM-path errdefers in `bqScales` / `bias16` and the sync `cachedWeight` fill free a
+  buffer a kernel was just launched into (`tensorDestroy` right after `ctx.launch` / `pad2dTo`
+  when the map `put` fails) without syncing the compute stream, leaning on a `cuMemFree`
+  implicit sync the driver does not promise. Sync the stream in those errdefers (OOM only)
 - the `testdata/gpu-tests` marker gates every Vulkan device test and a few CUDA ones
   (qwen3_cuda, eagle3), so `-Dintegration` without it still reports green having run almost
   no Vulkan tests. Decide whether the marker is still needed (it exists for an NVIDIA 580

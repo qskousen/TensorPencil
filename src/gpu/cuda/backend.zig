@@ -927,6 +927,15 @@ pub const Backend = struct {
                 },
             );
         }
+        if (self.pf_thread) |t| {
+            self.pf_shutdown.store(true, .release);
+            self.pfWakeWorker(); // unpark it if it's blocked on an empty ring
+            t.join(); // drains queued prefetches, then exits
+        }
+        // Every request is issued now; wait for the DMAs and the kernels so the frees
+        // below never race them.
+        _ = self.ctx.api.cuStreamSynchronize(self.ctx.xfer_stream);
+        _ = self.ctx.api.cuStreamSynchronize(self.ctx.stream);
         if (self.libs) |*L| {
             var cit = self.conv_plans.valueIterator();
             while (cit.next()) |p| p.deinit(&L.dnn);
@@ -953,11 +962,6 @@ pub const Backend = struct {
             L.dnn.deinit();
             L.lt.deinit();
             self.libs = null;
-        }
-        if (self.pf_thread) |t| {
-            self.pf_shutdown.store(true, .release);
-            self.pfWakeWorker(); // unpark it if it's blocked on an empty ring
-            t.join(); // drains queued prefetches, then exits
         }
         self.drainPending();
         self.free_pending.deinit(self.gpa);
@@ -1127,31 +1131,30 @@ pub const Backend = struct {
             if (pin) self.pinned_bytes -|= bytes.len; // refund the unused claim
             return; // best-effort; cachedWeight sync-falls-back on miss
         };
-        const ev = self.ctx.eventCreate() catch {
-            if (pin) {
-                self.pinned_bytes -|= db.size; // refund: buffer returns to streamed circulation
-                self.streamed_bytes += db.size;
-            }
-            self.poolPut(db);
-            return;
-        };
+        const ev = self.ctx.eventCreate() catch return self.prefetchAbandon(db, pin, null);
         const head = self.pf_head.load(.monotonic);
-        if (head - self.pf_tail.load(.acquire) >= pf_ring_sz) { // ring full, drop (sync fallback later)
-            self.ctx.eventDestroy(ev);
-            if (pin) {
-                self.pinned_bytes -|= db.size; // refund: buffer returns to streamed circulation
-                self.streamed_bytes += db.size;
-            }
-            self.poolPut(db);
-            return;
-        }
+        if (head - self.pf_tail.load(.acquire) >= pf_ring_sz) return self.prefetchAbandon(db, pin, ev); // ring full
+        // Once queued, the cache entry is the only owner of the buffer and event, so its
+        // slot is reserved before the request goes into the ring.
+        self.weights.ensureUnusedCapacity(self.gpa, 1) catch return self.prefetchAbandon(db, pin, ev);
         self.pf_gen += 1;
         const gen = self.pf_gen;
         self.weight_upload_bytes += bytes.len;
         self.pf_ring[head % pf_ring_sz] = .{ .bytes = bytes, .db = db, .ev = ev, .gen = gen };
         self.pf_head.store(head + 1, .release); // publish the slot to the thread
         self.pfWakeWorker(); // unpark the prefetch thread if it was blocked on an empty ring
-        self.weights.put(self.gpa, key, bytes, .{ .db = db, .last_use = self.use_counter, .pinned = pin, .scoped = self.weight_scope, .noise_id = self.nextNoiseId(), .awaiting_use = true, .upload_ev = ev, .pf_gen = gen }) catch {};
+        self.weights.putAssumeCapacity(key, bytes, .{ .db = db, .last_use = self.use_counter, .pinned = pin, .scoped = self.weight_scope, .noise_id = self.nextNoiseId(), .awaiting_use = true, .upload_ev = ev, .pf_gen = gen });
+    }
+
+    /// Undo a prefetch that was never queued: its buffer goes back to the pool and its
+    /// pin claim back to streamed circulation. `cachedWeight` loads the weight on use.
+    fn prefetchAbandon(self: *Backend, db: DeviceBuffer, pin: bool, ev: ?cu.CUevent) void {
+        if (ev) |e| self.ctx.eventDestroy(e);
+        if (pin) {
+            self.pinned_bytes -|= db.size;
+            self.streamed_bytes += db.size;
+        }
+        self.poolPut(db);
     }
 
     // ---- buffers ------------------------------------------------------------
@@ -8295,6 +8298,44 @@ test "every way of dropping a weight waits out a prefetch still queued for it" {
         try std.testing.expect(issued);
         try std.testing.expect(!be.weights.map.contains(key));
     }
+}
+
+// Gated on a CUDA device: a prefetch whose cache entry cannot be recorded must not reach
+// the ring, or its buffer and event are left with no owner while the thread DMAs into it.
+test "a prefetch that cannot get a cache slot is not queued and gives back its buffer" {
+    const gpa = std.testing.allocator;
+    const be = try test_device.cudaBackend(gpa);
+    defer be.deinit();
+    be.enableAsyncStreaming(std.testing.io);
+    if (!be.async_uploads) return error.SkipZigTest;
+    const host = try gpa.alloc(u8, 1 << 20);
+    defer gpa.free(host);
+    @memset(host, 0x5a);
+    const key = @intFromPtr(host.ptr);
+
+    const head0 = be.pf_head.load(.acquire);
+    const used0 = be.ctx.device_used;
+    const pinned0 = be.pinned_bytes;
+    const streamed0 = be.streamed_bytes;
+    var failing = std.testing.FailingAllocator.init(gpa, .{ .fail_index = 0 });
+    be.gpa = failing.allocator();
+    be.prefetchWeight(host);
+    be.gpa = gpa;
+    errdefer std.debug.print("head {d}->{d} device_used {d}->{d} pinned {d}->{d} streamed {d}->{d}\n", .{
+        head0, be.pf_head.load(.acquire), used0, be.ctx.device_used, pinned0, be.pinned_bytes, streamed0, be.streamed_bytes,
+    });
+    try std.testing.expect(failing.has_induced_failure);
+    try std.testing.expectEqual(head0, be.pf_head.load(.acquire));
+    try std.testing.expect(!be.weights.map.contains(key));
+    try std.testing.expectEqual(used0, be.ctx.device_used);
+    try std.testing.expectEqual(pinned0, be.pinned_bytes);
+    try std.testing.expectEqual(streamed0, be.streamed_bytes);
+
+    // With the allocator back, the same weight queues and is cached.
+    be.prefetchWeight(host);
+    try std.testing.expectEqual(head0 + 1, be.pf_head.load(.acquire));
+    try std.testing.expect(be.weights.map.contains(key));
+    be.evictWeights();
 }
 
 // Gated on a CUDA device with VMM support: a growable tensor keeps its base
