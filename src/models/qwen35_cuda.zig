@@ -40,16 +40,6 @@ fn nbuf(be: *Backend, weights: []const f32) !Buf {
     return .{ .buf = try be.smallBuffer(std.mem.sliceAsBytes(weights)), .mem = .null_handle, .size = 0 };
 }
 
-/// Whether the captured-decode-graph path is available for this embedding dtype
-/// (the graph needs a device-side embedding gather kernel). Used at init and to
-/// restore graph_ok after a split is dropped (resetResidency).
-fn graphOkFor(dtype: anytype) bool {
-    return switch (dtype) {
-        .bf16, .q8_0, .q4_k, .q5_k, .q6_k, .iq4_xs => true,
-        else => false,
-    };
-}
-
 /// KV chunks per head in the decode attention split pass.
 const nsplit = 32;
 /// Batched-prefill chunk (rows per stepBatch) and its attention split count
@@ -316,7 +306,7 @@ pub const CudaLM = struct {
         self.initial_capacity = cap.initial;
         self.kv_dtype = cap.kv_dtype;
         // The graph path needs a device-side embedding gather kernel.
-        self.graph_ok = graphOkFor(lm.embed.dtype);
+        self.graph_ok = Backend.embedGatherSupported(lm.embed.dtype);
 
         // Rope table for the rotated span (rope_dim), like qwen3_cuda's,
         // computed to max_capacity up front so sin_off (baked into captured
@@ -913,7 +903,7 @@ pub const CudaLM = struct {
             self.gpa.free(sp.on_gpu);
             self.gpa.free(sp.order);
             self.split = null;
-            self.graph_ok = graphOkFor(self.lm.embed.dtype);
+            self.graph_ok = Backend.embedGatherSupported(self.lm.embed.dtype);
             self.decode_warm = false;
         }
         const dt = self.kv_dtype;
@@ -1317,12 +1307,7 @@ pub const CudaLM = struct {
     /// Device-side embedding gather of g_state[0]'s row into bufs.x.
     fn embedGather(self: *CudaLM) !void {
         const cfg = self.cfg;
-        const x = self.bufs.x.slice(0, cfg.hidden * 4);
-        if (self.lm.embed.dtype == .bf16) {
-            try self.be.opEmbedGatherS(x, self.lm.embed.bytes, cfg.hidden);
-        } else {
-            try self.be.opEmbedGatherQuant(self.lm.embed.dtype, x, self.lm.embed.bytes, cfg.hidden);
-        }
+        try self.be.opEmbedGatherState(self.lm.embed.dtype, self.bufs.x.slice(0, cfg.hidden * 4), self.lm.embed.bytes, cfg.hidden);
     }
 
     /// The recorded decode step: device-side embedding gather (token id from

@@ -1046,6 +1046,22 @@ pub fn Dequant(comptime fmt: Fmt, comptime out: Out) type {
     };
 }
 
+/// The `embed_gather_<fmt>` entry body: `b[i] = f0 * W[d[i / u1]][i % u1]`, row ids as
+/// u32 words in slot d, the codebook in c; u0 = rows * u1, u1 = cols. f1 is the weight
+/// noise's sigma and must be 0. Row offsets are u32 bytes, so the table fits 4 GiB.
+/// `elt.embedGather` is the dense twin.
+pub fn EmbedGather(comptime fmt: Fmt) type {
+    return struct {
+        pub inline fn run(e: Env) void {
+            const i = k.elem(e) orelse return;
+            const cols = e.u(1);
+            const r = i / cols;
+            const row_bytes = cols / blockElems(fmt) * blockBytes(fmt);
+            e.st(.b, i, value(e, fmt, .c, e.ldW(.d, r) * row_bytes, i - r * cols) * e.f(0));
+        }
+    };
+}
+
 /// The `gemv4_dual_<fmt>` entry body, as `.run`.
 pub fn GemvN(comptime fmt: Fmt) type {
     return struct {

@@ -392,7 +392,7 @@ const fp8_table: [256]f32 = blk: {
 /// inline so a caller can pass it through `@call`.
 pub const FlashPass = enum { md, out };
 
-pub const Elt = enum(usize) { act_steer, rmsnorm, rms_apply_w, rms_partial, rms_combine, modulate, gated_add, add, silu_mul, sigmoid_mul, silu_mul_h16, sigmoid_mul_h16, rope_inter, gather_kmajor, gather_kmajor_h16, attn_scores, softmax_partial, softmax_combine, attn_out, f32_to_h16, pad_h16, vae_norm, im2col, bias_compact, gather_kmajor16, silu_mul16, sigmoid_mul_g16, gated_add16, rope_half, copy, rotate_fwht, rowmax_i8, rowscale_i8, quantize_i8, w4a8_decode_t, i4_decode_t, nvfp4_decode_t, scale_i32, scale_concat, gemv_partial, gemv_combine, gemv_partial4, gemv_combine4, l2norm_rows, deinterleave2, gdn_gates, gdn_conv_step, gdn_delta_step, gelu_mul, gelu, layernorm, attn_full, pad_bf16, relu, add_relu, argmax_reduce, argmax_final, topk_reduce, kv_store_f16, penalize, kv_store_q8_0, transpose_kmajor16, gn_stats, gn_combine, gn_apply, silu, geglu, concat_ch, attn_cross, head_pad_h16, head_unpad, im2col_sd, attn_causal_batched, gelu_quick, gelu_erf, scale_f32, add_scaled, gelu_quick_mul, softplus_gate, rope_half_pos, rope_half_part, deinterleave3, gdn_gates_batch, gdn_conv_batch, gdn_conv_state, head_pad, gather_head, gather_vt, scatter_head, gather_head_b, gather_vt_b, scatter_head_b, f16_to_f32, bias_add, add_bias_rows, gather_rows, scatter_add_rows, moe_combine, moe_route, gemv_rows_f32, rope_imrope, rope_imrope_pos, rope_vision, rope_vision_gemma4, im2col1d, im2col3d, aa_up_snake, aa_down, convt1d_ca, snake1d_ca, mean_heads_pool, dequant_fp8_f16, dequant_fp8_bf16, dequant_q8_0_f16, dequant_q8_0_bf16, dequant_q4_0_f16, dequant_q4_0_bf16, dequant_q4_1_f16, dequant_q4_1_bf16, dequant_q5_0_f16, dequant_q5_0_bf16, dequant_q5_1_f16, dequant_q5_1_bf16, dequant_q1_0_f16, dequant_q1_0_bf16, dequant_q2_0_g64_f16, dequant_q2_0_g64_bf16, dequant_q2_0_g128_f16, dequant_q2_0_g128_bf16, dequant_iq4_nl_f16, dequant_iq4_nl_bf16, dequant_iq4_xs_f16, dequant_iq4_xs_bf16, dequant_q4_k_f16, dequant_q4_k_bf16, dequant_q5_k_f16, dequant_q5_k_bf16, dequant_q6_k_f16, dequant_q6_k_bf16, group_rmsnorm, rms_mod, rms_mod_h16, ln_mod, l2norm_rows_g, rope_half_span_pos, rope_inter_span_pos, pixel_shuffle, im2col_stride, dw_conv3, col_mean, mul_cols_sigmoid, nerf_feat, patch_scatter, win_gather, win_scatter, modulate_pr, gated_add_pr, dequant_q2_k_f16, dequant_q2_k_bf16, dequant_q3_k_f16, dequant_q3_k_bf16, dequant_iq2_xxs_f16, dequant_iq2_xxs_bf16, dequant_iq2_xs_f16, dequant_iq2_xs_bf16, dequant_iq3_xxs_f16, dequant_iq3_xxs_bf16, dequant_iq3_s_f16, dequant_iq3_s_bf16, gemv_dual_q2_k, gemv_dual_q2_k_q8, gemv_dual_q2_k_sdot, gemv_dual_q3_k, gemv_dual_q3_k_q8, gemv_dual_q3_k_sdot, gemv_dual_q4_k, gemv_dual_q4_k_q8, gemv_dual_q4_k_sdot, gemv_dual_q8_0, gemv_dual_q8_0_q8, gemv_dual_q8_0_sdot, gemv_dual_q4_0, gemv_dual_q4_0_q8, gemv_dual_q4_0_sdot, gemv_dual_q4_1, gemv_dual_q4_1_q8, gemv_dual_q4_1_sdot, gemv_dual_q5_0, gemv_dual_q5_0_q8, gemv_dual_q5_0_sdot, gemv_dual_q5_1, gemv_dual_q5_1_q8, gemv_dual_q5_1_sdot, gemv_dual_iq4_nl, gemv_dual_iq4_nl_q8, gemv_dual_iq4_nl_sdot, gemv_dual_iq4_xs, gemv_dual_iq4_xs_q8, gemv_dual_iq4_xs_sdot, gemv_dual_q5_k, gemv_dual_q5_k_q8, gemv_dual_q5_k_sdot, gemv_dual_q6_k, gemv_dual_q6_k_q8, gemv_dual_q6_k_sdot, gemv_dual_q1_0, gemv_dual_q1_0_q8, gemv_dual_q1_0_sdot, gemv_dual_q2_0_g64, gemv_dual_q2_0_g64_q8, gemv_dual_q2_0_g64_sdot, gemv_dual_q2_0_g128, gemv_dual_q2_0_g128_q8, gemv_dual_q2_0_g128_sdot, gemv_dual_iq2_xxs, gemv_dual_iq2_xxs_q8, gemv_dual_iq2_xxs_sdot, gemv_dual_iq2_xs, gemv_dual_iq2_xs_q8, gemv_dual_iq2_xs_sdot, gemv_dual_iq3_xxs, gemv_dual_iq3_xxs_q8, gemv_dual_iq3_xxs_sdot, gemv_dual_iq3_s, gemv_dual_iq3_s_q8, gemv_dual_iq3_s_sdot, compact_acc, attn_rows_f32, attn_rows_f16, attn_rows_q8, attn_merge, gdn_delta_chunk_d64, gdn_delta_chunk_d128, quantize_q8_1, gemv4_dual_q2_k, gemv4_dual_q2_k_sdot, gemv4_dual_q3_k, gemv4_dual_q3_k_sdot, gemv4_dual_q4_k, gemv4_dual_q4_k_sdot, gemv4_dual_q8_0, gemv4_dual_q8_0_sdot, gemv4_dual_q4_0, gemv4_dual_q4_0_sdot, gemv4_dual_q4_1, gemv4_dual_q4_1_sdot, gemv4_dual_q5_0, gemv4_dual_q5_0_sdot, gemv4_dual_q5_1, gemv4_dual_q5_1_sdot, gemv4_dual_iq4_nl, gemv4_dual_iq4_nl_sdot, gemv4_dual_iq4_xs, gemv4_dual_iq4_xs_sdot, gemv4_dual_q5_k, gemv4_dual_q5_k_sdot, gemv4_dual_q6_k, gemv4_dual_q6_k_sdot, gemv4_dual_q1_0, gemv4_dual_q1_0_sdot, gemv4_dual_q2_0_g64, gemv4_dual_q2_0_g64_sdot, gemv4_dual_q2_0_g128, gemv4_dual_q2_0_g128_sdot, gemv4_dual_iq2_xxs, gemv4_dual_iq2_xxs_sdot, gemv4_dual_iq2_xs, gemv4_dual_iq2_xs_sdot, gemv4_dual_iq3_xxs, gemv4_dual_iq3_xxs_sdot, gemv4_dual_iq3_s, gemv4_dual_iq3_s_sdot, gemvx_dual_q2_k, gemvx_dual_q2_k_sdot, gemvx_dual_q3_k, gemvx_dual_q3_k_sdot, gemvx_dual_q4_k, gemvx_dual_q4_k_sdot, gemvx_dual_q8_0, gemvx_dual_q8_0_sdot, gemvx_dual_q4_0, gemvx_dual_q4_0_sdot, gemvx_dual_q4_1, gemvx_dual_q4_1_sdot, gemvx_dual_q5_0, gemvx_dual_q5_0_sdot, gemvx_dual_q5_1, gemvx_dual_q5_1_sdot, gemvx_dual_iq4_nl, gemvx_dual_iq4_nl_sdot, gemvx_dual_iq4_xs, gemvx_dual_iq4_xs_sdot, gemvx_dual_q5_k, gemvx_dual_q5_k_sdot, gemvx_dual_q6_k, gemvx_dual_q6_k_sdot, gemvx_dual_q1_0, gemvx_dual_q1_0_sdot, gemvx_dual_q2_0_g64, gemvx_dual_q2_0_g64_sdot, gemvx_dual_q2_0_g128, gemvx_dual_q2_0_g128_sdot, gemvx_dual_iq2_xxs, gemvx_dual_iq2_xxs_sdot, gemvx_dual_iq2_xs, gemvx_dual_iq2_xs_sdot, gemvx_dual_iq3_xxs, gemvx_dual_iq3_xxs_sdot, gemvx_dual_iq3_s, gemvx_dual_iq3_s_sdot, attn_rows_g2_f32, attn_rows_g2_f16, attn_rows_g2_q8, attn_rows_g4_f32, attn_rows_g4_f16, attn_rows_g4_q8, attn_rows_g8_f32, attn_rows_g8_f16, attn_rows_g8_q8, norm_rope, norm_rope_f16, norm_rope_bf16, norm_rope_f32_f16, norm_rope_f32_bf16, add_f16, add_bf16, geglu_f16, geglu_bf16, bias_compact_f16, bias_compact_bf16, add_bias_rows_f16, add_bias_rows_bf16, gn_apply_f16, gn_apply_bf16, im2col_sd_f16, im2col_sd_bf16, layernorm_f16, layernorm_bf16, gn_stats_f16, gn_stats_bf16, pad_h16_f16, pad_h16_bf16, pad_bf16_f16, pad_bf16_bf16, bias_add_f16, bias_add_bf16, scale_i32_f16, scale_i32_bf16, copy_f16, copy_bf16, copy_f32_f16, copy_f32_bf16, copy_f16_f32, copy_bf16_f32, concat_ch_f16, concat_ch_bf16, compact_acc_f16, compact_acc_bf16, silu_mul_f16, silu_mul_bf16, sigmoid_mul_f16, sigmoid_mul_bf16, gated_add_f16, gated_add_bf16, rope_inter_f16, rope_inter_bf16, act_steer_f16, act_steer_bf16, rmsnorm_f16, rmsnorm_bf16, rms_mod_f16, rms_mod_bf16, rms_mod_h16_f16, rms_mod_h16_bf16, modulate_f16, modulate_bf16, gelu_erf_f16, gelu_erf_bf16, ln_mod_f16, ln_mod_bf16, gelu_f16, gelu_bf16, flag_nonfinite, flag_nonfinite_f16, flag_nonfinite_bf16, add_scaled_f16, add_scaled_bf16, gated_add_scaled, gated_add_scaled_f16, gated_add_scaled_bf16, wo_unpack_f32, transpose_pad_f32, vae_norm_f16, vae_norm_bf16, im2col_h16, im2col_h16_f16, im2col_h16_bf16, im2col_bf16, im2col_bf16_f16, im2col_bf16_bf16, silu_f16, silu_bf16, modulate_pr_f16, modulate_pr_bf16, gated_add_pr_f16, gated_add_pr_bf16, dw_conv3_f16, dw_conv3_bf16, col_mean_f16, col_mean_bf16, mul_cols_sigmoid_f16, mul_cols_sigmoid_bf16, nerf_feat_f16, nerf_feat_bf16, layernorm_f32_f16, layernorm_f32_bf16, kron_mix, kron_mix_f16, kron_mix_bf16, kron_stack, kron_stack_f16, kron_stack_bf16, dora_rows, dora_rows_f16, dora_rows_bf16, dora_cols, dora_cols_f16, dora_cols_bf16, situ, situ_f16, situ_bf16, dup_up_add, dup_up_add_f16, dup_up_add_bf16, w6a8_decode, w6a8_decode_t, attn_bounded, mul_cols, mul_cols_f16, mul_cols_bf16, svdq_decode, svdq_decode_t, svdq_unpack, svdq_unpack_f16, svdq_unpack_bf16, act_rot_direct, adaln_table, adaln_table_f16, adaln_table_bf16, silu_mul_scaled, silu_mul_scaled_f16, silu_mul_scaled_bf16, scale_to, scale_to_f16, scale_to_bf16, relu_f16, relu_bf16, add_relu_f16, add_relu_bf16, rgb8_pack, softmax_partial_f32, attn_p16, conv3_narrow_f32_f32, conv3_narrow_f32_f16, conv3_narrow_f32_bf16, conv3_narrow_f16_f32, conv3_narrow_f16_f16, conv3_narrow_f16_bf16, conv3_narrow_bf16_f32, conv3_narrow_bf16_f16, conv3_narrow_bf16_bf16 };
+pub const Elt = enum(usize) { act_steer, rmsnorm, rms_apply_w, rms_partial, rms_combine, modulate, gated_add, add, silu_mul, sigmoid_mul, silu_mul_h16, sigmoid_mul_h16, rope_inter, gather_kmajor, gather_kmajor_h16, attn_scores, softmax_partial, softmax_combine, attn_out, f32_to_h16, pad_h16, vae_norm, im2col, bias_compact, gather_kmajor16, silu_mul16, sigmoid_mul_g16, gated_add16, rope_half, copy, rotate_fwht, rowmax_i8, rowscale_i8, quantize_i8, w4a8_decode_t, i4_decode_t, nvfp4_decode_t, scale_i32, scale_concat, gemv_partial, gemv_combine, gemv_partial4, gemv_combine4, l2norm_rows, deinterleave2, gdn_gates, gdn_conv_step, gdn_delta_step, gelu_mul, gelu, layernorm, attn_full, pad_bf16, relu, add_relu, argmax_reduce, argmax_final, topk_reduce, kv_store_f16, penalize, kv_store_q8_0, transpose_kmajor16, gn_stats, gn_combine, gn_apply, silu, geglu, concat_ch, attn_cross, head_pad_h16, head_unpad, im2col_sd, attn_causal_batched, gelu_quick, gelu_erf, scale_f32, add_scaled, gelu_quick_mul, softplus_gate, rope_half_pos, rope_half_part, deinterleave3, gdn_gates_batch, gdn_conv_batch, gdn_conv_state, head_pad, gather_head, gather_vt, scatter_head, gather_head_b, gather_vt_b, scatter_head_b, f16_to_f32, bias_add, add_bias_rows, gather_rows, scatter_add_rows, moe_combine, moe_route, gemv_rows_f32, rope_imrope, rope_imrope_pos, rope_vision, rope_vision_gemma4, im2col1d, im2col3d, aa_up_snake, aa_down, convt1d_ca, snake1d_ca, mean_heads_pool, dequant_fp8_f16, dequant_fp8_bf16, dequant_q8_0_f16, dequant_q8_0_bf16, dequant_q4_0_f16, dequant_q4_0_bf16, dequant_q4_1_f16, dequant_q4_1_bf16, dequant_q5_0_f16, dequant_q5_0_bf16, dequant_q5_1_f16, dequant_q5_1_bf16, dequant_q1_0_f16, dequant_q1_0_bf16, dequant_q2_0_g64_f16, dequant_q2_0_g64_bf16, dequant_q2_0_g128_f16, dequant_q2_0_g128_bf16, dequant_iq4_nl_f16, dequant_iq4_nl_bf16, dequant_iq4_xs_f16, dequant_iq4_xs_bf16, dequant_q4_k_f16, dequant_q4_k_bf16, dequant_q5_k_f16, dequant_q5_k_bf16, dequant_q6_k_f16, dequant_q6_k_bf16, group_rmsnorm, rms_mod, rms_mod_h16, ln_mod, l2norm_rows_g, rope_half_span_pos, rope_inter_span_pos, pixel_shuffle, im2col_stride, dw_conv3, col_mean, mul_cols_sigmoid, nerf_feat, patch_scatter, win_gather, win_scatter, modulate_pr, gated_add_pr, dequant_q2_k_f16, dequant_q2_k_bf16, dequant_q3_k_f16, dequant_q3_k_bf16, dequant_iq2_xxs_f16, dequant_iq2_xxs_bf16, dequant_iq2_xs_f16, dequant_iq2_xs_bf16, dequant_iq3_xxs_f16, dequant_iq3_xxs_bf16, dequant_iq3_s_f16, dequant_iq3_s_bf16, gemv_dual_q2_k, gemv_dual_q2_k_q8, gemv_dual_q2_k_sdot, gemv_dual_q3_k, gemv_dual_q3_k_q8, gemv_dual_q3_k_sdot, gemv_dual_q4_k, gemv_dual_q4_k_q8, gemv_dual_q4_k_sdot, gemv_dual_q8_0, gemv_dual_q8_0_q8, gemv_dual_q8_0_sdot, gemv_dual_q4_0, gemv_dual_q4_0_q8, gemv_dual_q4_0_sdot, gemv_dual_q4_1, gemv_dual_q4_1_q8, gemv_dual_q4_1_sdot, gemv_dual_q5_0, gemv_dual_q5_0_q8, gemv_dual_q5_0_sdot, gemv_dual_q5_1, gemv_dual_q5_1_q8, gemv_dual_q5_1_sdot, gemv_dual_iq4_nl, gemv_dual_iq4_nl_q8, gemv_dual_iq4_nl_sdot, gemv_dual_iq4_xs, gemv_dual_iq4_xs_q8, gemv_dual_iq4_xs_sdot, gemv_dual_q5_k, gemv_dual_q5_k_q8, gemv_dual_q5_k_sdot, gemv_dual_q6_k, gemv_dual_q6_k_q8, gemv_dual_q6_k_sdot, gemv_dual_q1_0, gemv_dual_q1_0_q8, gemv_dual_q1_0_sdot, gemv_dual_q2_0_g64, gemv_dual_q2_0_g64_q8, gemv_dual_q2_0_g64_sdot, gemv_dual_q2_0_g128, gemv_dual_q2_0_g128_q8, gemv_dual_q2_0_g128_sdot, gemv_dual_iq2_xxs, gemv_dual_iq2_xxs_q8, gemv_dual_iq2_xxs_sdot, gemv_dual_iq2_xs, gemv_dual_iq2_xs_q8, gemv_dual_iq2_xs_sdot, gemv_dual_iq3_xxs, gemv_dual_iq3_xxs_q8, gemv_dual_iq3_xxs_sdot, gemv_dual_iq3_s, gemv_dual_iq3_s_q8, gemv_dual_iq3_s_sdot, compact_acc, attn_rows_f32, attn_rows_f16, attn_rows_q8, attn_merge, gdn_delta_chunk_d64, gdn_delta_chunk_d128, quantize_q8_1, gemv4_dual_q2_k, gemv4_dual_q2_k_sdot, gemv4_dual_q3_k, gemv4_dual_q3_k_sdot, gemv4_dual_q4_k, gemv4_dual_q4_k_sdot, gemv4_dual_q8_0, gemv4_dual_q8_0_sdot, gemv4_dual_q4_0, gemv4_dual_q4_0_sdot, gemv4_dual_q4_1, gemv4_dual_q4_1_sdot, gemv4_dual_q5_0, gemv4_dual_q5_0_sdot, gemv4_dual_q5_1, gemv4_dual_q5_1_sdot, gemv4_dual_iq4_nl, gemv4_dual_iq4_nl_sdot, gemv4_dual_iq4_xs, gemv4_dual_iq4_xs_sdot, gemv4_dual_q5_k, gemv4_dual_q5_k_sdot, gemv4_dual_q6_k, gemv4_dual_q6_k_sdot, gemv4_dual_q1_0, gemv4_dual_q1_0_sdot, gemv4_dual_q2_0_g64, gemv4_dual_q2_0_g64_sdot, gemv4_dual_q2_0_g128, gemv4_dual_q2_0_g128_sdot, gemv4_dual_iq2_xxs, gemv4_dual_iq2_xxs_sdot, gemv4_dual_iq2_xs, gemv4_dual_iq2_xs_sdot, gemv4_dual_iq3_xxs, gemv4_dual_iq3_xxs_sdot, gemv4_dual_iq3_s, gemv4_dual_iq3_s_sdot, gemvx_dual_q2_k, gemvx_dual_q2_k_sdot, gemvx_dual_q3_k, gemvx_dual_q3_k_sdot, gemvx_dual_q4_k, gemvx_dual_q4_k_sdot, gemvx_dual_q8_0, gemvx_dual_q8_0_sdot, gemvx_dual_q4_0, gemvx_dual_q4_0_sdot, gemvx_dual_q4_1, gemvx_dual_q4_1_sdot, gemvx_dual_q5_0, gemvx_dual_q5_0_sdot, gemvx_dual_q5_1, gemvx_dual_q5_1_sdot, gemvx_dual_iq4_nl, gemvx_dual_iq4_nl_sdot, gemvx_dual_iq4_xs, gemvx_dual_iq4_xs_sdot, gemvx_dual_q5_k, gemvx_dual_q5_k_sdot, gemvx_dual_q6_k, gemvx_dual_q6_k_sdot, gemvx_dual_q1_0, gemvx_dual_q1_0_sdot, gemvx_dual_q2_0_g64, gemvx_dual_q2_0_g64_sdot, gemvx_dual_q2_0_g128, gemvx_dual_q2_0_g128_sdot, gemvx_dual_iq2_xxs, gemvx_dual_iq2_xxs_sdot, gemvx_dual_iq2_xs, gemvx_dual_iq2_xs_sdot, gemvx_dual_iq3_xxs, gemvx_dual_iq3_xxs_sdot, gemvx_dual_iq3_s, gemvx_dual_iq3_s_sdot, attn_rows_g2_f32, attn_rows_g2_f16, attn_rows_g2_q8, attn_rows_g4_f32, attn_rows_g4_f16, attn_rows_g4_q8, attn_rows_g8_f32, attn_rows_g8_f16, attn_rows_g8_q8, norm_rope, norm_rope_f16, norm_rope_bf16, norm_rope_f32_f16, norm_rope_f32_bf16, add_f16, add_bf16, geglu_f16, geglu_bf16, bias_compact_f16, bias_compact_bf16, add_bias_rows_f16, add_bias_rows_bf16, gn_apply_f16, gn_apply_bf16, im2col_sd_f16, im2col_sd_bf16, layernorm_f16, layernorm_bf16, gn_stats_f16, gn_stats_bf16, pad_h16_f16, pad_h16_bf16, pad_bf16_f16, pad_bf16_bf16, bias_add_f16, bias_add_bf16, scale_i32_f16, scale_i32_bf16, copy_f16, copy_bf16, copy_f32_f16, copy_f32_bf16, copy_f16_f32, copy_bf16_f32, concat_ch_f16, concat_ch_bf16, compact_acc_f16, compact_acc_bf16, silu_mul_f16, silu_mul_bf16, sigmoid_mul_f16, sigmoid_mul_bf16, gated_add_f16, gated_add_bf16, rope_inter_f16, rope_inter_bf16, act_steer_f16, act_steer_bf16, rmsnorm_f16, rmsnorm_bf16, rms_mod_f16, rms_mod_bf16, rms_mod_h16_f16, rms_mod_h16_bf16, modulate_f16, modulate_bf16, gelu_erf_f16, gelu_erf_bf16, ln_mod_f16, ln_mod_bf16, gelu_f16, gelu_bf16, flag_nonfinite, flag_nonfinite_f16, flag_nonfinite_bf16, add_scaled_f16, add_scaled_bf16, gated_add_scaled, gated_add_scaled_f16, gated_add_scaled_bf16, wo_unpack_f32, transpose_pad_f32, vae_norm_f16, vae_norm_bf16, im2col_h16, im2col_h16_f16, im2col_h16_bf16, im2col_bf16, im2col_bf16_f16, im2col_bf16_bf16, silu_f16, silu_bf16, modulate_pr_f16, modulate_pr_bf16, gated_add_pr_f16, gated_add_pr_bf16, dw_conv3_f16, dw_conv3_bf16, col_mean_f16, col_mean_bf16, mul_cols_sigmoid_f16, mul_cols_sigmoid_bf16, nerf_feat_f16, nerf_feat_bf16, layernorm_f32_f16, layernorm_f32_bf16, kron_mix, kron_mix_f16, kron_mix_bf16, kron_stack, kron_stack_f16, kron_stack_bf16, dora_rows, dora_rows_f16, dora_rows_bf16, dora_cols, dora_cols_f16, dora_cols_bf16, situ, situ_f16, situ_bf16, dup_up_add, dup_up_add_f16, dup_up_add_bf16, w6a8_decode, w6a8_decode_t, attn_bounded, mul_cols, mul_cols_f16, mul_cols_bf16, svdq_decode, svdq_decode_t, svdq_unpack, svdq_unpack_f16, svdq_unpack_bf16, act_rot_direct, adaln_table, adaln_table_f16, adaln_table_bf16, silu_mul_scaled, silu_mul_scaled_f16, silu_mul_scaled_bf16, scale_to, scale_to_f16, scale_to_bf16, relu_f16, relu_bf16, add_relu_f16, add_relu_bf16, rgb8_pack, softmax_partial_f32, attn_p16, conv3_narrow_f32_f32, conv3_narrow_f32_f16, conv3_narrow_f32_bf16, conv3_narrow_f16_f32, conv3_narrow_f16_f16, conv3_narrow_f16_bf16, conv3_narrow_bf16_f32, conv3_narrow_bf16_f16, conv3_narrow_bf16_bf16, embed_gather_f32, embed_gather_f16, embed_gather_bf16, embed_gather_q4_0, embed_gather_q4_1, embed_gather_q5_0, embed_gather_q5_1, embed_gather_q8_0, embed_gather_q2_k, embed_gather_q3_k, embed_gather_q4_k, embed_gather_q5_k, embed_gather_q6_k, embed_gather_iq4_nl, embed_gather_iq4_xs, embed_gather_iq2_xxs, embed_gather_iq2_xs, embed_gather_iq3_xxs, embed_gather_iq3_s, embed_gather_q1_0, embed_gather_q2_0_g64, embed_gather_q2_0_g128 };
 const elt_entry_sizes = [_]EntrySize{
     dualEntry("act_steer"),
     dualEntry("rmsnorm"),
@@ -867,6 +867,28 @@ const elt_entry_sizes = [_]EntrySize{
     dualEntry("conv3_narrow_bf16_f32"),
     dualEntry("conv3_narrow_bf16_f16"),
     dualEntry("conv3_narrow_bf16_bf16"),
+    dualEntry("embed_gather_f32"),
+    dualEntry("embed_gather_f16"),
+    dualEntry("embed_gather_bf16"),
+    dualEntry("embed_gather_q4_0"),
+    dualEntry("embed_gather_q4_1"),
+    dualEntry("embed_gather_q5_0"),
+    dualEntry("embed_gather_q5_1"),
+    dualEntry("embed_gather_q8_0"),
+    dualEntry("embed_gather_q2_k"),
+    dualEntry("embed_gather_q3_k"),
+    dualEntry("embed_gather_q4_k"),
+    dualEntry("embed_gather_q5_k"),
+    dualEntry("embed_gather_q6_k"),
+    dualEntry("embed_gather_iq4_nl"),
+    dualEntry("embed_gather_iq4_xs"),
+    dualEntry("embed_gather_iq2_xxs"),
+    dualEntry("embed_gather_iq2_xs"),
+    dualEntry("embed_gather_iq3_xxs"),
+    dualEntry("embed_gather_iq3_s"),
+    dualEntry("embed_gather_q1_0"),
+    dualEntry("embed_gather_q2_0_g64"),
+    dualEntry("embed_gather_q2_0_g128"),
 };
 
 // A pipeline is found by `Elt` ordinal, so a slot out of order launches another kernel.
@@ -6568,6 +6590,29 @@ pub const Context = struct {
         return .{ .buf = try self.weightBufferRaw(&iq_grid.blob), .mem = .null_handle, .size = 0 };
     }
 
+    /// Whether `opEmbedGather` reads an embedding table stored at `dt`.
+    pub fn embedGatherSupported(dt: @import("tp_core").dtype.DType) bool {
+        return dt.isBlockQuant() or dt == .f32 or dt == .f16 or dt == .bf16;
+    }
+
+    /// x[r][i] = scale * embed[ids[r]][i], f32, for the `rows` u32 ids in `ids`; the
+    /// table is `cols` wide and keeps its storage dtype on the device, as the raw copy
+    /// the dual GEMVs read. The LLM steppers gather on the host instead: this gather
+    /// was no faster there, and an untied table would take VRAM.
+    pub fn opEmbedGather(self: *Context, dt: @import("tp_core").dtype.DType, x: DeviceBuffer, embed_bytes: []const u8, cols: usize, ids: DeviceBuffer, rows: usize, scale: f32) Error!void {
+        // The kernels address the table in u32 bytes (block quants) or elements (dense).
+        const span = if (dt.isBlockQuant()) embed_bytes.len else embed_bytes.len / dt.storageBytes(1);
+        if (span > std.math.maxInt(u32)) return error.UnsupportedWidth;
+        const entry: Elt = switch (dt) {
+            inline else => |t| if (comptime !embedGatherSupported(t)) return error.UnsupportedDType else @field(Elt, "embed_gather_" ++ @tagName(t)),
+        };
+        const tbl = try self.iqTable(dt);
+        const w_db = try self.weightRaw(embed_bytes);
+        const n = rows * cols;
+        // f1 = 0: no weight noise on a lookup.
+        try self.opElt(entry, w_db, x, tbl, ids, .{ .u0 = @intCast(n), .u1 = @intCast(cols), .f0 = scale }, n, 1, 1);
+    }
+
     /// The dual decode GEMV: `y[y_off + row] = scale * (dequant(W) @ x)`, one
     /// subgroup per row over the RAW row-major weight, which is the same resident
     /// copy the prefill GEMM dequantizes from.
@@ -8675,6 +8720,67 @@ test "gpu dual gemv matches ggml on every block quant" {
             };
         }
     }
+}
+
+// The embedding gather at every table dtype against the host gather's own decode
+// (`safetensors.convertToF32`), several ids per launch, one repeated.
+test "gpu embed gather matches the host decode at every table dtype" {
+    const gpa = std.testing.allocator;
+    std.Io.Dir.cwd().access(std.testing.io, "testdata/gpu-tests", .{}) catch return error.SkipZigTest;
+    var ctx = Context.init(gpa, std.testing.io) catch return error.SkipZigTest;
+    defer ctx.deinit();
+    const DType = tp_core.dtype.DType;
+
+    const vocab = 8;
+    const h = 256;
+    const ids = [_]u32{ 5, 0, 7, 5 };
+    const scale: f32 = 0.75;
+    var x_d = try ctx.tensorCreate(ids.len * h * 4);
+    defer ctx.tensorDestroy(&x_d);
+    var ids_d = try ctx.tensorCreate(ids.len * 4);
+    defer ctx.tensorDestroy(&ids_d);
+    try ctx.tensorUpload(ids_d, std.mem.sliceAsBytes(&ids));
+    var x: [ids.len * h]f32 = undefined;
+    var want: [h]f32 = undefined;
+    var prng = std.Random.DefaultPrng.init(0xE11B);
+    const rand = prng.random();
+
+    const dts = [_]DType{ .f32, .f16, .bf16 } ++ DType.block_quants[0..DType.block_quants.len].*;
+    // Every table outlives the loop: the device weight cache keys on the host pointer.
+    var ws: [dts.len][]u8 = undefined;
+    for (dts, 0..) |dt, i| {
+        ws[i] = try gpa.alloc(u8, dt.storageBytes(vocab * h));
+        if (dt.isBlockQuant()) {
+            rand.bytes(ws[i]);
+            tp_core.quants.pinScales(dt, ws[i], 0x2A66, 0x251F); // 0.05, 0.02
+        } else for (0..vocab * h) |j| {
+            const v = rand.floatNorm(f32);
+            switch (dt) {
+                .f32 => std.mem.writeInt(u32, ws[i][j * 4 ..][0..4], @bitCast(v), .little),
+                .f16 => std.mem.writeInt(u16, ws[i][j * 2 ..][0..2], @bitCast(@as(f16, @floatCast(v))), .little),
+                .bf16 => std.mem.writeInt(u16, ws[i][j * 2 ..][0..2], @truncate(@as(u32, @bitCast(v)) >> 16), .little),
+                else => unreachable,
+            }
+        }
+    }
+    defer for (ws) |w| gpa.free(w);
+
+    var covered: usize = 0;
+    for (dts, ws) |dt, w| {
+        errdefer std.debug.print("embed gather {t}\n", .{dt});
+        const row_bytes = dt.storageBytes(h);
+        try ctx.opEmbedGather(dt, x_d, w, h, ids_d, ids.len, scale);
+        try ctx.tensorDownload(x_d, std.mem.sliceAsBytes(&x));
+        for (ids, 0..) |id, r| {
+            try tp_core.safetensors.convertToF32(dt, w[id * row_bytes ..][0..row_bytes], &want);
+            for (want, x[r * h ..][0..h], 0..) |e, a, i| {
+                errdefer std.debug.print("row {d} id {d} element {d}: got {d}, want {d}\n", .{ r, id, i, a, e * scale });
+                try std.testing.expectEqual(e * scale, a);
+            }
+        }
+        covered += 1;
+    }
+    try std.testing.expectEqual(DType.block_quants.len + 3, covered);
 }
 
 test "gpu dual attention rows and the delta chunk match the host" {

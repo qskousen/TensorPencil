@@ -286,10 +286,6 @@ pub const CudaLM = struct {
 
     pub fn init(gpa: std.mem.Allocator, be: *Backend, lm: *const gemma3.Model, cap: kvmod.Capacity) !CudaLM {
         const cfg = lm.cfg;
-        switch (lm.embed.dtype) {
-            .bf16, .q8_0, .q4_k, .q5_k, .q6_k => {},
-            else => return error.UnsupportedModelConfig,
-        }
         if (cfg.head_dim != 256) return error.UnsupportedModelConfig; // attn_split_h256
 
         var arena = std.heap.ArenaAllocator.init(gpa);

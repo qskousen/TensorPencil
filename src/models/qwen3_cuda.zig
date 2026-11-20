@@ -430,16 +430,8 @@ pub const CudaLM = struct {
     }
 
     pub fn init(gpa: std.mem.Allocator, be: *Backend, lm: *const qwen3.CausalLM, cap: kvmod.Capacity, first_seq: usize) !CudaLM {
-        // Embedding/LM-head kernels exist for bf16, f16, and the ggml block-quant
-        // formats (tied or untied head); anything else has no gather kernel.
-        switch (lm.embed.dtype) {
-            .bf16, .f16, .q8_0, .q4_k, .q5_k, .q6_k, .iq4_nl => {},
-            else => return error.UnsupportedModelConfig,
-        }
-        switch (lm.head.dtype) {
-            .bf16, .q8_0, .q4_k, .q5_k, .q6_k, .iq4_nl => {},
-            else => return error.UnsupportedModelConfig,
-        }
+        // The head is refused by name with the other linears, in `lin_cuda.plan` below.
+        if (!Backend.embedGatherSupported(lm.embed.dtype)) return error.UnsupportedModelConfig;
         const c = lm.cfg;
         var self: CudaLM = init_defaults.of(CudaLM);
         self.lm = lm;
@@ -771,14 +763,7 @@ pub const CudaLM = struct {
     /// Device-side embedding gather of g_state[0]'s row into bufs.x.
     fn embedGather(self: *CudaLM) !void {
         const c = self.cfg;
-        const x = self.bufs.x.slice(0, c.hidden * 4);
-        if (self.lm.embed.dtype == .bf16) {
-            try self.be.opEmbedGatherS(x, self.lm.embed.bytes, c.hidden);
-        } else if (self.lm.embed.dtype == .f16) {
-            try self.be.opEmbedGatherH(x, self.lm.embed.bytes, c.hidden);
-        } else {
-            try self.be.opEmbedGatherQuant(self.lm.embed.dtype, x, self.lm.embed.bytes, c.hidden);
-        }
+        try self.be.opEmbedGatherState(self.lm.embed.dtype, self.bufs.x.slice(0, c.hidden * 4), self.lm.embed.bytes, c.hidden);
     }
 
     /// The full single-token decode forward, recorded for graph capture:

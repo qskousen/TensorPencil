@@ -1202,6 +1202,15 @@ pub inline fn gatherRows(e: Env) void {
     e.st(.b, i, e.ld(.a, e.ldW(.c, i / w) * w + i % w));
 }
 
+/// `quant.EmbedGather` for a table stored at `dt`: b[i] = f0 * a[d[i / u1] * u1 + i % u1].
+/// u0 = rows*u1, u1 = width.
+pub inline fn embedGather(e: Env, comptime dt: Dt) void {
+    const i = k.elem(e) orelse return;
+    const w = e.u(1);
+    const r = i / w;
+    e.st(.b, i, e.ldT(.a, dt, e.ldW(.d, r) * w + (i - r * w)) * e.f(0));
+}
+
 /// a[c[r] * u1 + j] += d[r] * b[r * u1 + j]; ids of one launch must be distinct.
 /// u0 = rows*u1, u1 = width.
 pub inline fn scatterAddRows(e: Env) void {

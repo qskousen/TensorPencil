@@ -541,11 +541,13 @@
 - the CPU UNet (every CPU conv with checkpoint-order weights) decodes every conv weight to
   f32 on every forward, 2.2 GB of decode per SD1.5 forward: deliberate to keep quantized
   files small, but its cost against the GEMMs in a CPU render is unmeasured
-- CUDA LLM embedding gathers are per-format hand kernels: `opEmbedGatherQuant` covers only
-  q8_0/q4_k/q5_k/q6_k/iq4_xs with `else => unreachable`, yet `qwen3_cuda.init` accepts an
-  iq4_nl `embed` (reads as a ReleaseFast crash; not run). q4_0/q4_1/q5_0/q5_1 embeddings have
-  no device gather either; one dual row-gather body would cover every block quant on both
-  backends
+- `k2_horizon_cuda` warms and counts `token_embd` in VRAM (`warmWeights`,
+  `nonLayerDeviceBytes`) but gathers on the host (`qwen3.embedTokens`): ~526 MB held for
+  nothing on K2-Horizon Q6_K. Drop the warm and the accounting, or gather with
+  `opEmbedGather`
+- Vulkan `Context.opEmbedGather` is pinned by its device test but no stepper calls it (an
+  interleaved qwen35 A/B measured under 0.6% either way); revisit once Vulkan decode is no
+  longer dispatch-bound or gets a recorded decode
 - q4_1/q5_0/q5_1 have no CUDA int8 block decode (`blockQFormat`), MMQ or hand GEMV, so they
   run the dual GEMV and the bf16 dequant route like q4_0; whether that matters for an LLM in
   these formats is unmeasured

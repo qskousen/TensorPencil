@@ -346,10 +346,6 @@ pub const CudaLM = struct {
         // The weight-noise curve is written in normalized depth, so it cannot be
         // evaluated until something says how deep the stack is.
         be.weight_noise.setDepth(cfg.n_layers);
-        switch (lm.embed.dtype) {
-            .bf16, .q4_0, .q8_0, .q4_k, .q5_k, .q6_k => {},
-            else => return error.UnsupportedModelConfig,
-        }
 
         var arena = std.heap.ArenaAllocator.init(gpa);
         errdefer arena.deinit();

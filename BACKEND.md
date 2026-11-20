@@ -17,7 +17,8 @@ the source of truth.
 
 **`zig-cuda` and `cuda` share one code path** (`*_cuda.zig` steppers, one `cuda.Backend`).
 They differ *only* in batched GEMM and prefill attention. Decode (m=1) GEMV, flash-decode
-attention, RoPE, RMSNorm, GDN, convrot prep and embedding are hand-PTX in both.
+attention, RoPE, RMSNorm, GDN and convrot prep are hand-PTX in both; the embedding gather is
+the dual `embed_gather_*`.
 
 - ⚠️ **A cuBLASLt GEMM writing f16 D needs an f16 bias**; an f32 bias over f16 D gets no algo
   (`INVALID_VALUE`). `cachedBias16` holds the converted copy.
@@ -1082,7 +1083,7 @@ forward against the CPU, batched against per-item); `zig build embed-bench` time
 | Prefill GEMM | `matmul.zig` microkernel | coopmat bf16/f16 + int8 s8→s32 | hand hgemm/igemm/i4gemm, MMQ pipes | **cuBLASLt** |
 | **GDN / gated DeltaNet** (qwen35) | ✅ | `gdn_gates`/`gdn_conv_step`/`gdn_delta_step` + dual chunk | + batched `gdn_conv_batch`, `opGdnDeltaChunk` | ↤ |
 | **GDN grouped v-heads** (HF checkpoint, `Config.v_group`) | ✅ | ✅ | ✅ | ↤ |
-| Embedding gather | model | ⚠️ host-side | on-device `opEmbedGather*` | ↤ |
+| Embedding gather | model | host-side (`opEmbedGather` exists and is pinned; measured no faster on qwen35, and an untied table would take VRAM) | dual `embed_gather_<dtype>`, every block quant + f32/f16/bf16, in the qwen3/qwen35 decode graph; other steps gather on the host | ↤ |
 | **Sampling** (argmax/temp/top-k/top-p/min-p + penalties) | ✅ `llm/sample.zig` | ✅ argmax/top-k select (qwen3/qwen35/gemma3/gemma4/k2) | ✅ (qwen3/qwen35/gemma3/gemma4) | ↤ |
 | **Turn-boundary checkpoint / rollback** | ❌ | ✅ qwen3/qwen35/gemma3/gemma4/k2 | ✅ qwen3/qwen35/gemma3/gemma4 | ↤ |
 | **Weight noise** (`--weight-noise`) | ❌ | ✅ qwen3/qwen35/gemma3/gemma4, every block quant | ✅ qwen3/qwen35/gemma3/gemma4, block-quant GEMVs + MMQ pipes | ↤ |
@@ -1204,14 +1205,14 @@ path; GGUF `q*` are the **LLM** path.
 | **nvfp4** (E2M1) | ✅ | ✅ | ✅ weight-only; sm_89+ W4A8 (`nvfp4_e4m3` decode + `f8prep` + `f8gemm_pipe_fused`); sm_120 family W4A4 (`f4prep` + `f4gemm_pipe_fused`, block-scaled fp4 `mma`) | ✅ the same hand kernels | E2M1 + fp8 per-16 scale + per-tensor scale (`ops/nvfp4.zig`). Weight-only decodes to bf16 per GEMM, then the bf16 GEMM; `--dit-fp4-gemm w4a8\|w4a4` picks between them on a denoiser trunk, `w4a4` by default |
 | **svdq4** (Nunchaku SVDQuant int4 / fp4) | ✅ | ✅ | ✅ | ✅ | 4-bit codes in Nunchaku's MMA tile order (int4, or E2M1 with an fp8 per-16 micro-scale and a per-row `wcscales * wtscale`) + bf16 per-64 scale for int4 + per-input smoothing + rank-32 low-rank branch (`ops/svdq.zig`). W8A8: the activation times `1/smooth`, the unrotated int8 prep, the weight decoded per GEMM to int8 on a per-row grid. Weight-only (bf16/f16/f32): the exact weight expanded per GEMM. The low-rank branch runs on the raw activation through the LoRA sidecar's GEMMs, in true f32 on the f32 route |
 | **GGUF q4_0** | ✅ ggml | ✅ `gemv_dual_q4_0` | ✅ `gemv_q4_0(_q8n)` | ⤷ dequant→f16 | |
-| **GGUF q4_1 / q5_0 / q5_1** | ✅ ggml | ✅ `gemv_dual_<fmt>` | ✅ `gemv_dual_<fmt>{,_q8}` + `dequant_<fmt>_*` | ⤷ dequant→f16 | 32 elems / 20, 22, 24 B; q4_0's nibble order, plus an added f16 min (q4_1, q5_1) and/or a 5th bit per element, bit j of a u32 `qh` (q5_0, q5_1). No int8 decode, MMQ or embedding gather. Pinned against gguf-py (`tools/gen_legacy_quant_fixtures.py`) |
+| **GGUF q4_1 / q5_0 / q5_1** | ✅ ggml | ✅ `gemv_dual_<fmt>` | ✅ `gemv_dual_<fmt>{,_q8}` + `dequant_<fmt>_*` | ⤷ dequant→f16 | 32 elems / 20, 22, 24 B; q4_0's nibble order, plus an added f16 min (q4_1, q5_1) and/or a 5th bit per element, bit j of a u32 `qh` (q5_0, q5_1). No int8 decode or MMQ. Pinned against gguf-py (`tools/gen_legacy_quant_fixtures.py`) |
 | **GGUF q8_0** | ✅ ggml | ✅ `gemv_dual_q8_0` | ✅ `gemv_q8_0(_q8n)` | ⤷ dequant→f16 | |
 | **GGUF q4_k / q5_k / q6_k** | ✅ ggml | ✅ `gemv_dual_*` | ✅ `gemv_*(_q8/_q8n)`; MMQ `mmq_pipe_q{4,5,6}_k` | ⤷ dequant→f16 | MMQ prefill routed for q4_k/q5_k only (`mmqPipeFaster`) |
 | **GGUF q2_k** | ✅ ggml | ✅ `gemv_dual_q2_k` | ✅ decode→int8/int4 convrot (`buildPrep`); `gemv_q2_k_q8` + `dequant_q2_k_*` | ✅ ditto | 256 elems / 84 B |
 | **GGUF q3_k** | ✅ ggml | ✅ `gemv_dual_q3_k` | ✅ `gemv_q3_k_q8` + `dequant_q3_k_*` | ⤷ dequant→f16 | 256 elems / 110 B; high-bit mask is inverted |
 | **GGUF iq2_xxs / iq2_xs / iq3_xxs / iq3_s** | ✅ ggml | ✅ `gemv_dual_<fmt>` | ✅ `gemv_<fmt>_q8` + `dequant_<fmt>_*` | ⤷ dequant→f16 | codebook formats, 256-elem super-blocks of 66 / 74 / 98 / 110 B; tables in `src/gpu/kernels/iq_grid.zig` (`tools/gen_iq_grid.py`), one blob per backend (`Backend.iqTable`, `Context.iqTable`) |
 | **GGUF iq4_nl** | ✅ ggml | ✅ `gemv_dual_iq4_nl` | ✅ shared-mem LUT | ⤷ dequant→f16 | 32 elems / 18 B, `kvalues_iq4nl` |
-| **GGUF iq4_xs** | ✅ ggml | ✅ `gemv_dual_iq4_xs` | ✅ `gemv_iq4_xs`, `gemv_iq4_xs_q8n`, `embed_gather_iq4_xs`, `mmq_pipe_iq4_xs` | ⤷ dequant→f16 | 256 elems / 136 B; odd super-blocks only 8-byte aligned |
+| **GGUF iq4_xs** | ✅ ggml | ✅ `gemv_dual_iq4_xs` | ✅ `gemv_iq4_xs`, `gemv_iq4_xs_q8n`, `mmq_pipe_iq4_xs` | ⤷ dequant→f16 | 256 elems / 136 B; odd super-blocks only 8-byte aligned |
 | **GGUF q1_0** | ✅ ggml | ✅ `gemv_dual_q1_0` | ✅ `gemv_q1_0{,_q8}`, `mmq_pipe_q1_0` | ⤷ dequant→f16 | 128 elems / 18 B; 1 sign bit per weight, `v = bit ? d : -d` |
 | **GGUF q2_0 g128** | ✅ native `dotQ2_0G128` (not ggml) | ✅ `gemv_dual_q2_0_g128` | ✅ `gemv_q2_0_g128{,_q8}`, `mmq_pipe_q2_0` | ⤷ dequant→f16 | 128 elems / 34 B; `v = (code − 1)·d` |
 | **GGUF q2_0 g64** | ✅ ggml | ✅ `gemv_dual_q2_0_g64`, ⚠️ device test only | ✅ built, ⚠️ never executed (no g64 file) | ⤷ dequant→f16 | 64 elems / 18 B, ggml's `QK2_0` |

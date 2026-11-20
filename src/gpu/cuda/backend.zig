@@ -473,8 +473,6 @@ pub const Backend = struct {
     // Decode-graph state (see stateSetup): device address of g_state and the
     // graph-mode kernel entries sharing it.
     state_ptr: cu.CUdeviceptr = 0,
-    f_embed_gather_s: cu.CUfunction = null,
-    f_embed_gather_h: cu.CUfunction = null,
     f_kv_append_s: cu.CUfunction = null,
     f_kv_append_s_f16: cu.CUfunction = null,
     f_kv_append_s_q8: cu.CUfunction = null,
@@ -485,11 +483,6 @@ pub const Backend = struct {
     f_attn_split_h256_s: cu.CUfunction = null,
     f_attn_split_h256_s_f16: cu.CUfunction = null,
     f_attn_split_h256_s_q8: cu.CUfunction = null,
-    f_embed_gather_q8_0: cu.CUfunction = null,
-    f_embed_gather_q4_k: cu.CUfunction = null,
-    f_embed_gather_q5_k: cu.CUfunction = null,
-    f_embed_gather_q6_k: cu.CUfunction = null,
-    f_embed_gather_iq4_xs: cu.CUfunction = null,
 
     // f16 tensor-core VAE conv scratch (opConvF16): padded f16 weight + activation
     // and the f32 GEMM output, reused across convs.
@@ -6184,8 +6177,6 @@ pub const Backend = struct {
         var sz: usize = 0;
         self.ctx.check(self.ctx.api.cuModuleGetGlobal(&self.state_ptr, &sz, mod.mod, "g_state"), "cuModuleGetGlobal") catch return error.CudaError;
         std.debug.assert(sz == 8);
-        self.f_embed_gather_s = mod.getFunction(self.ctx, "embed_gather_s") catch return error.CudaError;
-        self.f_embed_gather_h = mod.getFunction(self.ctx, "embed_gather_h") catch return error.CudaError;
         self.f_kv_append_s = mod.getFunction(self.ctx, "kv_append_s") catch return error.CudaError;
         self.f_kv_append_s_f16 = mod.getFunction(self.ctx, "kv_append_s_f16") catch return error.CudaError;
         self.f_kv_append_s_q8 = mod.getFunction(self.ctx, "kv_append_s_q8") catch return error.CudaError;
@@ -6196,11 +6187,6 @@ pub const Backend = struct {
         self.f_attn_split_h256_s = mod.getFunction(self.ctx, "attn_split_h256_s") catch return error.CudaError;
         self.f_attn_split_h256_s_f16 = mod.getFunction(self.ctx, "attn_split_h256_s_f16") catch return error.CudaError;
         self.f_attn_split_h256_s_q8 = mod.getFunction(self.ctx, "attn_split_h256_s_q8") catch return error.CudaError;
-        self.f_embed_gather_q8_0 = mod.getFunction(self.ctx, "embed_gather_q8_0") catch return error.CudaError;
-        self.f_embed_gather_q4_k = mod.getFunction(self.ctx, "embed_gather_q4_k") catch return error.CudaError;
-        self.f_embed_gather_q5_k = mod.getFunction(self.ctx, "embed_gather_q5_k") catch return error.CudaError;
-        self.f_embed_gather_q6_k = mod.getFunction(self.ctx, "embed_gather_q6_k") catch return error.CudaError;
-        self.f_embed_gather_iq4_xs = mod.getFunction(self.ctx, "embed_gather_iq4_xs") catch return error.CudaError;
     }
 
     /// Write the per-token dynamic state ({token id, cache position}) the
@@ -6237,35 +6223,33 @@ pub const Backend = struct {
         _ = self.ctx.api.cuGraphExecDestroy(exec);
     }
 
+    /// Whether `opEmbedGather` reads an embedding table stored at `dt`.
+    pub fn embedGatherSupported(dt: dtypes.DType) bool {
+        return dt.isBlockQuant() or dt == .f32 or dt == .f16 or dt == .bf16;
+    }
+
+    /// x[r][i] = scale * embed[ids[r]][i], f32, for the `rows` u32 ids in `ids`; the
+    /// table is `cols` wide and keeps its storage dtype on the device.
+    pub fn opEmbedGather(self: *Backend, dt: dtypes.DType, x: DeviceBuffer, embed_bytes: []const u8, cols: usize, ids: DeviceBuffer, rows: usize, scale: f32) Error!void {
+        // The kernels address the table in u32 bytes (block quants) or elements (dense).
+        const span = if (dt.isBlockQuant()) embed_bytes.len else embed_bytes.len / dt.storageBytes(1);
+        if (span > std.math.maxInt(u32)) return error.UnsupportedWidth;
+        const w_db = try self.cachedWeight(embed_bytes);
+        const tbl = try self.iqTable(dt);
+        const n = rows * cols;
+        const u = [7]u32{ @intCast(n), @intCast(cols), 0, 0, 0, 0, 0 };
+        switch (dt) {
+            // f1 = 0: no weight noise on a lookup.
+            inline else => |t| if (comptime !embedGatherSupported(t)) return error.UnsupportedDtype else try self.dualElems("embed_gather_" ++ @tagName(t), w_db, x, tbl, ids, u, .{ scale, 0 }, n),
+        }
+    }
+
     /// Graph-mode ops: parameter-identical to their twins except the dynamic
     /// value comes from g_state (see elt.decode_state_ptx).
-    pub fn opEmbedGatherS(self: *Backend, x: DeviceBuffer, embed_bytes: []const u8, h: usize) Error!void {
+    /// `opEmbedGather` of the one row g_state[0] names.
+    pub fn opEmbedGatherState(self: *Backend, dt: dtypes.DType, x: DeviceBuffer, embed_bytes: []const u8, cols: usize) Error!void {
         try self.stateSetup();
-        const w_db = try self.cachedWeight(embed_bytes);
-        try self.eltLaunch(self.f_embed_gather_s, w_db, x, null, null, .{ @intCast(h), 0, 0, 0, 0, 0 }, .{ 0, 0 }, h);
-    }
-
-    /// opEmbedGatherS for an f16 embedding table (Mistral/llama).
-    pub fn opEmbedGatherH(self: *Backend, x: DeviceBuffer, embed_bytes: []const u8, h: usize) Error!void {
-        try self.stateSetup();
-        const w_db = try self.cachedWeight(embed_bytes);
-        try self.eltLaunch(self.f_embed_gather_h, w_db, x, null, null, .{ @intCast(h), 0, 0, 0, 0, 0 }, .{ 0, 0 }, h);
-    }
-
-    /// opEmbedGatherS for a ggml block-quant embedding table: x[i] =
-    /// dequant(embed[g_state[0]], i).
-    pub fn opEmbedGatherQuant(self: *Backend, dt: dtypes.DType, x: DeviceBuffer, embed_bytes: []const u8, h: usize) Error!void {
-        try self.stateSetup();
-        const w_db = try self.cachedWeight(embed_bytes);
-        const f = switch (dt) {
-            .q8_0 => self.f_embed_gather_q8_0,
-            .q4_k => self.f_embed_gather_q4_k,
-            .q5_k => self.f_embed_gather_q5_k,
-            .q6_k => self.f_embed_gather_q6_k,
-            .iq4_xs => self.f_embed_gather_iq4_xs,
-            else => unreachable,
-        };
-        try self.eltLaunch(f, w_db, x, null, null, .{ @intCast(h), 0, 0, 0, 0, 0 }, .{ 0, 0 }, h);
+        try self.opEmbedGather(dt, x, embed_bytes, cols, .{ .buf = @fromBackingInt(self.state_ptr), .size = 4 }, 1, 1.0);
     }
 
     /// dst[base + pos0*stride + i] = src[i], pos0 from g_state (graph-safe
@@ -9412,42 +9396,74 @@ test "block-quant convrot decode matches a CPU-decoded weight" {
     }
 }
 
-// Gated on a CUDA device: the graph-mode quant embed gathers against the CPU
-// row dequant, all four formats.
-test "embed gather quant kernels match CPU reference" {
-    const quants = @import("tp_core").quants;
+// Gated on a CUDA device: the embedding gather at every table dtype against the
+// host gather's own decode (`safetensors.convertToF32`), several ids per launch and
+// the graph's g_state row.
+test "embed gather matches the host decode at every table dtype" {
+    const tp_core = @import("tp_core");
     const gpa = std.testing.allocator;
     const be = Backend.init(gpa) catch return error.SkipZigTest;
     defer be.deinit();
 
     const vocab = 8;
     const h = 256;
-    const token = 5;
-    const x_d = try be.tensorCreate(h * 4);
-    defer {
-        var xd = x_d;
-        be.tensorDestroy(&xd);
-    }
-    const x = try gpa.alloc(f32, h);
-    defer gpa.free(x);
-    const row_f32 = try gpa.alloc(f32, h);
-    defer gpa.free(row_f32);
+    const ids = [_]u32{ 5, 0, 7, 5 };
+    const scale: f32 = 0.75;
+    var x_d = try be.tensorCreate(ids.len * h * 4);
+    defer be.tensorDestroy(&x_d);
+    var ids_d = try be.tensorCreate(ids.len * 4);
+    defer be.tensorDestroy(&ids_d);
+    try be.tensorUpload(ids_d, std.mem.sliceAsBytes(&ids));
+    try be.setDecodeState(ids[0], 0);
+    var x: [ids.len * h]f32 = undefined;
+    var want: [h]f32 = undefined;
 
-    try be.setDecodeState(token, 0);
-    // Weights outlive the loop: the device weight cache keys by host pointer.
-    const dts = [_]dtypes.DType{ .q8_0, .q4_k, .q5_k, .q6_k, .iq4_xs };
+    const dts = [_]dtypes.DType{ .f32, .f16, .bf16 } ++ dtypes.DType.block_quants[0..dtypes.DType.block_quants.len].*;
+    // Every table outlives the loop: the device weight cache keys on the host pointer.
     var ws: [dts.len][]u8 = undefined;
-    inline for (dts, 0..) |dt, i| ws[i] = try testQuantWeightBytes(gpa, dt, vocab, h, 900 + i);
+    for (dts, 0..) |dt, i| ws[i] = try testEmbedTable(gpa, dt, vocab, h, 900 + i);
     defer for (ws) |w| gpa.free(w);
 
-    inline for (dts, 0..) |dt, i| {
-        const w = ws[i];
-        try be.opEmbedGatherQuant(dt, x_d, w, h);
-        try be.tensorDownload(x_d, std.mem.sliceAsBytes(x));
+    var covered: usize = 0;
+    for (dts, ws) |dt, w| {
+        errdefer std.debug.print("embed gather {t}\n", .{dt});
         const row_bytes = dt.storageBytes(h);
-        quants.dequantSlice(dt, w[token * row_bytes ..][0..row_bytes], 0, h, row_f32);
-        for (row_f32, x) |e, a| try std.testing.expectApproxEqAbs(e, a, 1e-5);
+        try be.opEmbedGather(dt, x_d, w, h, ids_d, ids.len, scale);
+        try be.tensorDownload(x_d, std.mem.sliceAsBytes(&x));
+        for (ids, 0..) |id, r| {
+            try tp_core.safetensors.convertToF32(dt, w[id * row_bytes ..][0..row_bytes], &want);
+            for (want, x[r * h ..][0..h], 0..) |e, a, i| {
+                errdefer std.debug.print("row {d} id {d} element {d}: got {d}, want {d}\n", .{ r, id, i, a, e * scale });
+                try std.testing.expectEqual(e * scale, a);
+            }
+        }
+        try be.opEmbedGatherState(dt, x_d, w, h);
+        try be.tensorDownload(x_d, std.mem.sliceAsBytes(x[0..h]));
+        try tp_core.safetensors.convertToF32(dt, w[ids[0] * row_bytes ..][0..row_bytes], &want);
+        try std.testing.expectEqualSlices(f32, &want, x[0..h]);
+        covered += 1;
     }
+    try std.testing.expectEqual(dtypes.DType.block_quants.len + 3, covered);
+}
+
+/// A random `rows` x `cols` table at `dt`: finite floats, or block-quant bytes with
+/// their scales pinned.
+fn testEmbedTable(gpa: std.mem.Allocator, dt: dtypes.DType, rows: usize, cols: usize, seed: u64) ![]u8 {
+    if (dt.isBlockQuant()) return testQuantWeightBytes(gpa, dt, rows, cols, seed);
+    var prng = std.Random.DefaultPrng.init(seed);
+    const rand = prng.random();
+    const n = rows * cols;
+    const out = try gpa.alloc(u8, dt.storageBytes(n));
+    for (0..n) |i| {
+        const v = rand.floatNorm(f32);
+        switch (dt) {
+            .f32 => std.mem.writeInt(u32, out[i * 4 ..][0..4], @bitCast(v), .little),
+            .f16 => std.mem.writeInt(u16, out[i * 2 ..][0..2], @bitCast(@as(f16, @floatCast(v))), .little),
+            .bf16 => std.mem.writeInt(u16, out[i * 2 ..][0..2], @truncate(@as(u32, @bitCast(v)) >> 16), .little),
+            else => unreachable,
+        }
+    }
+    return out;
 }
 
 // Gated on a CUDA device: the qwen35 gated-delta-net op chain (gates,
