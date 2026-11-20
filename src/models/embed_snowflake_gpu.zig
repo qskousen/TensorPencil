@@ -2,6 +2,7 @@
 //! `embed_snowflake_dev.zig`, over the CPU model's own f32 weights.
 
 const std = @import("std");
+const test_device = @import("tp_gpu").test_device;
 const lin_gpu = @import("lin_gpu.zig");
 const gpu = @import("tp_gpu").context;
 const es = @import("embed_snowflake.zig");
@@ -36,7 +37,7 @@ test "snowflake Vulkan matches CPU" {
     const io = std.testing.io;
     const dir = "../DiffKeep/Models/snowflake-arctic-embed-m-v2.0";
     std.Io.Dir.cwd().access(io, dir, .{}) catch return error.SkipZigTest;
-    const ctx = gpu.Context.init(gpa, std.testing.io) catch return error.SkipZigTest;
+    const ctx = try test_device.vulkanContext(gpa, std.testing.io);
     defer ctx.deinit();
 
     var cpu = try es.Model.open(gpa, io, dir);
@@ -67,7 +68,7 @@ test "snowflake Vulkan embedBatch matches per-item" {
     const io = std.testing.io;
     const dir = "../DiffKeep/Models/snowflake-arctic-embed-m-v2.0";
     std.Io.Dir.cwd().access(io, dir, .{}) catch return error.SkipZigTest;
-    const ctx = gpu.Context.init(gpa, std.testing.io) catch return error.SkipZigTest;
+    const ctx = try test_device.vulkanContext(gpa, std.testing.io);
     defer ctx.deinit();
 
     var cpu = try es.Model.open(gpa, io, dir);

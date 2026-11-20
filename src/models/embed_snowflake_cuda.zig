@@ -3,6 +3,7 @@
 //! is relative.
 
 const std = @import("std");
+const test_device = @import("tp_gpu").test_device;
 const cuda = @import("tp_gpu").cuda;
 const es = @import("embed_snowflake.zig");
 const embed_snowflake_dev = @import("embed_snowflake_dev.zig");
@@ -36,7 +37,7 @@ test "snowflake CUDA matches CPU" {
     const io = std.testing.io;
     const dir = "../DiffKeep/Models/snowflake-arctic-embed-m-v2.0";
     std.Io.Dir.cwd().access(io, dir, .{}) catch return error.SkipZigTest;
-    const be = Backend.init(gpa) catch return error.SkipZigTest;
+    const be = try test_device.cudaBackend(gpa);
     defer be.deinit();
 
     var cpu = try es.Model.open(gpa, io, dir);
@@ -74,7 +75,7 @@ test "snowflake CUDA embedBatch matches per-item" {
     const io = std.testing.io;
     const dir = "../DiffKeep/Models/snowflake-arctic-embed-m-v2.0";
     std.Io.Dir.cwd().access(io, dir, .{}) catch return error.SkipZigTest;
-    const be = Backend.init(gpa) catch return error.SkipZigTest;
+    const be = try test_device.cudaBackend(gpa);
     defer be.deinit();
 
     var cpu = try es.Model.open(gpa, io, dir);

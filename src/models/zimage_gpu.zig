@@ -30,6 +30,7 @@
 //! multiple of 128.
 
 const std = @import("std");
+const test_device = @import("tp_gpu").test_device;
 const build_options = @import("build_options");
 const zimage = @import("zimage.zig");
 const zimage_dev = @import("zimage_dev.zig");
@@ -570,13 +571,6 @@ test "the modulation table is laid out the way the device kernels index it" {
     try testing.expect(any_scale_outside);
 }
 
-/// A live Vulkan context, or a skip. Needs BOTH the `testdata/gpu-tests` marker and
-/// `-Dintegration` (`Context.init` refuses under test without it).
-fn gpuCtx(gpa: std.mem.Allocator, io: std.Io) !*gpu.Context {
-    std.Io.Dir.cwd().access(io, "testdata/gpu-tests", .{}) catch return error.SkipZigTest;
-    return gpu.Context.init(gpa, std.testing.io) catch error.SkipZigTest;
-}
-
 const zit_ckpt = build_options.model_root ++ "/checkpoints/zit/unstableRevolution_V2Fp16.safetensors";
 
 test "Z-Image gpu attention matches ops.attention at the model's head geometry" {
@@ -586,7 +580,7 @@ test "Z-Image gpu attention matches ops.attention at the model's head geometry" 
     const gpa = testing.allocator;
     const io = testing.io;
     try test_gate.requireIntegration();
-    const ctx = try gpuCtx(gpa, io);
+    const ctx = try test_device.vulkanContext(gpa, io);
     defer ctx.deinit();
 
     const cfg = zimage.z_image;
@@ -651,7 +645,7 @@ test "Z-Image gpu forward matches the CPU forward on a real checkpoint" {
     const io = testing.io;
     try test_gate.requireIntegration();
     try test_gate.requireModelFile(io, zit_ckpt);
-    const ctx = try gpuCtx(gpa, io);
+    const ctx = try test_device.vulkanContext(gpa, io);
     defer ctx.deinit();
 
     var ck = try safetensors.SafeTensors.open(gpa, io, zit_ckpt);

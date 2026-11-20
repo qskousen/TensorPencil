@@ -25,6 +25,7 @@
 //!   - Final logits tanh-softcapped + suppress_tokens forced -inf (host-side).
 
 const std = @import("std");
+const test_device = @import("tp_gpu").test_device;
 const init_defaults = @import("tp_core").init_defaults;
 const gemma4 = @import("gemma4.zig");
 const lin_cuda = @import("lin_cuda.zig");
@@ -1645,7 +1646,7 @@ test "checkpoint restore regenerates token-identical on the real model" {
     const Gguf = @import("tp_core").gguf.Gguf;
     const path = "/home/qt/genai/lmstudio/models/gemma-4-12b-it-qat-q4_0.gguf";
     try test_gate.requireModelFile(io, path);
-    const be = Backend.init(gpa) catch return error.SkipZigTest;
+    const be = try test_device.cudaBackend(gpa);
     defer be.deinit();
 
     var g = try Gguf.open(gpa, io, path);
@@ -1825,7 +1826,7 @@ test "cpu split plan respects live free VRAM" {
     const Gguf = @import("tp_core").gguf.Gguf;
     const path = "/home/qt/genai/lmstudio/models/gemma-4-12b-it-qat-q4_0.gguf";
     try test_gate.requireModelFile(io, path);
-    const be = Backend.init(gpa) catch return error.SkipZigTest;
+    const be = try test_device.cudaBackend(gpa);
     defer be.deinit();
 
     var g = try Gguf.open(gpa, io, path);
@@ -1859,7 +1860,7 @@ test "cpu split prefill before any step needs a seeded io" {
     const Gguf = @import("tp_core").gguf.Gguf;
     const path = "/home/qt/genai/lmstudio/models/gemma-4-12b-it-qat-q4_0.gguf";
     try test_gate.requireModelFile(io, path);
-    const be = Backend.init(gpa) catch return error.SkipZigTest;
+    const be = try test_device.cudaBackend(gpa);
     defer be.deinit();
 
     var g = try Gguf.open(gpa, io, path);
@@ -1956,7 +1957,7 @@ test "an image block after a text-only start matches buffers sized for it up fro
     const Gguf = @import("tp_core").gguf.Gguf;
     const path = "/home/qt/genai/lmstudio/models/gemma-4-12b-it-qat-q4_0.gguf";
     try test_gate.requireModelFile(io, path);
-    const be = Backend.init(gpa) catch return error.SkipZigTest;
+    const be = try test_device.cudaBackend(gpa);
     defer be.deinit();
 
     var g = try Gguf.open(gpa, io, path);

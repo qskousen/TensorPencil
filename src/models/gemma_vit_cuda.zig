@@ -3,6 +3,7 @@
 //! and the linears run in each weight's storage dtype through `lin_cuda.towerLinear`.
 
 const std = @import("std");
+const test_device = @import("tp_gpu").test_device;
 const lin_cuda = @import("lin_cuda.zig");
 const tower_cuda = @import("tower_cuda.zig");
 const gemma_vit = @import("gemma_vit.zig");
@@ -125,7 +126,7 @@ test "cuda gemma vit matches cpu encode" {
     const io = std.testing.io;
     const path = "/mnt/watch/models/llm/mradermacher/Gemma-3-Starshine-12B-Alt-GGUF/mmproj-F16.gguf";
     std.Io.Dir.cwd().access(io, path, .{}) catch return error.SkipZigTest;
-    const be = Backend.init(gpa) catch return error.SkipZigTest;
+    const be = try test_device.cudaBackend(gpa);
     defer be.deinit();
 
     var g = try @import("tp_core").gguf.Gguf.open(gpa, io, path);

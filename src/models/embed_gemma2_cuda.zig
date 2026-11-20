@@ -1,6 +1,7 @@
 //! EmbeddingGemma 2 on the CUDA backend: `embed_gemma2_dev.zig` over `tower_cuda.Dev`.
 
 const std = @import("std");
+const test_device = @import("tp_gpu").test_device;
 const cuda = @import("tp_gpu").cuda;
 const eg2 = @import("embed_gemma2.zig");
 const embed_gemma2_dev = @import("embed_gemma2_dev.zig");
@@ -50,14 +51,14 @@ const VitEncode = struct {
 
 test "embeddinggemma2 CUDA matches CPU" {
     try test_gate.requireModelFile(std.testing.io, eg2.test_dir ++ "/model.safetensors");
-    const be = Backend.init(std.testing.allocator) catch return error.SkipZigTest;
+    const be = try test_device.cudaBackend(std.testing.allocator);
     defer be.deinit();
     try embed_gemma2_dev.testAgainstCpu(ModelCuda, be);
 }
 
 test "embeddinggemma2 CUDA images match CPU" {
     try test_gate.requireModelFile(std.testing.io, eg2.test_dir ++ "/model.safetensors");
-    const be = Backend.init(std.testing.allocator) catch return error.SkipZigTest;
+    const be = try test_device.cudaBackend(std.testing.allocator);
     defer be.deinit();
     try embed_gemma2_dev.testImagesAgainstCpu(ModelCuda, be);
 }

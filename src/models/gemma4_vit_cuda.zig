@@ -4,6 +4,7 @@
 //! the f16 GEMM regime.
 
 const std = @import("std");
+const test_device = @import("tp_gpu").test_device;
 const lin_cuda = @import("lin_cuda.zig");
 const tower_cuda = @import("tower_cuda.zig");
 const gemma4_vit = @import("gemma4_vit.zig");
@@ -110,7 +111,7 @@ test "cuda gemma4 vit matches cpu encode" {
     const io = std.testing.io;
     const path = "/home/qt/genai/lmstudio/models/mmproj-gemma-4-12b-it-qat-q4_0.gguf";
     std.Io.Dir.cwd().access(io, path, .{}) catch return error.SkipZigTest;
-    const be = Backend.init(gpa) catch return error.SkipZigTest;
+    const be = try test_device.cudaBackend(gpa);
     defer be.deinit();
 
     var g = try @import("tp_core").gguf.Gguf.open(gpa, io, path);

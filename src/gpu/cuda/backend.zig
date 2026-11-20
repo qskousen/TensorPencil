@@ -9,6 +9,7 @@
 //! against `@TypeOf(ctx)`.
 
 const std = @import("std");
+const test_device = @import("../test_device.zig");
 const builtin = @import("builtin");
 const cu = @import("cu.zig");
 const ctxmod = @import("context.zig");
@@ -30,7 +31,9 @@ const sample = @import("tp_core").sample;
 
 const Context = ctxmod.Context;
 
-pub const Error = error{ CudaError, OutOfMemory, NoSuitableDevice, DeviceOutOfMemory, UnsupportedWidth, UnsupportedDtype, UnsupportedKernelArm };
+/// `NoSuitableDevice` and `LibraryUnavailable` mean the machine lacks the device or the
+/// vendor libraries; init reports a fault on a device that exists as anything else.
+pub const Error = error{ CudaError, OutOfMemory, NoSuitableDevice, LibraryUnavailable, DeviceOutOfMemory, UnsupportedWidth, UnsupportedDtype, UnsupportedKernelArm };
 
 /// Coordinator hook for freeing VRAM held by a DIFFERENT device context on the
 /// same card (see `Backend.foreign_reclaim`). One type for both backends.
@@ -841,7 +844,7 @@ pub const Backend = struct {
         errdefer gpa.destroy(self);
         const c = try gpa.create(Context);
         errdefer gpa.destroy(c);
-        c.* = Context.init(gpa) catch return error.NoSuitableDevice;
+        c.* = try Context.init(gpa);
         self.* = .{ .ctx = c, .gpa = gpa };
         return self;
     }
@@ -872,7 +875,7 @@ pub const Backend = struct {
         // documented (MatmulDequantPlan, cuda-libs-i8fused-test).
         self.use_fused_i8 = false;
 
-        var lt = cublaslt.Api.load() catch return error.CudaError;
+        var lt = cublaslt.Api.load() catch return error.LibraryUnavailable;
         errdefer lt.deinit();
         var lt_h: cublaslt.Handle = null;
         if (lt.cublasLtCreate(&lt_h) != cublaslt.SUCCESS) return error.CudaError;
@@ -883,7 +886,7 @@ pub const Backend = struct {
         // reaches it (attention goes through `opAttnDecode`; the cuDNN paths are
         // conv, SDPA and the dormant fused int8 matmul, all diffusion). Creating
         // it regardless was pure footprint on every chat session. See `dnnHandle`.
-        var dnn = cudnn.Api.load() catch return error.CudaError;
+        var dnn = cudnn.Api.load() catch return error.LibraryUnavailable;
         errdefer dnn.deinit();
 
         const ws = try self.ctx.alloc(lt_workspace_bytes);
@@ -8153,7 +8156,7 @@ fn testQuantWeightBytes(gpa: std.mem.Allocator, dt: dtypes.DType, rows: usize, c
 test "every block quant's dual device decode matches ggml" {
     const quants = @import("tp_core").quants;
     const gpa = std.testing.allocator;
-    const be = Backend.init(gpa) catch return error.SkipZigTest;
+    const be = try test_device.cudaBackend(gpa);
     defer be.deinit();
 
     const rows = 8;
@@ -8249,7 +8252,7 @@ test "every block quant's dual device decode matches ggml" {
 // caller's freed host bytes and DMAs into a freed or recycled device buffer.
 test "every way of dropping a weight waits out a prefetch still queued for it" {
     const gpa = std.testing.allocator;
-    const be = Backend.init(gpa) catch return error.SkipZigTest;
+    const be = try test_device.cudaBackend(gpa);
     defer be.deinit();
     be.enableAsyncStreaming(std.testing.io);
     if (!be.async_uploads) return error.SkipZigTest;
@@ -8299,7 +8302,7 @@ test "every way of dropping a weight waits out a prefetch still queued for it" {
 // KV caches, and the decode graphs holding their pointers, rely on).
 test "growable tensor grows in place" {
     const gpa = std.testing.allocator;
-    const be = Backend.init(gpa) catch return error.SkipZigTest;
+    const be = try test_device.cudaBackend(gpa);
     defer be.deinit();
     if (!be.ctx.vmmAvailable()) return error.SkipZigTest;
 
@@ -8347,7 +8350,7 @@ test "growable tensor grows in place" {
 // that say nothing about the kernel.
 test "moe_combine matches a host combine" {
     const gpa = std.testing.allocator;
-    const be = Backend.init(gpa) catch return error.SkipZigTest;
+    const be = try test_device.cudaBackend(gpa);
     defer be.deinit();
     var prng = std.Random.DefaultPrng.init(0xC0DE);
     const rand = prng.random();
@@ -8402,7 +8405,7 @@ test "moe_combine matches a host combine" {
 
 test "device q6_k dequant matches the CPU decode" {
     const gpa = std.testing.allocator;
-    const be = Backend.init(gpa) catch return error.SkipZigTest;
+    const be = try test_device.cudaBackend(gpa);
     defer be.deinit();
     var prng = std.Random.DefaultPrng.init(0x66);
     const rand = prng.random();
@@ -8436,7 +8439,7 @@ test "device q6_k dequant matches the CPU decode" {
 
 test "causal tensor-core attention matches the flash-split kernel" {
     const gpa = std.testing.allocator;
-    const be = Backend.init(gpa) catch return error.SkipZigTest;
+    const be = try test_device.cudaBackend(gpa);
     defer be.deinit();
     var prng = std.Random.DefaultPrng.init(0xA77);
     const rand = prng.random();
@@ -8493,7 +8496,7 @@ test "causal tensor-core attention matches the flash-split kernel" {
 
 test "hgemm_experts matches a host GEMM per expert" {
     const gpa = std.testing.allocator;
-    const be = Backend.init(gpa) catch return error.SkipZigTest;
+    const be = try test_device.cudaBackend(gpa);
     defer be.deinit();
     var prng = std.Random.DefaultPrng.init(0xE7);
     const rand = prng.random();
@@ -8562,7 +8565,7 @@ test "hgemm_experts matches a host GEMM per expert" {
 
 test "cuBLASLt f32 GEMM matches the naive f32 kernel" {
     const gpa = std.testing.allocator;
-    const be = Backend.initLibs(gpa) catch return error.SkipZigTest;
+    const be = try test_device.cudaLibsBackend(gpa);
     defer be.deinit();
     var prng = std.Random.DefaultPrng.init(0x5EED);
     const rand = prng.random();
@@ -8612,7 +8615,7 @@ test "cuBLASLt f32 GEMM matches the naive f32 kernel" {
 
 test "cuda argmax matches cpu argmax (incl. tie -> lowest index)" {
     const gpa = std.testing.allocator;
-    const be = Backend.init(gpa) catch return error.SkipZigTest;
+    const be = try test_device.cudaBackend(gpa);
     defer be.deinit();
 
     var prng = std.Random.DefaultPrng.init(0xBEEF);
@@ -8648,7 +8651,7 @@ test "cuda argmax matches cpu argmax (incl. tie -> lowest index)" {
 
 test "cuda topk selects the true top-k set" {
     const gpa = std.testing.allocator;
-    const be = Backend.init(gpa) catch return error.SkipZigTest;
+    const be = try test_device.cudaBackend(gpa);
     defer be.deinit();
 
     var prng = std.Random.DefaultPrng.init(0x70FC);
@@ -8697,7 +8700,7 @@ test "cuda topk selects the true top-k set" {
 // sampling paths emit the same token the CPU path would for the same logits.
 test "cuda penalize matches cpu applyPenalties bit-exactly" {
     const gpa = std.testing.allocator;
-    const be = Backend.init(gpa) catch return error.SkipZigTest;
+    const be = try test_device.cudaBackend(gpa);
     defer be.deinit();
 
     var prng = std.Random.DefaultPrng.init(0x9E4A17);
@@ -8750,7 +8753,7 @@ test "cuda penalize matches cpu applyPenalties bit-exactly" {
 test "gemv quant kernels match CPU reference" {
     const quants = @import("tp_core").quants;
     const gpa = std.testing.allocator;
-    const be = Backend.init(gpa) catch return error.SkipZigTest;
+    const be = try test_device.cudaBackend(gpa);
     defer be.deinit();
 
     const rows = 16;
@@ -8805,7 +8808,7 @@ test "gemv quant kernels match CPU reference" {
 test "dp4a gemv quant kernels match CPU reference" {
     const quants = @import("tp_core").quants;
     const gpa = std.testing.allocator;
-    const be = Backend.init(gpa) catch return error.SkipZigTest;
+    const be = try test_device.cudaBackend(gpa);
     defer be.deinit();
 
     const rows = 16;
@@ -8917,7 +8920,7 @@ test "dp4a gemv quant kernels match CPU reference" {
 test "q4_k/q8_0/iq4_xs/q4_0 grouped dp4a gemv matches CPU reference" {
     const quants = @import("tp_core").quants;
     const gpa = std.testing.allocator;
-    const be = Backend.init(gpa) catch return error.SkipZigTest;
+    const be = try test_device.cudaBackend(gpa);
     defer be.deinit();
 
     const rows = 24; // % 8
@@ -8988,7 +8991,7 @@ test "q4_k/q8_0/iq4_xs/q4_0 grouped dp4a gemv matches CPU reference" {
 // against a CPU f32 reference over the identical bf16-truncated weight.
 test "bf16 matmul op matches CPU reference" {
     const gpa = std.testing.allocator;
-    const be = Backend.init(gpa) catch return error.SkipZigTest;
+    const be = try test_device.cudaBackend(gpa);
     defer be.deinit();
     var prng = std.Random.DefaultPrng.init(99);
     const rand = prng.random();
@@ -9040,7 +9043,7 @@ test "bf16 matmul op matches CPU reference" {
 test "opMatmulQuant matches CPU reference" {
     const quants = @import("tp_core").quants;
     const gpa = std.testing.allocator;
-    const be = Backend.init(gpa) catch return error.SkipZigTest;
+    const be = try test_device.cudaBackend(gpa);
     defer be.deinit();
 
     const m = 3;
@@ -9114,7 +9117,7 @@ test "opMatmulQuant matches CPU reference" {
 // if the kernel read block 0's scale for the whole slab.
 test "the q8_0 pipe MMQ matches an exact f64 reference" {
     const gpa = std.testing.allocator;
-    const be = Backend.init(gpa) catch return error.SkipZigTest;
+    const be = try test_device.cudaBackend(gpa);
     defer be.deinit();
 
     const rows = 128; // % mmq_pipe_tile
@@ -9200,7 +9203,7 @@ test "the q8_0 pipe MMQ matches an exact f64 reference" {
 test "the q5_k pipe MMQ matches a ggml-dequantized weight" {
     const quants = @import("tp_core").quants;
     const gpa = std.testing.allocator;
-    const be = Backend.init(gpa) catch return error.SkipZigTest;
+    const be = try test_device.cudaBackend(gpa);
     defer be.deinit();
 
     const rows = 128; // % mmq_pipe_tile
@@ -9286,7 +9289,7 @@ test "the q5_k pipe MMQ matches a ggml-dequantized weight" {
 test "the iq4_xs pipe MMQ matches a ggml-dequantized weight" {
     const quants = @import("tp_core").quants;
     const gpa = std.testing.allocator;
-    const be = Backend.init(gpa) catch return error.SkipZigTest;
+    const be = try test_device.cudaBackend(gpa);
     defer be.deinit();
 
     const rows = 128; // % mmq_pipe_tile
@@ -9370,7 +9373,7 @@ test "the iq4_xs pipe MMQ matches a ggml-dequantized weight" {
 // the padded row pitch for the head count.
 test "stacked skinny weights through the pipe MMQ match per-weight grouped GEMVs" {
     const gpa = std.testing.allocator;
-    const be = Backend.init(gpa) catch return error.SkipZigTest;
+    const be = try test_device.cudaBackend(gpa);
     defer be.deinit();
 
     const heads = 48; // qwen35's lin_v_heads: below one GEMM tile, hence the stacking
@@ -9455,7 +9458,7 @@ fn testBqScales(be: *Backend, alloc: std.mem.Allocator, w: []const u8, rows: usi
 test "every device copy derived from a weight goes with it" {
     const Held = @import("../held.zig").Held;
     const gpa = std.testing.allocator;
-    const be = Backend.init(gpa) catch return error.SkipZigTest;
+    const be = try test_device.cudaBackend(gpa);
     defer be.deinit();
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
@@ -9520,7 +9523,7 @@ test "block-quant convrot decode matches a CPU-decoded weight" {
     const quants = @import("tp_core").quants;
     const convrot = @import("tp_ops").convrot;
     const gpa = std.testing.allocator;
-    const be = Backend.init(gpa) catch return error.SkipZigTest;
+    const be = try test_device.cudaBackend(gpa);
     defer be.deinit();
 
     const rows = 256;
@@ -9593,7 +9596,7 @@ test "block-quant convrot decode matches a CPU-decoded weight" {
 test "embed gather matches the host decode at every table dtype" {
     const tp_core = @import("tp_core");
     const gpa = std.testing.allocator;
-    const be = Backend.init(gpa) catch return error.SkipZigTest;
+    const be = try test_device.cudaBackend(gpa);
     defer be.deinit();
 
     const vocab = 8;
@@ -9661,7 +9664,7 @@ fn testEmbedTable(gpa: std.mem.Allocator, dt: dtypes.DType, rows: usize, cols: u
 // conv step, l2norm, delta step) against naive CPU reference math.
 test "gdn ops match CPU reference" {
     const gpa = std.testing.allocator;
-    const be = Backend.init(gpa) catch return error.SkipZigTest;
+    const be = try test_device.cudaBackend(gpa);
     defer be.deinit();
 
     const heads = 4;
@@ -9790,7 +9793,7 @@ test "gdn ops match CPU reference" {
 test "qwen35 attention ops match CPU reference" {
     const rope = @import("tp_ops").rope;
     const gpa = std.testing.allocator;
-    const be = Backend.init(gpa) catch return error.SkipZigTest;
+    const be = try test_device.cudaBackend(gpa);
     defer be.deinit();
 
     const heads = 3;
@@ -9905,7 +9908,7 @@ test "qwen35 attention ops match CPU reference" {
 
 test "the dual attention and delta-chunk kernels match the CUDA ones" {
     const gpa = std.testing.allocator;
-    const be = Backend.init(gpa) catch return error.SkipZigTest;
+    const be = try test_device.cudaBackend(gpa);
     defer be.deinit();
     var prng = std.Random.DefaultPrng.init(4242);
     const rand = prng.random();
@@ -10080,7 +10083,7 @@ test "the dual attention and delta-chunk kernels match the CUDA ones" {
 // block-boundary handling is actually exercised, and three heads exercise the offsets.
 test "flash (query-tiled) attention matches CPU reference" {
     const gpa = std.testing.allocator;
-    const be = Backend.init(gpa) catch return error.SkipZigTest;
+    const be = try test_device.cudaBackend(gpa);
     defer be.deinit();
 
     const seq = 384; // 3 query blocks at qb=128
@@ -10157,7 +10160,7 @@ test "flash (query-tiled) attention matches CPU reference" {
 // against a CPU causal reference, the qwen35 batched-prefill regime.
 test "qkNorm PAR batch rows matches CPU reference" {
     const gpa = std.testing.allocator;
-    const be = Backend.init(gpa) catch return error.SkipZigTest;
+    const be = try test_device.cudaBackend(gpa);
     defer be.deinit();
 
     const rows = 56;
@@ -10204,7 +10207,7 @@ test "qkNorm PAR batch rows matches CPU reference" {
 
 test "attn decode seq_q batch matches CPU reference" {
     const gpa = std.testing.allocator;
-    const be = Backend.init(gpa) catch return error.SkipZigTest;
+    const be = try test_device.cudaBackend(gpa);
     defer be.deinit();
 
     const heads = 4;
@@ -10295,7 +10298,7 @@ test "attn decode with f16 KV cache matches the f32 reference" {
     // attn_split_h512_f16). Not bit-exact vs f32, checked within an f16
     // tolerance. Covers gemma4's two decode kernels (local hd=256, global 512).
     const gpa = std.testing.allocator;
-    const be = Backend.init(gpa) catch return error.SkipZigTest;
+    const be = try test_device.cudaBackend(gpa);
     defer be.deinit();
 
     const heads = 4;
@@ -10392,7 +10395,7 @@ test "attn decode with q8_0 KV cache matches the f32 reference" {
     // comparison isolates the kernel math from the quantization loss.
     // Covers all three head dims (qwen3 128, gemma local 256, gemma4 global 512).
     const gpa = std.testing.allocator;
-    const be = Backend.init(gpa) catch return error.SkipZigTest;
+    const be = try test_device.cudaBackend(gpa);
     defer be.deinit();
     const kvmod = @import("tp_core").kv_cache;
 
@@ -10488,7 +10491,7 @@ test "opStoreKvQ8 and kv_append_s_q8 quantize bit-identically to the host cache"
     // quantized by the host KvCache byte for byte (the offload-split /
     // migrate-promote rule).
     const gpa = std.testing.allocator;
-    const be = Backend.init(gpa) catch return error.SkipZigTest;
+    const be = try test_device.cudaBackend(gpa);
     defer be.deinit();
     const kvmod = @import("tp_core").kv_cache;
 
@@ -10540,7 +10543,7 @@ test "opStoreKvQ8 and kv_append_s_q8 quantize bit-identically to the host cache"
 // last `window` keys, which short generations (context < window) never hit.
 test "attn decode sliding window matches CPU reference" {
     const gpa = std.testing.allocator;
-    const be = Backend.init(gpa) catch return error.SkipZigTest;
+    const be = try test_device.cudaBackend(gpa);
     defer be.deinit();
 
     const heads = 4;
@@ -10656,7 +10659,7 @@ test "attn decode sliding window matches CPU reference" {
 // window + ring) and hd=512 (global, window 0).
 test "attn decode bidirectional image block matches CPU reference" {
     const gpa = std.testing.allocator;
-    const be = Backend.init(gpa) catch return error.SkipZigTest;
+    const be = try test_device.cudaBackend(gpa);
     defer be.deinit();
 
     const heads = 4;
@@ -10747,7 +10750,7 @@ test "attn decode bidirectional image block matches CPU reference" {
 // positions per row against a CPU port of ggml's imrope rule.
 test "rope_imrope_pos matches CPU reference" {
     const gpa = std.testing.allocator;
-    const be = Backend.init(gpa) catch return error.SkipZigTest;
+    const be = try test_device.cudaBackend(gpa);
     defer be.deinit();
 
     const rows = 3;
@@ -10822,7 +10825,7 @@ test "rope_imrope_pos matches CPU reference" {
 // the n < 4 predicated-store tail.
 test "gemv_fp8n matches CPU reference" {
     const gpa = std.testing.allocator;
-    const be = Backend.init(gpa) catch return error.SkipZigTest;
+    const be = try test_device.cudaBackend(gpa);
     defer be.deinit();
 
     const rows = 48;
@@ -10873,7 +10876,7 @@ test "gemv_fp8n matches CPU reference" {
 // n < 4 predicated-store tail (untouched output rows must stay untouched).
 test "gemv_bf16n matches CPU reference" {
     const gpa = std.testing.allocator;
-    const be = Backend.init(gpa) catch return error.SkipZigTest;
+    const be = try test_device.cudaBackend(gpa);
     defer be.deinit();
 
     const rows = 64;
@@ -10930,7 +10933,7 @@ test "gemv_bf16n matches CPU reference" {
 test "rope_half_pos matches CPU reference" {
     const gpa = std.testing.allocator;
     const ops = @import("tp_ops");
-    const be = Backend.init(gpa) catch return error.SkipZigTest;
+    const be = try test_device.cudaBackend(gpa);
     defer be.deinit();
 
     const n_heads = 2;
@@ -10980,7 +10983,7 @@ test "rope_half_pos matches CPU reference" {
 test "tree flash-decode attention matches CPU reference" {
     const gpa = std.testing.allocator;
     const ops = @import("tp_ops");
-    const be = Backend.init(gpa) catch return error.SkipZigTest;
+    const be = try test_device.cudaBackend(gpa);
     defer be.deinit();
 
     const n_heads = 4;

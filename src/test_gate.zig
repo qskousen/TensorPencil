@@ -3,9 +3,10 @@
 //! `zig build test` runs only the fast CPU unit tests. The slow integration
 //! tests, GPU device tests and the real-model LLM/parity tests that load
 //! multi-GB checkpoints and run inference in Debug, are gated behind
-//! `-Dintegration` (see build.zig). GPU tests self-skip because the device
-//! `init` fails in test builds when the flag is off; the heavy real-model tests
-//! call `requireIntegration` (or `requireModelFile`) at their top.
+//! `-Dintegration` (see build.zig). GPU tests get their device from
+//! `tp_gpu.test_device`, which also fails a test whose device exists but will not
+//! come up; the heavy real-model tests call `requireIntegration` (or
+//! `requireModelFile`) at their top.
 
 const std = @import("std");
 const build_options = @import("build_options");

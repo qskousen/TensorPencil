@@ -14,6 +14,7 @@
 //! EmbeddingGemma task prefixes, SigLIP2's fixed 64-token frame.
 
 const std = @import("std");
+const test_device = @import("tp_gpu").test_device;
 const models = @import("tp_models").models;
 const tokenizer = @import("tp_core").tokenizer;
 const tp_gpu = @import("tp_gpu");
@@ -456,7 +457,7 @@ test "embed façade Vulkan matches CPU" {
     const io = std.testing.io;
     const dir = "../DiffKeep/Models/snowflake-arctic-embed-m-v2.0";
     std.Io.Dir.cwd().access(io, dir, .{}) catch return error.SkipZigTest;
-    const ctx = tp_gpu.context.Context.init(gpa, std.testing.io) catch return error.SkipZigTest;
+    const ctx = try test_device.vulkanContext(gpa, std.testing.io);
     defer ctx.deinit();
 
     var cpu_enc = try TextEncoder.open(gpa, io, .arctic_embed_m_v2, dir, .cpu);
@@ -606,14 +607,14 @@ fn testMultimodalDevice(backend: Backend) !void {
 
 test "embed façade: MultimodalEncoder Vulkan matches CPU across reopen" {
     try test_gate.requireModelFile(std.testing.io, models.embed_gemma2.test_dir ++ "/model.safetensors");
-    const ctx = tp_gpu.context.Context.init(std.testing.allocator, std.testing.io) catch return error.SkipZigTest;
+    const ctx = try test_device.vulkanContext(std.testing.allocator, std.testing.io);
     defer ctx.deinit();
     try testMultimodalDevice(.{ .vulkan = ctx });
 }
 
 test "embed façade: MultimodalEncoder CUDA matches CPU across reopen" {
     try test_gate.requireModelFile(std.testing.io, models.embed_gemma2.test_dir ++ "/model.safetensors");
-    const be = tp_gpu.cuda.Backend.init(std.testing.allocator) catch return error.SkipZigTest;
+    const be = try test_device.cudaBackend(std.testing.allocator);
     defer be.deinit();
     try testMultimodalDevice(.{ .cuda = be });
 }
@@ -689,7 +690,7 @@ fn testLeavesNothing(backend: Backend) !void {
 
 test "embed façade: every Vulkan encoder leaves the device as it found it" {
     try test_gate.requireIntegration();
-    const ctx = tp_gpu.context.Context.init(std.testing.allocator, std.testing.io) catch return error.SkipZigTest;
+    const ctx = try test_device.vulkanContext(std.testing.allocator, std.testing.io);
     defer ctx.deinit();
     try testLeavesNothing(.{ .vulkan = ctx });
 }
@@ -697,8 +698,8 @@ test "embed façade: every Vulkan encoder leaves the device as it found it" {
 test "embed façade: every CUDA encoder leaves the device as it found it" {
     try test_gate.requireIntegration();
     const resident = .{ "attn_qh", "attn_kh", "attn_vth", "attn_s", "attn_p", "attn_md", "attn_oh" };
-    inline for (.{ tp_gpu.cuda.Backend.init, tp_gpu.cuda.Backend.initLibs }) |init| {
-        const be = init(std.testing.allocator) catch return error.SkipZigTest;
+    inline for (.{ test_device.cudaBackend, test_device.cudaLibsBackend }) |init| {
+        const be = try init(std.testing.allocator);
         defer be.deinit();
         // Attention scratch a resident model sized, larger than any encoder here needs:
         // the encoders must leave it where it is.

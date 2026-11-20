@@ -15,6 +15,7 @@
 //! what `coopmat.buildGemmAttnOut` tiles, 128.
 
 const std = @import("std");
+const test_device = @import("tp_gpu").test_device;
 const gpu = @import("tp_gpu").context;
 
 const Buf = gpu.DeviceBuffer;
@@ -232,12 +233,6 @@ pub fn run(ctx: *gpu.Context, sc: *const Scratch, q: Buf, k: Buf, v: Buf, out: B
 const testing = std.testing;
 const ops = @import("tp_ops");
 
-// Needs the `testdata/gpu-tests` marker (see context.zig).
-fn gpuCtx(gpa: std.mem.Allocator) !*gpu.Context {
-    std.Io.Dir.cwd().access(testing.io, "testdata/gpu-tests", .{}) catch return error.SkipZigTest;
-    return gpu.Context.init(gpa, testing.io) catch error.SkipZigTest;
-}
-
 fn relL2(want: []const f32, got: []const f32) f64 {
     var num: f64 = 0;
     var den: f64 = 0;
@@ -250,7 +245,7 @@ fn relL2(want: []const f32, got: []const f32) f64 {
 
 test "gpu rectangular attention and the offset causal kernel match the CPU op" {
     const gpa = testing.allocator;
-    const ctx = try gpuCtx(gpa);
+    const ctx = try test_device.vulkanContext(gpa, testing.io);
     defer ctx.deinit();
     if (!tensorCores(ctx)) return error.SkipZigTest;
 

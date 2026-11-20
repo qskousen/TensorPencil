@@ -15,6 +15,7 @@
 //! CPU/GPU layer split (--cpu-layers / --offload-grow).
 
 const std = @import("std");
+const test_device = @import("tp_gpu").test_device;
 const build_options = @import("build_options");
 const init_defaults = @import("tp_core").init_defaults;
 const qwen3 = @import("qwen3.zig");
@@ -1702,7 +1703,7 @@ test "cuda tree spec matches vanilla greedy on the real model" {
     const te_path = build_options.model_root ++ "/text_encoders/qwen3VLInstruct4bHeretic_v10.safetensors";
     std.Io.Dir.cwd().access(io, "testdata/gpu-tests", .{}) catch return error.SkipZigTest;
     std.Io.Dir.cwd().access(io, te_path, .{}) catch return error.SkipZigTest;
-    const be = Backend.init(gpa) catch return error.SkipZigTest;
+    const be = try test_device.cudaBackend(gpa);
     defer be.deinit();
 
     var st = try safetensors.SafeTensors.open(gpa, io, te_path);
@@ -1756,7 +1757,7 @@ fn cpuSplitGenerateBody(kv_dtype: kvmod.KvDtype) !void {
     const te_path = build_options.model_root ++ "/text_encoders/qwen3VLInstruct4bHeretic_v10.safetensors";
     std.Io.Dir.cwd().access(io, "testdata/gpu-tests", .{}) catch return error.SkipZigTest;
     std.Io.Dir.cwd().access(io, te_path, .{}) catch return error.SkipZigTest;
-    const be = Backend.init(gpa) catch return error.SkipZigTest;
+    const be = try test_device.cudaBackend(gpa);
     defer be.deinit();
 
     var st = try safetensors.SafeTensors.open(gpa, io, te_path);
@@ -1859,7 +1860,7 @@ test "cuda cpu split survives a kv dtype toggle (reinitCache)" {
     const te_path = build_options.model_root ++ "/text_encoders/qwen3VLInstruct4bHeretic_v10.safetensors";
     std.Io.Dir.cwd().access(io, "testdata/gpu-tests", .{}) catch return error.SkipZigTest;
     std.Io.Dir.cwd().access(io, te_path, .{}) catch return error.SkipZigTest;
-    const be = Backend.init(gpa) catch return error.SkipZigTest;
+    const be = try test_device.cudaBackend(gpa);
     defer be.deinit();
 
     var st = try safetensors.SafeTensors.open(gpa, io, te_path);
@@ -1908,7 +1909,7 @@ test "cuda gui turn lifecycle: prefill, checkpoint rollback, residency reset" {
     const te_path = build_options.model_root ++ "/text_encoders/qwen3VLInstruct4bHeretic_v10.safetensors";
     std.Io.Dir.cwd().access(io, "testdata/gpu-tests", .{}) catch return error.SkipZigTest;
     std.Io.Dir.cwd().access(io, te_path, .{}) catch return error.SkipZigTest;
-    const be = Backend.init(gpa) catch return error.SkipZigTest;
+    const be = try test_device.cudaBackend(gpa);
     defer be.deinit();
 
     var st = try safetensors.SafeTensors.open(gpa, io, te_path);
@@ -2044,7 +2045,7 @@ test "cpu split plan respects live free VRAM" {
     const te_path = build_options.model_root ++ "/text_encoders/qwen3VLInstruct4bHeretic_v10.safetensors";
     std.Io.Dir.cwd().access(io, "testdata/gpu-tests", .{}) catch return error.SkipZigTest;
     std.Io.Dir.cwd().access(io, te_path, .{}) catch return error.SkipZigTest;
-    const be = Backend.init(gpa) catch return error.SkipZigTest;
+    const be = try test_device.cudaBackend(gpa);
     defer be.deinit();
 
     var st = try safetensors.SafeTensors.open(gpa, io, te_path);
@@ -2079,7 +2080,7 @@ test "cuda f16 kv long prefill does not overrun the attention scratch" {
     const te_path = build_options.model_root ++ "/text_encoders/qwen3VLInstruct4bHeretic_v10.safetensors";
     std.Io.Dir.cwd().access(io, "testdata/gpu-tests", .{}) catch return error.SkipZigTest;
     std.Io.Dir.cwd().access(io, te_path, .{}) catch return error.SkipZigTest;
-    const be = Backend.init(gpa) catch return error.SkipZigTest;
+    const be = try test_device.cudaBackend(gpa);
     defer be.deinit();
 
     var st = try safetensors.SafeTensors.open(gpa, io, te_path);

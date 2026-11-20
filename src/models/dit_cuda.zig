@@ -13,6 +13,7 @@
 //! table stay f32.
 
 const std = @import("std");
+const test_device = @import("tp_gpu").test_device;
 const dit = @import("dit.zig");
 const dit_dev = @import("dit_dev.zig");
 const lin_cuda = @import("lin_cuda.zig");
@@ -559,7 +560,7 @@ test "the CUDA W4A8 decode matches ops.w4a8.decode" {
     const w4a8 = ops.w4a8;
     const test_gate = @import("../test_gate.zig");
     try test_gate.requireIntegration();
-    const be = Backend.init(gpa) catch return error.SkipZigTest;
+    const be = try test_device.cudaBackend(gpa);
     defer be.deinit();
 
     const cases = [_]struct { rows: usize, cols: usize, gs: usize }{
@@ -619,7 +620,7 @@ test "the CUDA NVFP4 decode matches ops.nvfp4.decode" {
     const nvfp4 = ops.nvfp4;
     const test_gate = @import("../test_gate.zig");
     try test_gate.requireIntegration();
-    const be = Backend.init(gpa) catch return error.SkipZigTest;
+    const be = try test_device.cudaBackend(gpa);
     defer be.deinit();
 
     const cases = [_]struct { rows: usize, cols: usize }{

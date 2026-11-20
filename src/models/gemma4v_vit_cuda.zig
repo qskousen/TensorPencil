@@ -5,6 +5,7 @@
 //! f16 GEMM regime, which compounds through the 27 blocks (see the test).
 
 const std = @import("std");
+const test_device = @import("tp_gpu").test_device;
 const tower_cuda = @import("tower_cuda.zig");
 const lin_cuda = @import("lin_cuda.zig");
 const gemma4v_vit = @import("gemma4v_vit.zig");
@@ -169,7 +170,7 @@ test "cuda gemma4v vit matches cpu encode" {
     const io = std.testing.io;
     const path = "/home/qt/genai/lmstudio/models/DarkIdol-Gemma-4-31B-it.mmproj-Q8_0.gguf";
     std.Io.Dir.cwd().access(io, path, .{}) catch return error.SkipZigTest;
-    const be = Backend.init(gpa) catch return error.SkipZigTest;
+    const be = try test_device.cudaBackend(gpa);
     defer be.deinit();
 
     var g = try @import("tp_core").gguf.Gguf.open(gpa, io, path);

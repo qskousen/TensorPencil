@@ -15,6 +15,7 @@
 //! a bad drafter costs speed, never correctness.
 
 const std = @import("std");
+const test_device = @import("tp_gpu").test_device;
 const build_options = @import("build_options");
 const qwen3 = @import("qwen3.zig");
 const qwen3_cuda = @import("qwen3_cuda.zig");
@@ -679,7 +680,7 @@ test "eagle drafter matches vanilla greedy on the real models" {
     std.Io.Dir.cwd().access(io, "testdata/gpu-tests", .{}) catch return error.SkipZigTest;
     std.Io.Dir.cwd().access(io, te_path, .{}) catch return error.SkipZigTest;
     std.Io.Dir.cwd().access(io, head_path, .{}) catch return error.SkipZigTest;
-    const be = Backend.init(gpa) catch return error.SkipZigTest;
+    const be = try test_device.cudaBackend(gpa);
     defer be.deinit();
 
     var st = try SafeTensors.open(gpa, io, te_path);
@@ -744,7 +745,7 @@ test "eagle tree drafter matches vanilla greedy on the real models" {
     std.Io.Dir.cwd().access(io, "testdata/gpu-tests", .{}) catch return error.SkipZigTest;
     std.Io.Dir.cwd().access(io, te_path, .{}) catch return error.SkipZigTest;
     std.Io.Dir.cwd().access(io, head_path, .{}) catch return error.SkipZigTest;
-    const be = Backend.init(gpa) catch return error.SkipZigTest;
+    const be = try test_device.cudaBackend(gpa);
     defer be.deinit();
 
     var st = try SafeTensors.open(gpa, io, te_path);

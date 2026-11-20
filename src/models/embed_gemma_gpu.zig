@@ -1,6 +1,7 @@
 //! EmbeddingGemma on the Vulkan backend: `embed_gemma_dev.zig` over `tower_gpu.Dev`.
 
 const std = @import("std");
+const test_device = @import("tp_gpu").test_device;
 const lin_gpu = @import("lin_gpu.zig");
 const gpu = @import("tp_gpu").context;
 const eg = @import("embed_gemma.zig");
@@ -35,7 +36,7 @@ test "embeddinggemma Vulkan matches CPU" {
     const io = std.testing.io;
     const dir = eg.test_dir;
     std.Io.Dir.cwd().access(io, dir, .{}) catch return error.SkipZigTest;
-    const ctx = gpu.Context.init(gpa, std.testing.io) catch return error.SkipZigTest;
+    const ctx = try test_device.vulkanContext(gpa, std.testing.io);
     defer ctx.deinit();
 
     var cpu = try eg.Model.open(gpa, io, dir);
@@ -66,7 +67,7 @@ test "embeddinggemma Vulkan embedBatch matches per-item" {
     const io = std.testing.io;
     const dir = eg.test_dir;
     std.Io.Dir.cwd().access(io, dir, .{}) catch return error.SkipZigTest;
-    const ctx = gpu.Context.init(gpa, std.testing.io) catch return error.SkipZigTest;
+    const ctx = try test_device.vulkanContext(gpa, std.testing.io);
     defer ctx.deinit();
 
     var cpu = try eg.Model.open(gpa, io, dir);
@@ -95,7 +96,7 @@ test "embeddinggemma Vulkan embedBatch matches per-item" {
 test "embeddinggemma Vulkan matches sentence-transformers past the window" {
     const gpa = std.testing.allocator;
     try test_gate.requireModelFile(std.testing.io, eg.test_dir ++ "/model.safetensors");
-    const ctx = gpu.Context.init(gpa, std.testing.io) catch return error.SkipZigTest;
+    const ctx = try test_device.vulkanContext(gpa, std.testing.io);
     defer ctx.deinit();
     try embed_gemma_dev.testLongAgainstReference(ModelGpu, ctx);
 }

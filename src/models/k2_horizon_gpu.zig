@@ -9,6 +9,7 @@
 //! nothing accumulates across experts and the sum's order is fixed.
 
 const std = @import("std");
+const test_device = @import("tp_gpu").test_device;
 const k2 = @import("k2_horizon.zig");
 const k2_dev = @import("k2_horizon_dev.zig");
 const qwen3 = @import("qwen3.zig");
@@ -1147,8 +1148,7 @@ test "vulkan k2 device-routed decode is the per-expert decode" {
 test "vulkan k2 routes on the device as k2_horizon.route does" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
-    std.Io.Dir.cwd().access(io, "testdata/gpu-tests", .{}) catch return error.SkipZigTest;
-    const ctx = gpu.Context.init(gpa, io) catch return error.SkipZigTest;
+    const ctx = try test_device.vulkanContext(gpa, io);
     defer ctx.deinit();
     var prng = std.Random.DefaultPrng.init(9);
     const rnd = prng.random();
@@ -1203,11 +1203,10 @@ const Fixture = struct {
     lm: k2.Model,
 
     fn open(gpa: std.mem.Allocator, io: std.Io) !*Fixture {
-        std.Io.Dir.cwd().access(io, "testdata/gpu-tests", .{}) catch return error.SkipZigTest;
         std.Io.Dir.cwd().access(io, test_path, .{}) catch return error.SkipZigTest;
         const f = try gpa.create(Fixture);
         errdefer gpa.destroy(f);
-        f.ctx = gpu.Context.init(gpa, io) catch return error.SkipZigTest;
+        f.ctx = try test_device.vulkanContext(gpa, io);
         errdefer f.ctx.deinit();
         f.g = try @TypeOf(f.g).open(gpa, io, test_path);
         errdefer f.g.deinit();

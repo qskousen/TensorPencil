@@ -6,6 +6,7 @@
 //! CUDA device / the integration build.
 
 const std = @import("std");
+const test_device = @import("tp_gpu").test_device;
 const cuda = @import("tp_gpu").cuda;
 const norm = @import("tp_ops").norm;
 const vit35 = @import("vit35.zig");
@@ -14,7 +15,7 @@ const Backend = cuda.Backend;
 
 test "vit eltwise kernels match CPU reference" {
     const gpa = std.testing.allocator;
-    const be = Backend.init(gpa) catch return error.SkipZigTest;
+    const be = try test_device.cudaBackend(gpa);
     defer be.deinit();
     var prng = std.Random.DefaultPrng.init(77);
     const rand = prng.random();

@@ -103,15 +103,17 @@ raw byte strings at compile time under `-Dprivacy-audit` (default on).
 
 ## Testing and validation
 
-The integration gate is `src/test_gate.zig`: GPU `init` fails in test builds without
-`-Dintegration`, and heavy tests call `test_gate.requireModelFile` / `requireIntegration`.
-Gate new slow tests the same way; keep fast CPU unit tests ungated. A SECOND gate is the
-`testdata/gpu-tests` marker file (git-ignored): without it the device tests skip, and
-`-Dintegration` reports green having run almost none of them. Two hazards that pass a test
+The integration gate is `src/test_gate.zig`: heavy tests call `test_gate.requireModelFile`
+/ `requireIntegration`, and a device test gets its device ONLY from `tp_gpu.test_device`,
+which skips where the machine has no device and fails a test whose device will not come up
+(a unit test rejects a bare `catch return error.SkipZigTest` on an init). Gate new slow tests
+the same way; keep fast CPU unit tests ungated. A SECOND gate is the `testdata/gpu-tests`
+marker file (git-ignored): without it the Vulkan device tests (and a few CUDA ones) skip,
+and `-Dintegration` reports green having run almost none of them. Two hazards that pass a test
 alone and fail it in the full binary: both device weight caches key on the HOST POINTER (a
 freed buffer's address is reused and served the previous upload, so every weight in a test
-lives to the end; Debug and ReleaseSafe panic on such a hit, `gpu/host_stamp.zig`), and `chat.applyTokenizer` publishes special ids process-wide (restore
-with `chat.tokenizerIds`).
+lives to the end; Debug and ReleaseSafe panic on such a hit, `gpu/host_stamp.zig`), and
+`chat.applyTokenizer` publishes special ids process-wide (restore with `chat.tokenizerIds`).
 
 **Device validation is CLI commands, not unit tests**, because the test binary brings up no
 CUDA context. Each family and each shared dispatcher has a `*-cuda-test` / `*-vk-test` (or

@@ -4,6 +4,7 @@
 //! resident after an encode (`tower_gpu.Scope`).
 
 const std = @import("std");
+const test_device = @import("tp_gpu").test_device;
 const lin_gpu = @import("lin_gpu.zig");
 const tower_gpu = @import("tower_gpu.zig");
 const Weight = @import("tp_ops").matmul.Weight;
@@ -128,7 +129,7 @@ test "vulkan gemma vit matches cpu encode" {
     const io = std.testing.io;
     const path = "/mnt/watch/models/llm/mradermacher/Gemma-3-Starshine-12B-Alt-GGUF/mmproj-F16.gguf";
     std.Io.Dir.cwd().access(io, path, .{}) catch return error.SkipZigTest;
-    const ctx = gpu.Context.init(gpa, io) catch return error.SkipZigTest;
+    const ctx = try test_device.vulkanContext(gpa, io);
     defer ctx.deinit();
 
     var g = try @import("tp_core").gguf.Gguf.open(gpa, io, path);

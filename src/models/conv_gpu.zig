@@ -4,6 +4,7 @@
 //! weight. The twin of `conv_cuda.zig`.
 
 const std = @import("std");
+const test_device = @import("tp_gpu").test_device;
 const ops = @import("tp_ops");
 const gpu_context = @import("tp_gpu").context;
 const lin_gpu = @import("lin_gpu.zig");
@@ -343,13 +344,6 @@ pub fn conv1d(lin: *const lin_gpu.Lin, plan: lin_gpu.Plan, patch: DeviceBuffer, 
 const testing = std.testing;
 const none: DeviceBuffer = .{ .buf = .null_handle, .mem = .null_handle, .size = 0 };
 
-/// A live Vulkan context, or a skip: needs the `testdata/gpu-tests` marker and
-/// `-Dintegration`.
-fn gpuCtx(gpa: std.mem.Allocator, io: std.Io) !*Context {
-    std.Io.Dir.cwd().access(io, "testdata/gpu-tests", .{}) catch return error.SkipZigTest;
-    return Context.init(gpa, std.testing.io) catch error.SkipZigTest;
-}
-
 fn upload(ctx: *Context, db: *DeviceBuffer, host: []const f32) !void {
     try ctx.ensureDeviceBuffer(db, host.len * 4);
     try ctx.tensorUpload(db.*, std.mem.sliceAsBytes(host));
@@ -369,7 +363,7 @@ fn relL2(want: []const f32, got: []const f32) f64 {
 test "gpu conv matches ops.conv.conv2d at stride 1, stride 2 and fused 2x upsample" {
     const gpa = testing.allocator;
     const io = testing.io;
-    const ctx = try gpuCtx(gpa, io);
+    const ctx = try test_device.vulkanContext(gpa, io);
     defer ctx.deinit();
 
     var prng = std.Random.DefaultPrng.init(19);
@@ -458,7 +452,7 @@ test "gpu conv gathered into the GEMM operand matches the f32 patch bit for bit"
     // of the operand's type), ci 12 the per-element one.
     const gpa = testing.allocator;
     const io = testing.io;
-    const ctx = try gpuCtx(gpa, io);
+    const ctx = try test_device.vulkanContext(gpa, io);
     defer ctx.deinit();
     defer dual_table.force_conv_patch = false;
 
@@ -534,7 +528,7 @@ test "gpu conv from the checkpoint's own tensor matches its repacked copy bit fo
     // temporal slice does not.
     const gpa = testing.allocator;
     const io = testing.io;
-    const ctx = try gpuCtx(gpa, io);
+    const ctx = try test_device.vulkanContext(gpa, io);
     defer ctx.deinit();
     // Every weight lives to the end: the device weight caches key on the host pointer,
     // so a freed one's address coming back would be served the old upload.

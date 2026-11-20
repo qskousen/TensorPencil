@@ -231,9 +231,8 @@ pub fn build(b: *std.Build) !void {
     // `zig build test` runs only the fast CPU unit suite (~15 s). The slow
     // integration tests (GPU device tests and the real-model LLM / parity tests
     // that load multi-GB checkpoints) are gated behind `-Dintegration`. When it's
-    // off, GPU `init` fails in test builds (so GPU tests self-skip via their
-    // `catch SkipZigTest`) and the heavy model tests skip via
-    // `test_gate.requireIntegration`.
+    // off, device tests skip in `tp_gpu.test_device` and the heavy model tests skip
+    // via `test_gate.requireIntegration`.
     const use_llvm: ?bool = if (self_hosted) false else null;
 
     const build_opts = b.addOptions();

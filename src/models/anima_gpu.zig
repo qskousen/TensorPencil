@@ -23,6 +23,7 @@
 //! `opMatmulCoop*`'s shape constraints are met without special-casing.
 
 const std = @import("std");
+const test_device = @import("tp_gpu").test_device;
 const build_options = @import("build_options");
 const anima = @import("anima.zig");
 const anima_dev = @import("anima_dev.zig");
@@ -699,11 +700,6 @@ test "the modulation fold touches every block scale and NOT the final layer's" {
     try testing.expectEqualSlices(f32, before[fin..], tbl[fin..]);
 }
 
-fn gpuCtx(gpa: std.mem.Allocator, io: std.Io) !*gpu.Context {
-    std.Io.Dir.cwd().access(io, "testdata/gpu-tests", .{}) catch return error.SkipZigTest;
-    return gpu.Context.init(gpa, std.testing.io) catch error.SkipZigTest;
-}
-
 test "Anima gpu cross-attention matches ops.attention at unequal q/kv lengths" {
     // The rectangular flash path, at Anima's real cross-attention shape (16 heads of
     // 128 against a 512-row context) plus a key length that is NOT a multiple of 128,
@@ -713,7 +709,7 @@ test "Anima gpu cross-attention matches ops.attention at unequal q/kv lengths" {
     const gpa = testing.allocator;
     const io = testing.io;
     try test_gate.requireIntegration();
-    const ctx = try gpuCtx(gpa, io);
+    const ctx = try test_device.vulkanContext(gpa, io);
     defer ctx.deinit();
     if (ctx.pipe_flash_md == .null_handle) return error.SkipZigTest;
 
@@ -818,8 +814,7 @@ test "the Vulkan int4 decode matches the CPU nibble unpack, including the row pa
     // feed the next GEMM the previous weight's values.
     const gpa = testing.allocator;
     const io = testing.io;
-    std.Io.Dir.cwd().access(io, "testdata/gpu-tests", .{}) catch return error.SkipZigTest;
-    const ctx = try gpuCtx(gpa, io);
+    const ctx = try test_device.vulkanContext(gpa, io);
     defer ctx.deinit();
     if (!ctx.hasI4Decode()) return error.SkipZigTest;
 
@@ -903,7 +898,7 @@ fn forwardParity(path: []const u8, act: gpu.Dt, tol: f64) !void {
     const io = testing.io;
     try test_gate.requireIntegration();
     try test_gate.requireModelFile(io, path);
-    const ctx = try gpuCtx(gpa, io);
+    const ctx = try test_device.vulkanContext(gpa, io);
     defer ctx.deinit();
 
     var ck = try safetensors.SafeTensors.open(gpa, io, path);

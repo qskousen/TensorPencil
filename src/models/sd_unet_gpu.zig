@@ -26,6 +26,7 @@
 //! `Workspace.act` (`streamDt`); the attention operands stay f32 whatever it is.
 
 const std = @import("std");
+const test_device = @import("tp_gpu").test_device;
 const sd_unet = @import("sd_unet.zig");
 const conv_gpu = @import("conv_gpu.zig");
 const dev = @import("sd_unet_dev.zig");
@@ -834,13 +835,6 @@ pub fn supported(ctx: *Context, u: *const sd_unet.UNet) bool {
 
 const testing = std.testing;
 
-/// A live Vulkan context, or a skip. Needs BOTH the `testdata/gpu-tests` marker
-/// and `-Dintegration` (`Context.init` refuses under test without it).
-fn gpuCtx(gpa: std.mem.Allocator, io: std.Io) !*Context {
-    std.Io.Dir.cwd().access(io, "testdata/gpu-tests", .{}) catch return error.SkipZigTest;
-    return Context.init(gpa, std.testing.io) catch error.SkipZigTest;
-}
-
 fn upload(ctx: *Context, db: *DeviceBuffer, host: []const f32) !void {
     try ctx.ensureDeviceBuffer(db, host.len * 4);
     try ctx.tensorUpload(db.*, std.mem.sliceAsBytes(host));
@@ -862,7 +856,7 @@ fn relL2(want: []const f32, got: []const f32) f64 {
 test "gpu group norm matches ops.norm.groupNorm" {
     const gpa = testing.allocator;
     const io = testing.io;
-    const ctx = try gpuCtx(gpa, io);
+    const ctx = try test_device.vulkanContext(gpa, io);
     defer ctx.deinit();
 
     var prng = std.Random.DefaultPrng.init(7);
@@ -938,7 +932,7 @@ test "a group norm's weights are read again after the GnCats holding them is gon
     // second VAE those hold different weights.
     const gpa = testing.allocator;
     const io = testing.io;
-    const ctx = try gpuCtx(gpa, io);
+    const ctx = try test_device.vulkanContext(gpa, io);
     defer ctx.deinit();
 
     var prng = std.Random.DefaultPrng.init(11);
@@ -995,7 +989,7 @@ fn src_or(db: *DeviceBuffer, ctx: *Context, host: []const f32) DeviceBuffer {
 test "gpu geglu matches the erf-gelu gate" {
     const gpa = testing.allocator;
     const io = testing.io;
-    const ctx = try gpuCtx(gpa, io);
+    const ctx = try test_device.vulkanContext(gpa, io);
     defer ctx.deinit();
 
     var prng = std.Random.DefaultPrng.init(11);
@@ -1035,7 +1029,7 @@ test "gpu geglu matches the erf-gelu gate" {
 test "gpu cross attention matches ops.attention with unequal q/kv lengths" {
     const gpa = testing.allocator;
     const io = testing.io;
-    const ctx = try gpuCtx(gpa, io);
+    const ctx = try test_device.vulkanContext(gpa, io);
     defer ctx.deinit();
 
     var prng = std.Random.DefaultPrng.init(13);
@@ -1092,7 +1086,7 @@ test "gpu cross attention matches ops.attention with unequal q/kv lengths" {
 test "gpu self attention matches ops.attention at every SD head width" {
     const gpa = testing.allocator;
     const io = testing.io;
-    const ctx = try gpuCtx(gpa, io);
+    const ctx = try test_device.vulkanContext(gpa, io);
     defer ctx.deinit();
 
     var prng = std.Random.DefaultPrng.init(17);
@@ -1173,7 +1167,7 @@ test "gpu self attention matches ops.attention at every SD head width" {
 test "gpu channel concat interleaves two activations by channel" {
     const gpa = testing.allocator;
     const io = testing.io;
-    const ctx = try gpuCtx(gpa, io);
+    const ctx = try test_device.vulkanContext(gpa, io);
     defer ctx.deinit();
 
     const n = 17;
@@ -1219,7 +1213,7 @@ test "gpu channel concat interleaves two activations by channel" {
 test "gpu head pad and unpad round-trip a narrow-head activation" {
     const gpa = testing.allocator;
     const io = testing.io;
-    const ctx = try gpuCtx(gpa, io);
+    const ctx = try test_device.vulkanContext(gpa, io);
     defer ctx.deinit();
 
     var prng = std.Random.DefaultPrng.init(23);

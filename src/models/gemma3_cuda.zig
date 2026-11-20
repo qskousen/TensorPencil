@@ -18,6 +18,7 @@
 //! GEMM; the Gguf mapping must outlive the model.
 
 const std = @import("std");
+const test_device = @import("tp_gpu").test_device;
 const init_defaults = @import("tp_core").init_defaults;
 const gemma3 = @import("gemma3.zig");
 const lin_cuda = @import("lin_cuda.zig");
@@ -1299,7 +1300,7 @@ fn checkpointRestoreBody(kv_dtype: kvmod.KvDtype) !void {
     const Gguf = @import("tp_core").gguf.Gguf;
     const path = "/home/qt/genai/lmstudio/models/mradermacher/Gemma-3-Starshine-12B-Alt-GGUF/Gemma-3-Starshine-12B-Alt.Q4_K_M.gguf";
     try test_gate.requireModelFile(io, path);
-    const be = Backend.init(gpa) catch return error.SkipZigTest;
+    const be = try test_device.cudaBackend(gpa);
     defer be.deinit();
 
     var g = try Gguf.open(gpa, io, path);
@@ -1410,7 +1411,7 @@ test "cpu split plan respects live free VRAM" {
     const Gguf = @import("tp_core").gguf.Gguf;
     const path = "/home/qt/genai/lmstudio/models/mradermacher/Gemma-3-Starshine-12B-Alt-GGUF/Gemma-3-Starshine-12B-Alt.Q4_K_M.gguf";
     try test_gate.requireModelFile(io, path);
-    const be = Backend.init(gpa) catch return error.SkipZigTest;
+    const be = try test_device.cudaBackend(gpa);
     defer be.deinit();
 
     var g = try Gguf.open(gpa, io, path);
@@ -1445,7 +1446,7 @@ test "cpu split prefill before any step needs a seeded io" {
     const Gguf = @import("tp_core").gguf.Gguf;
     const path = "/home/qt/genai/lmstudio/models/mradermacher/Gemma-3-Starshine-12B-Alt-GGUF/Gemma-3-Starshine-12B-Alt.Q4_K_M.gguf";
     try test_gate.requireModelFile(io, path);
-    const be = Backend.init(gpa) catch return error.SkipZigTest;
+    const be = try test_device.cudaBackend(gpa);
     defer be.deinit();
 
     var g = try Gguf.open(gpa, io, path);

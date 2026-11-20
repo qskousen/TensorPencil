@@ -540,10 +540,14 @@
 - K2 `stageDeinit` frees its staging buffers right after `uploadIntoWait`, which only orders the
   compute stream after the DMA; nothing host-syncs first, so it leans on `cuMemFree` waiting.
   Sync the event or stream there (teardown only)
-- an `-Dintegration` run once had 36 of 37 `tp_gpu` CUDA tests skip on `cuCtxCreate`
-  LAUNCH_FAILED (a sticky fault from earlier in that process) after the root binary peaked at
-  the 20G cgroup cap; it did not reproduce. A device test that skips on a failed init reads
-  green: make a lost context a failure under `-Dintegration`, or have the gate count init skips
+- the `testdata/gpu-tests` marker gates every Vulkan device test and a few CUDA ones
+  (qwen3_cuda, eagle3), so `-Dintegration` without it still reports green having run almost
+  no Vulkan tests. Decide whether the marker is still needed (it exists for an NVIDIA 580
+  driver fault on workgroup-storage kernels) or should become a loud skip count
+- `test_device`'s scan for a bare `catch return error.SkipZigTest` on a device init reads
+  `src/` at run time inside the `tp_gpu` test binary, so the build cache skips it when only a
+  model file changed. Make it a build step whose inputs are the scanned files, or scan in
+  each root's test binary
 - the Vulkan fp8 LUT path (`opMatmulFp8Wide`, devices that flush f16 subnormals) has no held
   check that reaches it on the 3090: run lin-vk-test with `force_fp8_wide`, or on the Arc/AMD
   boxes

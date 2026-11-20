@@ -3,6 +3,7 @@
 //! tiny batches, and are staged to the GPU once per prefill batch per layer.
 
 const std = @import("std");
+const test_device = @import("tp_gpu").test_device;
 const k2 = @import("k2_horizon.zig");
 const k2_dev = @import("k2_horizon_dev.zig");
 const qwen3 = @import("qwen3.zig");
@@ -1601,7 +1602,7 @@ test "K2 Horizon CUDA produces the expected first token" {
     defer gguf.deinit();
     var lm = try k2.Model.load(gpa, &gguf);
     defer lm.deinit();
-    const be = Backend.init(gpa) catch return error.SkipZigTest;
+    const be = try test_device.cudaBackend(gpa);
     defer be.deinit();
     be.pinAllWeights();
     var gpu = try CudaLM.init(gpa, be, &lm, .fixed(14));

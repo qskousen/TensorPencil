@@ -2,6 +2,7 @@
 //! `taesd_dev.zig` (TAESD). Every conv goes through `conv_gpu.conv2dEpi`; the
 //! weights upload on first use and stay cached across preview steps.
 const std = @import("std");
+const test_device = @import("tp_gpu").test_device;
 const wan_vae = @import("wan_vae.zig");
 const conv_gpu = @import("conv_gpu.zig");
 const taehv = @import("taehv.zig");
@@ -124,8 +125,7 @@ fn convAt(ctx: *Context, bufs: *Scratch, src: *const DeviceBuffer, dst: *DeviceB
 test "gpu taehv decode matches cpu reference" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
-    std.Io.Dir.cwd().access(io, "testdata/gpu-tests", .{}) catch return error.SkipZigTest;
-    var ctx = Context.init(gpa, std.testing.io) catch return error.SkipZigTest;
+    var ctx = try test_device.vulkanContext(gpa, std.testing.io);
     defer ctx.deinit();
 
     var dec = try syntheticDecoder(gpa);
@@ -156,9 +156,7 @@ test "gpu taehv decode matches cpu reference" {
 
 test "gpu single coop conv float parity" {
     const gpa = std.testing.allocator;
-    const io = std.testing.io;
-    std.Io.Dir.cwd().access(io, "testdata/gpu-tests", .{}) catch return error.SkipZigTest;
-    var ctx = Context.init(gpa, std.testing.io) catch return error.SkipZigTest;
+    var ctx = try test_device.vulkanContext(gpa, std.testing.io);
     defer ctx.deinit();
     if (ctx.pipe_coop_f16w == .null_handle) return error.SkipZigTest;
 

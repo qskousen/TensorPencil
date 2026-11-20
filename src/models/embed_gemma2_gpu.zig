@@ -1,6 +1,7 @@
 //! EmbeddingGemma 2 on the Vulkan backend: `embed_gemma2_dev.zig` over `tower_gpu.Dev`.
 
 const std = @import("std");
+const test_device = @import("tp_gpu").test_device;
 const lin_gpu = @import("lin_gpu.zig");
 const gpu = @import("tp_gpu").context;
 const eg2 = @import("embed_gemma2.zig");
@@ -53,14 +54,14 @@ const VitEncode = struct {
 
 test "embeddinggemma2 Vulkan matches CPU" {
     try test_gate.requireModelFile(std.testing.io, eg2.test_dir ++ "/model.safetensors");
-    const ctx = gpu.Context.init(std.testing.allocator, std.testing.io) catch return error.SkipZigTest;
+    const ctx = try test_device.vulkanContext(std.testing.allocator, std.testing.io);
     defer ctx.deinit();
     try embed_gemma2_dev.testAgainstCpu(ModelGpu, ctx);
 }
 
 test "embeddinggemma2 Vulkan images match CPU" {
     try test_gate.requireModelFile(std.testing.io, eg2.test_dir ++ "/model.safetensors");
-    const ctx = gpu.Context.init(std.testing.allocator, std.testing.io) catch return error.SkipZigTest;
+    const ctx = try test_device.vulkanContext(std.testing.allocator, std.testing.io);
     defer ctx.deinit();
     try embed_gemma2_dev.testImagesAgainstCpu(ModelGpu, ctx);
 }

@@ -10,7 +10,12 @@ const ptx = @import("ptx.zig");
 const mem_tag = @import("../mem_tag.zig");
 pub const MemTag = mem_tag.MemTag;
 
-pub const Error = error{ CudaError, OutOfMemory, DeviceOutOfMemory };
+/// `NoSuitableDevice` is init's answer when the machine has no device or driver this
+/// build can run on; any other init failure is a fault on a device that exists.
+pub const Error = error{ CudaError, OutOfMemory, DeviceOutOfMemory, NoSuitableDevice };
+
+/// The code of the first context this process lost, `CUDA_SUCCESS` while none has.
+pub var first_lost: std.atomic.Value(cu.CUresult) = .init(cu.CUDA_SUCCESS);
 
 /// Monotonic wall-clock nanoseconds (io-free; std.time.Timer is gone).
 pub const monoNs = @import("tp_core").prof.monoNs;
@@ -144,14 +149,17 @@ pub const Context = struct {
     fn_names: [128]FnName = @splat(.{}),
 
     pub fn init(gpa: std.mem.Allocator) Error!Context {
-        // Integration tests are gated behind `-Dintegration`: fail init in test
-        // builds when it's off so the CUDA tests self-skip (they `catch SkipZigTest`).
-        if (builtin.is_test and !build_options.integration) return error.CudaError;
+        // A test build without `-Dintegration` has no device, however a test reaches init.
+        if (builtin.is_test and !build_options.integration) return error.NoSuitableDevice;
         _ = gpa;
-        var self: Context = .{ .api = cu.Api.load() catch return error.CudaError };
+        var self: Context = .{ .api = cu.Api.load() catch return error.NoSuitableDevice };
         errdefer self.api.deinit();
 
-        try self.check(self.api.cuInit(0), "cuInit");
+        switch (self.api.cuInit(0)) {
+            cu.CUDA_SUCCESS => {},
+            cu.CUDA_ERROR_NO_DEVICE, cu.CUDA_ERROR_INSUFFICIENT_DRIVER, cu.CUDA_ERROR_STUB_LIBRARY => return error.NoSuitableDevice,
+            else => |r| try self.check(r, "cuInit"),
+        }
         try self.check(self.api.cuDeviceGet(&self.dev, 0), "cuDeviceGet");
         try self.check(self.api.cuCtxCreate(&self.ctx, cu.CU_CTX_SCHED_AUTO, self.dev), "cuCtxCreate");
         errdefer _ = self.api.cuCtxDestroy(self.ctx);
@@ -182,7 +190,7 @@ pub const Context = struct {
             .ok => {},
             .below_kernels => {
                 std.debug.print("CUDA: {s} is sm_{d}; the CUDA backends need sm_80 (Ampere) or newer. Use --backend vulkan.\n", .{ self.deviceName(), sm });
-                return error.CudaError;
+                return error.NoSuitableDevice;
             },
             .below_build => {
                 std.debug.print("CUDA: {s} is sm_{d}, below this build's -Dcuda-sm={d}. Rebuild with -Dcuda-sm={d}.\n", .{ self.deviceName(), sm, build_options.cuda_sm, sm });
@@ -479,6 +487,9 @@ const FillPool = struct {
             if (self.fatal == null) {
                 self.fatal = r;
                 self.reportFatal(r, what);
+                _ = first_lost.cmpxchgStrong(cu.CUDA_SUCCESS, r, .acq_rel, .acquire);
+                // Fails the test that lost it, even one that swallows the error.
+                if (builtin.is_test) std.log.err("CUDA context lost: {s}", .{self.api.errName(r)});
             }
             // Past the first one every call in the context reports the same thing;
             // printing each would bury the one line that says what happened.

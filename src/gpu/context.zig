@@ -9,6 +9,7 @@
 //! whole forward pass is the planned next step.
 
 const std = @import("std");
+const test_device = @import("test_device.zig");
 const pipe_cache_file = @import("pipe_cache.zig");
 const builtin = @import("builtin");
 const dynlib = @import("tp_core").dynlib;
@@ -2033,8 +2034,9 @@ pub const Context = struct {
         if (getenv("TP_VK_FP8_F32") != null) force_fp8_f32 = true;
         if (getenv("TP_VK_NO_SDOT") != null) sdot_off = true;
         if (getenv("TP_VK_HAZLOG") != null) hazlog = true;
-        // Integration tests are gated behind `-Dintegration`: fail init in test
-        // builds when it's off so the Vulkan tests self-skip (they `catch SkipZigTest`).
+        // A test build without `-Dintegration` has no device, however a test reaches init.
+        // `VulkanUnavailable` and `NoSuitableDevice` say the machine lacks one; any
+        // other error is a fault on a device that exists (`test_device` tells them apart).
         if (builtin.is_test and !build_options.integration) return error.VulkanUnavailable;
         var lib = openVulkanLib() orelse return error.VulkanUnavailable;
         errdefer lib.close();
@@ -2053,7 +2055,12 @@ pub const Context = struct {
                 .engine_version = 0,
                 .api_version = vk.API_VERSION_1_2,
             };
-            try check(create(&.{ .p_application_info = &app_info }, null, &instance));
+            switch (create(&.{ .p_application_info = &app_info }, null, &instance)) {
+                .success => {},
+                // A loader with no driver behind it.
+                .error_incompatible_driver => return error.VulkanUnavailable,
+                else => |r| try check(r),
+            }
         }
 
         var d: Dispatch = undefined;
@@ -2317,7 +2324,7 @@ pub const Context = struct {
         }
         if (!has_16bit) {
             std.log.err("vulkan: this device has no storageBuffer16BitAccess, which the kernels need", .{});
-            return error.VulkanUnavailable;
+            return error.NoSuitableDevice;
         }
 
         // Logical device with the features the Zig SPIR-V backend requires.
@@ -8128,8 +8135,7 @@ pub const Context = struct {
 // waits for that read, and one download returns both buffers.
 test "recorded uploads order against the batch's dispatches, and downloadMany waits once" {
     const gpa = std.testing.allocator;
-    std.Io.Dir.cwd().access(std.testing.io, "testdata/gpu-tests", .{}) catch return error.SkipZigTest;
-    var ctx = Context.init(gpa, std.testing.io) catch return error.SkipZigTest;
+    var ctx = try test_device.vulkanContext(gpa, std.testing.io);
     defer ctx.deinit();
     const n = 4096;
     var a = try ctx.tensorCreate(n * 4);
@@ -8163,8 +8169,7 @@ test "recorded uploads order against the batch's dispatches, and downloadMany wa
 // every row must be byte-identical to the one-row launch decode runs on that expert.
 test "a routed-expert GEMV row is the one-row GEMV on its expert, every format, f32 and q8" {
     const gpa = std.testing.allocator;
-    std.Io.Dir.cwd().access(std.testing.io, "testdata/gpu-tests", .{}) catch return error.SkipZigTest;
-    var ctx = Context.init(gpa, std.testing.io) catch return error.SkipZigTest;
+    var ctx = try test_device.vulkanContext(gpa, std.testing.io);
     defer ctx.deinit();
     const DType = tp_core.dtype.DType;
     const rows = 64;
@@ -8231,8 +8236,7 @@ test "a routed-expert GEMV row is the one-row GEMV on its expert, every format, 
 
 test "a weight inside a registered group binds as a view, bit-identical to its own buffer" {
     const gpa = std.testing.allocator;
-    std.Io.Dir.cwd().access(std.testing.io, "testdata/gpu-tests", .{}) catch return error.SkipZigTest;
-    var ctx = Context.init(gpa, std.testing.io) catch return error.SkipZigTest;
+    var ctx = try test_device.vulkanContext(gpa, std.testing.io);
     defer ctx.deinit();
     const dt: tp_core.dtype.DType = .q4_0;
     const rows = 256;
@@ -8272,8 +8276,7 @@ test "a weight inside a registered group binds as a view, bit-identical to its o
 
 test "evicting a weight group's bytes keeps the group, and evicting its range forgets it" {
     const gpa = std.testing.allocator;
-    std.Io.Dir.cwd().access(std.testing.io, "testdata/gpu-tests", .{}) catch return error.SkipZigTest;
-    var ctx = Context.init(gpa, std.testing.io) catch return error.SkipZigTest;
+    var ctx = try test_device.vulkanContext(gpa, std.testing.io);
     defer ctx.deinit();
     const dt: tp_core.dtype.DType = .q4_0;
     const rows = 256;
@@ -8366,8 +8369,7 @@ test "every eltwise and dual kernel's bindings are tracked, and it writes only w
 // RADV/llvmpipe), which would kill the test process.
 test "gpu typed dual kernels agree with their f32 instance" {
     const gpa = std.testing.allocator;
-    std.Io.Dir.cwd().access(std.testing.io, "testdata/gpu-tests", .{}) catch return error.SkipZigTest;
-    var ctx = Context.init(gpa, std.testing.io) catch return error.SkipZigTest;
+    var ctx = try test_device.vulkanContext(gpa, std.testing.io);
     defer ctx.deinit();
     // Each kernel's 16-bit instance against its f32 one on inputs already rounded to
     // 16 bits: both compute in f32, so an output may differ by one rounding at most.
@@ -8490,8 +8492,7 @@ test "gpu typed dual kernels agree with their f32 instance" {
 
 test "gpu allFinite catches one inf or nan at every width" {
     const gpa = std.testing.allocator;
-    std.Io.Dir.cwd().access(std.testing.io, "testdata/gpu-tests", .{}) catch return error.SkipZigTest;
-    var ctx = Context.init(gpa, std.testing.io) catch return error.SkipZigTest;
+    var ctx = try test_device.vulkanContext(gpa, std.testing.io);
     defer ctx.deinit();
     const n = 100_003;
     var db = try ctx.tensorCreate(n * 4);
@@ -8518,8 +8519,7 @@ test "gpu allFinite catches one inf or nan at every width" {
 
 test "gpu f32 to 16-bit stores round to nearest even" {
     const gpa = std.testing.allocator;
-    std.Io.Dir.cwd().access(std.testing.io, "testdata/gpu-tests", .{}) catch return error.SkipZigTest;
-    var ctx = Context.init(gpa, std.testing.io) catch return error.SkipZigTest;
+    var ctx = try test_device.vulkanContext(gpa, std.testing.io);
     defer ctx.deinit();
     // Values just past and exactly at the midpoint between two neighbouring f16s, of
     // both signs: truncation rounds every one of them toward zero.
@@ -8556,8 +8556,7 @@ test "gpu f32 to 16-bit stores round to nearest even" {
 
 test "gpu gdn kernels match cpu reference" {
     const gpa = std.testing.allocator;
-    std.Io.Dir.cwd().access(std.testing.io, "testdata/gpu-tests", .{}) catch return error.SkipZigTest;
-    var ctx = Context.init(gpa, std.testing.io) catch return error.SkipZigTest;
+    var ctx = try test_device.vulkanContext(gpa, std.testing.io);
     defer ctx.deinit();
     var prng = std.Random.DefaultPrng.init(555);
     const rand = prng.random();
@@ -8730,8 +8729,7 @@ test "gpu gdn kernels match cpu reference" {
 // numbers here and to the right ones there.
 test "gpu dual gemv matches ggml on every block quant" {
     const gpa = std.testing.allocator;
-    std.Io.Dir.cwd().access(std.testing.io, "testdata/gpu-tests", .{}) catch return error.SkipZigTest;
-    var ctx = Context.init(gpa, std.testing.io) catch return error.SkipZigTest;
+    var ctx = try test_device.vulkanContext(gpa, std.testing.io);
     defer ctx.deinit();
     const dtypes = @import("tp_core").dtype;
     const quants = @import("tp_core").quants;
@@ -8789,8 +8787,7 @@ test "gpu dual gemv matches ggml on every block quant" {
 // (`safetensors.convertToF32`), several ids per launch, one repeated.
 test "gpu embed gather matches the host decode at every table dtype" {
     const gpa = std.testing.allocator;
-    std.Io.Dir.cwd().access(std.testing.io, "testdata/gpu-tests", .{}) catch return error.SkipZigTest;
-    var ctx = Context.init(gpa, std.testing.io) catch return error.SkipZigTest;
+    var ctx = try test_device.vulkanContext(gpa, std.testing.io);
     defer ctx.deinit();
     const DType = tp_core.dtype.DType;
 
@@ -8848,8 +8845,7 @@ test "gpu embed gather matches the host decode at every table dtype" {
 
 test "gpu dual attention rows and the delta chunk match the host" {
     const gpa = std.testing.allocator;
-    std.Io.Dir.cwd().access(std.testing.io, "testdata/gpu-tests", .{}) catch return error.SkipZigTest;
-    var ctx = Context.init(gpa, std.testing.io) catch return error.SkipZigTest;
+    var ctx = try test_device.vulkanContext(gpa, std.testing.io);
     defer ctx.deinit();
     var prng = std.Random.DefaultPrng.init(4242);
     const rand = prng.random();
@@ -9001,8 +8997,7 @@ test "gpu dual attention rows and the delta chunk match the host" {
 
 test "gpu a buffer view binds, uploads and downloads at its offset" {
     const gpa = std.testing.allocator;
-    std.Io.Dir.cwd().access(std.testing.io, "testdata/gpu-tests", .{}) catch return error.SkipZigTest;
-    var ctx = Context.init(gpa, std.testing.io) catch return error.SkipZigTest;
+    var ctx = try test_device.vulkanContext(gpa, std.testing.io);
     defer ctx.deinit();
     const n = 1024;
     const at = 256; // elements, a multiple of every storage alignment in use
@@ -9042,8 +9037,7 @@ test "gpu a buffer view binds, uploads and downloads at its offset" {
 
 test "gpu fused and 3-pass int8 prep hand the GEMM the same int8 activations" {
     const gpa = std.testing.allocator;
-    std.Io.Dir.cwd().access(std.testing.io, "testdata/gpu-tests", .{}) catch return error.SkipZigTest;
-    var ctx = Context.init(gpa, std.testing.io) catch return error.SkipZigTest;
+    var ctx = try test_device.vulkanContext(gpa, std.testing.io);
     defer ctx.deinit();
     const m = 37;
     const cols = 3072;
@@ -9090,8 +9084,7 @@ test "gpu fused and 3-pass int8 prep hand the GEMM the same int8 activations" {
 // dequant-matmul reference at f16-GEMM tolerance.
 test "gpu block-quant prefill GEMM matches cpu reference" {
     const gpa = std.testing.allocator;
-    std.Io.Dir.cwd().access(std.testing.io, "testdata/gpu-tests", .{}) catch return error.SkipZigTest;
-    var ctx = Context.init(gpa, std.testing.io) catch return error.SkipZigTest;
+    var ctx = try test_device.vulkanContext(gpa, std.testing.io);
     defer ctx.deinit();
     if (!ctx.hasQuantPrefillGemm()) return error.SkipZigTest; // no f16 coopmat on this device
     const dtypes = @import("tp_core").dtype;
@@ -9172,8 +9165,7 @@ test "gpu block-quant prefill GEMM matches cpu reference" {
 
 test "gpu add + rmsnorm matches the cpu, with and without the add" {
     const gpa = std.testing.allocator;
-    std.Io.Dir.cwd().access(std.testing.io, "testdata/gpu-tests", .{}) catch return error.SkipZigTest;
-    var ctx = Context.init(gpa, std.testing.io) catch return error.SkipZigTest;
+    var ctx = try test_device.vulkanContext(gpa, std.testing.io);
     defer ctx.deinit();
     var prng = std.Random.DefaultPrng.init(11);
     const rand = prng.random();
@@ -9225,8 +9217,7 @@ test "gpu add + rmsnorm matches the cpu, with and without the add" {
 
 test "gpu subgroup rmsnorm matches cpu reference" {
     const gpa = std.testing.allocator;
-    std.Io.Dir.cwd().access(std.testing.io, "testdata/gpu-tests", .{}) catch return error.SkipZigTest;
-    var ctx = Context.init(gpa, std.testing.io) catch return error.SkipZigTest;
+    var ctx = try test_device.vulkanContext(gpa, std.testing.io);
     defer ctx.deinit();
     var prng = std.Random.DefaultPrng.init(0x5391);
     const rand = prng.random();
@@ -9283,8 +9274,7 @@ test "gpu subgroup rmsnorm matches cpu reference" {
 
 test "gpu fused rmsnorm+modulate matches an f64 reference, f32 and f16 output" {
     const gpa = std.testing.allocator;
-    std.Io.Dir.cwd().access(std.testing.io, "testdata/gpu-tests", .{}) catch return error.SkipZigTest;
-    var ctx = Context.init(gpa, std.testing.io) catch return error.SkipZigTest;
+    var ctx = try test_device.vulkanContext(gpa, std.testing.io);
     defer ctx.deinit();
     var prng = std.Random.DefaultPrng.init(0x2f11);
     const rand = prng.random();
@@ -9365,8 +9355,7 @@ test "gpu fused rmsnorm+modulate matches an f64 reference, f32 and f16 output" {
 
 test "gpu fused LayerNorm+modulate matches ops.norm.layerNormUnit" {
     const gpa = std.testing.allocator;
-    std.Io.Dir.cwd().access(std.testing.io, "testdata/gpu-tests", .{}) catch return error.SkipZigTest;
-    var ctx = Context.init(gpa, std.testing.io) catch return error.SkipZigTest;
+    var ctx = try test_device.vulkanContext(gpa, std.testing.io);
     defer ctx.deinit();
     if (!ctx.hasLnModSg()) return error.SkipZigTest;
 
@@ -9453,8 +9442,7 @@ test "gpu fused LayerNorm+modulate matches ops.norm.layerNormUnit" {
 
 test "gpu matmul matches cpu reference" {
     const gpa = std.testing.allocator;
-    std.Io.Dir.cwd().access(std.testing.io, "testdata/gpu-tests", .{}) catch return error.SkipZigTest;
-    var ctx = Context.init(gpa, std.testing.io) catch return error.SkipZigTest;
+    var ctx = try test_device.vulkanContext(gpa, std.testing.io);
     defer ctx.deinit();
     errdefer std.debug.print("gpu device: {s}\n", .{ctx.deviceName()});
 
@@ -9784,8 +9772,7 @@ test "gpu matmul matches cpu reference" {
 // "= s_stride" for every pre-existing caller.
 test "flash attention matches reference" {
     const gpa = std.testing.allocator;
-    std.Io.Dir.cwd().access(std.testing.io, "testdata/gpu-tests", .{}) catch return error.SkipZigTest;
-    var ctx = Context.init(gpa, std.testing.io) catch return error.SkipZigTest;
+    var ctx = try test_device.vulkanContext(gpa, std.testing.io);
     defer ctx.deinit();
     if (ctx.pipe_flash_md == .null_handle) return error.SkipZigTest;
 
@@ -9910,8 +9897,7 @@ test "flash attention matches reference" {
 
 test "vulkan q8_0 KV: kv_store_q8_0 matches host packing, attention matches reference" {
     const gpa = std.testing.allocator;
-    std.Io.Dir.cwd().access(std.testing.io, "testdata/gpu-tests", .{}) catch return error.SkipZigTest;
-    var ctx = Context.init(gpa, std.testing.io) catch return error.SkipZigTest;
+    var ctx = try test_device.vulkanContext(gpa, std.testing.io);
     defer ctx.deinit();
     const kvmod = @import("tp_core").kv_cache;
 
@@ -10029,8 +10015,7 @@ test "vulkan q8_0 KV: kv_store_q8_0 matches host packing, attention matches refe
 
 test "gpu dual-target eltwise kernels match an f64 reference" {
     const gpa = std.testing.allocator;
-    std.Io.Dir.cwd().access(std.testing.io, "testdata/gpu-tests", .{}) catch return error.SkipZigTest;
-    var ctx = Context.init(gpa, std.testing.io) catch return error.SkipZigTest;
+    var ctx = try test_device.vulkanContext(gpa, std.testing.io);
     defer ctx.deinit();
 
     var prng = std.Random.DefaultPrng.init(0xd0a1);
@@ -10098,8 +10083,7 @@ test "gpu dual-target eltwise kernels match an f64 reference" {
 
 test "gpu argmax matches cpu argmax (incl. tie -> lowest index)" {
     const gpa = std.testing.allocator;
-    std.Io.Dir.cwd().access(std.testing.io, "testdata/gpu-tests", .{}) catch return error.SkipZigTest;
-    var ctx = Context.init(gpa, std.testing.io) catch return error.SkipZigTest;
+    var ctx = try test_device.vulkanContext(gpa, std.testing.io);
     defer ctx.deinit();
 
     var prng = std.Random.DefaultPrng.init(0xA11CE);
@@ -10139,8 +10123,7 @@ test "gpu argmax matches cpu argmax (incl. tie -> lowest index)" {
 
 test "gpu topk selects the true top-k set" {
     const gpa = std.testing.allocator;
-    std.Io.Dir.cwd().access(std.testing.io, "testdata/gpu-tests", .{}) catch return error.SkipZigTest;
-    var ctx = Context.init(gpa, std.testing.io) catch return error.SkipZigTest;
+    var ctx = try test_device.vulkanContext(gpa, std.testing.io);
     defer ctx.deinit();
 
     var prng = std.Random.DefaultPrng.init(0x70FF);
@@ -10193,8 +10176,7 @@ test "gpu topk selects the true top-k set" {
 // tight tolerance while untouched elements must be bit-identical.
 test "gpu penalize matches cpu applyPenalties" {
     const gpa = std.testing.allocator;
-    std.Io.Dir.cwd().access(std.testing.io, "testdata/gpu-tests", .{}) catch return error.SkipZigTest;
-    var ctx = Context.init(gpa, std.testing.io) catch return error.SkipZigTest;
+    var ctx = try test_device.vulkanContext(gpa, std.testing.io);
     defer ctx.deinit();
 
     var prng = std.Random.DefaultPrng.init(0x9E4A17);
@@ -10245,8 +10227,7 @@ test "gpu Mage-VAE kernels match their CPU references" {
     // The codec's nine `dual/` bodies. One source serves both backends, but
     // compiling to SPIR-V is no evidence that it RUNS, which is what this checks.
     const gpa = std.testing.allocator;
-    std.Io.Dir.cwd().access(std.testing.io, "testdata/gpu-tests", .{}) catch return error.SkipZigTest;
-    var ctx = Context.init(gpa, std.testing.io) catch return error.SkipZigTest;
+    var ctx = try test_device.vulkanContext(gpa, std.testing.io);
     defer ctx.deinit();
 
     var prng = std.Random.DefaultPrng.init(0x9a3e);

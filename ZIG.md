@@ -1055,3 +1055,14 @@ C libraries from the pinned `*_win` packages instead (`WinSdk` in `build.zig`); 
 first `zig build` on a fresh Windows box once failed fetching ggml (`failed caching
 recompressed tarball ... FileNotFound`) where a manual `zig fetch` then succeeded and the
 build went through. The cause was not established.
+
+## A merged error set cannot be written bare as a return type, and a build option can shrink an inferred one
+
+- `fn f(e: anytype) @TypeOf(e) || error{X} {` fails to parse ("expected ';' or block after
+  function prototype"). Name the type through a function instead:
+  `fn SkipOr(comptime E: type) type { return E || error{X}; }` and return `SkipOr(@TypeOf(e))`.
+- An inferred error set is per build configuration. `tp_gpu.test_device.cudaBackend`
+  returns only `error.SkipZigTest` when `-Dintegration` is off, so a caller's
+  `switch (e) { error.SkipZigTest => ..., else => ... }` is a compile error
+  ("unreachable else prong") in the fast build and required in the integration one. Use
+  `if (e == error.SkipZigTest) ...; return e;`, which compiles under both.

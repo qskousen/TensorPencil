@@ -13,6 +13,7 @@
 //! fixture as the CPU test.
 
 const std = @import("std");
+const test_device = @import("tp_gpu").test_device;
 const build_options = @import("build_options");
 const qwen3 = @import("qwen3.zig");
 const qwen3_enc_dev = @import("qwen3_enc_dev.zig");
@@ -1200,10 +1201,9 @@ test "gpu encode matches cpu encode" {
     const krea2_text = @import("krea2_text.zig");
     const tokenizer_mod = @import("tp_core").tokenizer;
     const te_path = build_options.model_root ++ "/text_encoders/qwen3VLInstruct4bHeretic_v10.safetensors";
-    std.Io.Dir.cwd().access(io, "testdata/gpu-tests", .{}) catch return error.SkipZigTest;
     std.Io.Dir.cwd().access(io, te_path, .{}) catch return error.SkipZigTest;
 
-    var ctx = gpu.Context.init(gpa, std.testing.io) catch return error.SkipZigTest;
+    var ctx = try test_device.vulkanContext(gpa, std.testing.io);
     defer ctx.deinit();
 
     var tok = try tokenizer_mod.Tokenizer.init(gpa);
@@ -1381,10 +1381,9 @@ test "gpu encode at f16 tracks f32 op by op" {
     const krea2_text = @import("krea2_text.zig");
     const tokenizer_mod = @import("tp_core").tokenizer;
     const te_path = build_options.model_root ++ "/text_encoders/qwen3VLInstruct4bHeretic_v10.safetensors";
-    std.Io.Dir.cwd().access(io, "testdata/gpu-tests", .{}) catch return error.SkipZigTest;
     std.Io.Dir.cwd().access(io, te_path, .{}) catch return error.SkipZigTest;
 
-    var ctx = gpu.Context.init(gpa, std.testing.io) catch return error.SkipZigTest;
+    var ctx = try test_device.vulkanContext(gpa, std.testing.io);
     defer ctx.deinit();
 
     var tok = try tokenizer_mod.Tokenizer.init(gpa);
@@ -1431,9 +1430,8 @@ test "vulkan gui turn lifecycle: prefill, checkpoint rollback, reset, kv rebuild
     const chat = @import("../llm/chat.zig");
     const tokenizer_mod = @import("tp_core").tokenizer;
     const te_path = build_options.model_root ++ "/text_encoders/qwen3VLInstruct4bHeretic_v10.safetensors";
-    std.Io.Dir.cwd().access(io, "testdata/gpu-tests", .{}) catch return error.SkipZigTest;
     std.Io.Dir.cwd().access(io, te_path, .{}) catch return error.SkipZigTest;
-    var ctx = gpu.Context.init(gpa, io) catch return error.SkipZigTest;
+    var ctx = try test_device.vulkanContext(gpa, io);
     defer ctx.deinit();
 
     var st = try safetensors.SafeTensors.open(gpa, io, te_path);
@@ -1508,9 +1506,8 @@ test "vulkan kv growth decodes what a full-size cache does" {
     const chat = @import("../llm/chat.zig");
     const tokenizer_mod = @import("tp_core").tokenizer;
     const te_path = build_options.model_root ++ "/text_encoders/qwen3VLInstruct4bHeretic_v10.safetensors";
-    std.Io.Dir.cwd().access(io, "testdata/gpu-tests", .{}) catch return error.SkipZigTest;
     std.Io.Dir.cwd().access(io, te_path, .{}) catch return error.SkipZigTest;
-    var ctx = gpu.Context.init(gpa, io) catch return error.SkipZigTest;
+    var ctx = try test_device.vulkanContext(gpa, io);
     defer ctx.deinit();
 
     var st = try safetensors.SafeTensors.open(gpa, io, te_path);
@@ -1555,9 +1552,8 @@ fn vulkanSplitBody(kv_dtype: kvmod.KvDtype) !void {
     const chat = @import("../llm/chat.zig");
     const tokenizer_mod = @import("tp_core").tokenizer;
     const te_path = build_options.model_root ++ "/text_encoders/qwen3VLInstruct4bHeretic_v10.safetensors";
-    std.Io.Dir.cwd().access(io, "testdata/gpu-tests", .{}) catch return error.SkipZigTest;
     std.Io.Dir.cwd().access(io, te_path, .{}) catch return error.SkipZigTest;
-    var ctx = gpu.Context.init(gpa, io) catch return error.SkipZigTest;
+    var ctx = try test_device.vulkanContext(gpa, io);
     defer ctx.deinit();
 
     var st = try safetensors.SafeTensors.open(gpa, io, te_path);
@@ -1664,9 +1660,8 @@ test "vulkan cpu split moves live rows to the host and back losslessly" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     const te_path = build_options.model_root ++ "/text_encoders/qwen3VLInstruct4bHeretic_v10.safetensors";
-    std.Io.Dir.cwd().access(io, "testdata/gpu-tests", .{}) catch return error.SkipZigTest;
     std.Io.Dir.cwd().access(io, te_path, .{}) catch return error.SkipZigTest;
-    var ctx = gpu.Context.init(gpa, io) catch return error.SkipZigTest;
+    var ctx = try test_device.vulkanContext(gpa, io);
     defer ctx.deinit();
 
     var st = try safetensors.SafeTensors.open(gpa, io, te_path);
@@ -1727,9 +1722,8 @@ test "vulkan cpu split survives a kv dtype toggle, and a residency reset re-arms
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     const te_path = build_options.model_root ++ "/text_encoders/qwen3VLInstruct4bHeretic_v10.safetensors";
-    std.Io.Dir.cwd().access(io, "testdata/gpu-tests", .{}) catch return error.SkipZigTest;
     std.Io.Dir.cwd().access(io, te_path, .{}) catch return error.SkipZigTest;
-    var ctx = gpu.Context.init(gpa, io) catch return error.SkipZigTest;
+    var ctx = try test_device.vulkanContext(gpa, io);
     defer ctx.deinit();
 
     var st = try safetensors.SafeTensors.open(gpa, io, te_path);
@@ -1779,9 +1773,8 @@ test "vulkan weight noise perturbs prefill and decode, reproducibly, and off is 
     const io = std.testing.io;
     const gguf_mod = @import("tp_core").gguf;
     const path = build_options.model_root ++ "/text_encoders/Qwen3-4B-Q4_K_M.gguf";
-    std.Io.Dir.cwd().access(io, "testdata/gpu-tests", .{}) catch return error.SkipZigTest;
     std.Io.Dir.cwd().access(io, path, .{}) catch return error.SkipZigTest;
-    var ctx = gpu.Context.init(gpa, io) catch return error.SkipZigTest;
+    var ctx = try test_device.vulkanContext(gpa, io);
     defer ctx.deinit();
 
     var g = try gguf_mod.Gguf.open(gpa, io, path);
@@ -1833,10 +1826,9 @@ test "vulkan spec decode matches vanilla greedy" {
     const chat = @import("../llm/chat.zig");
     const engine = @import("../llm/engine.zig");
     const te_path = build_options.model_root ++ "/text_encoders/qwen3VLInstruct4bHeretic_v10.safetensors";
-    std.Io.Dir.cwd().access(io, "testdata/gpu-tests", .{}) catch return error.SkipZigTest;
     std.Io.Dir.cwd().access(io, te_path, .{}) catch return error.SkipZigTest;
 
-    var ctx = gpu.Context.init(gpa, std.testing.io) catch return error.SkipZigTest;
+    var ctx = try test_device.vulkanContext(gpa, std.testing.io);
     defer ctx.deinit();
 
     var st = try safetensors.SafeTensors.open(gpa, io, te_path);
@@ -1888,10 +1880,9 @@ test "vulkan bf16 prefill argmax matches cpu" {
     const chat = @import("../llm/chat.zig");
     const engine = @import("../llm/engine.zig");
     const path = build_options.model_root ++ "/text_encoders/qwen3_4b_instruct.safetensors";
-    std.Io.Dir.cwd().access(io, "testdata/gpu-tests", .{}) catch return error.SkipZigTest;
     std.Io.Dir.cwd().access(io, path, .{}) catch return error.SkipZigTest;
 
-    var ctx = gpu.Context.init(gpa, std.testing.io) catch return error.SkipZigTest;
+    var ctx = try test_device.vulkanContext(gpa, std.testing.io);
     defer ctx.deinit();
 
     var tok = try tokenizer_mod.Tokenizer.init(gpa);

@@ -2,6 +2,7 @@
 //! f16 tensor-core GEMM regime, so parity against the CPU is relative.
 
 const std = @import("std");
+const test_device = @import("tp_gpu").test_device;
 const cuda = @import("tp_gpu").cuda;
 const ops = @import("tp_ops");
 const siglip = @import("embed_siglip.zig");
@@ -71,7 +72,7 @@ test "siglip2 text tower CUDA matches CPU" {
     const io = std.testing.io;
     const dir = "../DiffKeep/Models/ViT-B-16-SigLIP2-timm";
     std.Io.Dir.cwd().access(io, dir, .{}) catch return error.SkipZigTest;
-    const be = Backend.init(gpa) catch return error.SkipZigTest;
+    const be = try test_device.cudaBackend(gpa);
     defer be.deinit();
 
     var cpu = try siglip.TextModel.open(gpa, io, dir);
@@ -95,7 +96,7 @@ test "siglip2 text tower CUDA embedBatch matches per-item" {
     const io = std.testing.io;
     const dir = "../DiffKeep/Models/ViT-B-16-SigLIP2-timm";
     std.Io.Dir.cwd().access(io, dir, .{}) catch return error.SkipZigTest;
-    const be = Backend.init(gpa) catch return error.SkipZigTest;
+    const be = try test_device.cudaBackend(gpa);
     defer be.deinit();
 
     var cpu = try siglip.TextModel.open(gpa, io, dir);
@@ -126,7 +127,7 @@ test "siglip2 visual tower CUDA matches CPU" {
     const io = std.testing.io;
     const dir = "../DiffKeep/Models/ViT-B-16-SigLIP2-timm";
     std.Io.Dir.cwd().access(io, dir, .{}) catch return error.SkipZigTest;
-    const be = Backend.init(gpa) catch return error.SkipZigTest;
+    const be = try test_device.cudaBackend(gpa);
     defer be.deinit();
 
     const raw = std.Io.Dir.cwd().readFileAlloc(io, "testdata/siglip2_visual_input.f32", gpa, .limited(4 * 1024 * 1024)) catch return error.SkipZigTest;
@@ -155,7 +156,7 @@ test "siglip2 visual tower CUDA embedBatch matches per-item" {
     const io = std.testing.io;
     const dir = "../DiffKeep/Models/ViT-B-16-SigLIP2-timm";
     std.Io.Dir.cwd().access(io, dir, .{}) catch return error.SkipZigTest;
-    const be = Backend.init(gpa) catch return error.SkipZigTest;
+    const be = try test_device.cudaBackend(gpa);
     defer be.deinit();
 
     var cpu = try siglip.VisualModel.open(gpa, io, dir);

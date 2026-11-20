@@ -16,6 +16,7 @@
 //! device ring layout (`PerLayerKvCache`), so its copies are raw.
 
 const std = @import("std");
+const test_device = @import("tp_gpu").test_device;
 const init_defaults = @import("tp_core").init_defaults;
 const qwen3 = @import("qwen3.zig");
 const gemma4 = @import("gemma4.zig");
@@ -1176,11 +1177,10 @@ const Fixture = struct {
     lm: gemma4.Model,
 
     fn open(gpa: std.mem.Allocator, io: std.Io) !*Fixture {
-        std.Io.Dir.cwd().access(io, "testdata/gpu-tests", .{}) catch return error.SkipZigTest;
         std.Io.Dir.cwd().access(io, test_path, .{}) catch return error.SkipZigTest;
         const f = try gpa.create(Fixture);
         errdefer gpa.destroy(f);
-        f.ctx = gpu.Context.init(gpa, io) catch return error.SkipZigTest;
+        f.ctx = try test_device.vulkanContext(gpa, io);
         errdefer f.ctx.deinit();
         f.g = try @TypeOf(f.g).open(gpa, io, test_path);
         errdefer f.g.deinit();
@@ -1277,8 +1277,7 @@ test "vulkan gemma4 tracks CUDA past the window" {
     const io = std.testing.io;
     const f = try Fixture.open(gpa, io);
     defer f.close(gpa);
-    const cuda = @import("tp_gpu").cuda;
-    const be = cuda.Backend.init(gpa) catch return error.SkipZigTest;
+    const be = try test_device.cudaBackend(gpa);
     defer be.deinit();
     const n = localRingText(f.lm.cfg) + 100;
     const prompt = try testPrompt(gpa, n);

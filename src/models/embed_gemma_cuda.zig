@@ -1,6 +1,7 @@
 //! EmbeddingGemma on the CUDA backend: `embed_gemma_dev.zig` over `tower_cuda.Dev`.
 
 const std = @import("std");
+const test_device = @import("tp_gpu").test_device;
 const cuda = @import("tp_gpu").cuda;
 const eg = @import("embed_gemma.zig");
 const embed_gemma_dev = @import("embed_gemma_dev.zig");
@@ -34,7 +35,7 @@ test "embeddinggemma CUDA matches CPU" {
     const io = std.testing.io;
     const dir = eg.test_dir;
     std.Io.Dir.cwd().access(io, dir, .{}) catch return error.SkipZigTest;
-    const be = Backend.init(gpa) catch return error.SkipZigTest;
+    const be = try test_device.cudaBackend(gpa);
     defer be.deinit();
 
     var cpu = try eg.Model.open(gpa, io, dir);
@@ -72,7 +73,7 @@ test "embeddinggemma CUDA embedBatch matches per-item" {
     const io = std.testing.io;
     const dir = eg.test_dir;
     std.Io.Dir.cwd().access(io, dir, .{}) catch return error.SkipZigTest;
-    const be = Backend.init(gpa) catch return error.SkipZigTest;
+    const be = try test_device.cudaBackend(gpa);
     defer be.deinit();
 
     var cpu = try eg.Model.open(gpa, io, dir);
@@ -101,7 +102,7 @@ test "embeddinggemma CUDA embedBatch matches per-item" {
 test "embeddinggemma CUDA matches sentence-transformers past the window" {
     const gpa = std.testing.allocator;
     try test_gate.requireModelFile(std.testing.io, eg.test_dir ++ "/model.safetensors");
-    const be = Backend.init(gpa) catch return error.SkipZigTest;
+    const be = try test_device.cudaBackend(gpa);
     defer be.deinit();
     try embed_gemma_dev.testLongAgainstReference(ModelCuda, be);
 }

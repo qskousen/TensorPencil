@@ -17,6 +17,7 @@
 //!    separate thing and uses a *learned* pad embedding, not a pad token id.
 
 const std = @import("std");
+const test_device = @import("tp_gpu").test_device;
 const build_options = @import("build_options");
 const tokenizer_mod = @import("tp_core").tokenizer;
 
@@ -154,11 +155,9 @@ test "the Vulkan text encoder matches the CPU one on Z-Image's bf16 weights" {
     const io = testing.io;
     try test_gate.requireIntegration();
     try test_gate.requireModelFile(io, te_ckpt);
-    std.Io.Dir.cwd().access(io, "testdata/gpu-tests", .{}) catch return error.SkipZigTest;
 
-    const gpu_mod = @import("tp_gpu").context;
     const qwen3_gpu = @import("qwen3_gpu.zig");
-    const ctx = gpu_mod.Context.init(gpa, std.testing.io) catch return error.SkipZigTest;
+    const ctx = try test_device.vulkanContext(gpa, std.testing.io);
     defer ctx.deinit();
 
     var st = try safetensors.SafeTensors.open(gpa, io, te_ckpt);

@@ -21,6 +21,7 @@
 //! `sd_vae.Decoder.decode`; the CPU path remains the reference.
 
 const std = @import("std");
+const test_device = @import("tp_gpu").test_device;
 const build_options = @import("build_options");
 const sd_vae = @import("sd_vae.zig");
 const conv_gpu = @import("conv_gpu.zig");
@@ -539,8 +540,7 @@ test "gpu sd vae decode matches the cpu decoder, at 4 AND 16 latent channels" {
     const io = std.testing.io;
     const test_gate = @import("../test_gate.zig");
     try test_gate.requireIntegration();
-    std.Io.Dir.cwd().access(io, "testdata/gpu-tests", .{}) catch return error.SkipZigTest;
-    const ctx = Context.init(gpa, std.testing.io) catch return error.SkipZigTest;
+    const ctx = try test_device.vulkanContext(gpa, std.testing.io);
     defer ctx.deinit();
 
     const Case = struct { path: []const u8, prefix: []const u8, cfg: sd_vae.Config };
@@ -605,11 +605,10 @@ test "gpu sd vae decode matches the cpu decoder, at 4 AND 16 latent channels" {
 test "gpu wan vae decode matches the comfyui reference" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
-    std.Io.Dir.cwd().access(io, "testdata/gpu-tests", .{}) catch return error.SkipZigTest;
     const vae_path = build_options.model_root ++ "/vae/krea2RealVae_v10.safetensors";
     std.Io.Dir.cwd().access(io, vae_path, .{}) catch return error.SkipZigTest;
     std.Io.Dir.cwd().access(io, "testdata/vae_z_8x8.bin", .{}) catch return error.SkipZigTest;
-    var ctx = Context.init(gpa, std.testing.io) catch return error.SkipZigTest;
+    var ctx = try test_device.vulkanContext(gpa, std.testing.io);
     defer ctx.deinit();
 
     const z = try gpa.alloc(f32, 16 * 8 * 8);

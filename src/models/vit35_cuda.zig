@@ -11,6 +11,7 @@
 //! weights and captured decode graph must survive the encode.
 
 const std = @import("std");
+const test_device = @import("tp_gpu").test_device;
 const lin_cuda = @import("lin_cuda.zig");
 const tower_cuda = @import("tower_cuda.zig");
 const vit35 = @import("vit35.zig");
@@ -166,7 +167,7 @@ test "cuda vit matches cpu encode" {
     const io = std.testing.io;
     const path = "/home/qt/genai/lmstudio/models/llmfan46/Qwen3.6-27B-uncensored-heretic-v2-GGUF/mmproj-Qwen3.6-27B-BF16.gguf";
     std.Io.Dir.cwd().access(io, path, .{}) catch return error.SkipZigTest;
-    const be = Backend.init(gpa) catch return error.SkipZigTest;
+    const be = try test_device.cudaBackend(gpa);
     defer be.deinit();
 
     var g = try @import("tp_core").gguf.Gguf.open(gpa, io, path);

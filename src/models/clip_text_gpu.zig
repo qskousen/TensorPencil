@@ -7,6 +7,7 @@
 //! under `--encoder-f16`, so the default tracks the CPU forward the fixtures pin.
 
 const std = @import("std");
+const test_device = @import("tp_gpu").test_device;
 const tp_core = @import("tp_core");
 const gpu = @import("tp_gpu").context;
 const Held = @import("tp_gpu").Held;
@@ -190,11 +191,6 @@ const Dev = struct {
 
 const testing = std.testing;
 
-fn gpuCtx(gpa: std.mem.Allocator, io: std.Io) !*gpu.Context {
-    std.Io.Dir.cwd().access(io, "testdata/gpu-tests", .{}) catch return error.SkipZigTest;
-    return gpu.Context.init(gpa, std.testing.io) catch error.SkipZigTest;
-}
-
 fn relL2(want: []const f32, got: []const f32) f64 {
     var num: f64 = 0;
     var den: f64 = 0;
@@ -214,7 +210,7 @@ test "gpu gelu_quick and gelu_erf match ops.act, and are not each other" {
     // the two entry points are ever wired to the same kernel.
     const gpa = testing.allocator;
     const io = testing.io;
-    const ctx = try gpuCtx(gpa, io);
+    const ctx = try test_device.vulkanContext(gpa, io);
     defer ctx.deinit();
 
     const n = 4096;
@@ -257,7 +253,7 @@ test "gpu gelu_quick and gelu_erf match ops.act, and are not each other" {
 test "gpu attn_causal_batched matches causal CPU attention per chunk" {
     const gpa = testing.allocator;
     const io = testing.io;
-    const ctx = try gpuCtx(gpa, io);
+    const ctx = try test_device.vulkanContext(gpa, io);
     defer ctx.deinit();
 
     // Two chunks of the real 77-token window at CLIP-L's geometry, which is also what
@@ -343,7 +339,7 @@ test "gpu clip tower matches the CPU forward on a weighted two-chunk prompt" {
     // milliseconds while exercising the same kernels a real tower does.
     const gpa = testing.allocator;
     const io = testing.io;
-    const ctx = try gpuCtx(gpa, io);
+    const ctx = try test_device.vulkanContext(gpa, io);
     defer ctx.deinit();
 
     for ([_]clip_text.Config.Act{ .quick_gelu, .gelu_erf }) |act| {

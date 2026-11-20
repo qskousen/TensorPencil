@@ -8,6 +8,7 @@
 //! tested against `DiT.forward` (gated on testdata/gpu-tests).
 
 const std = @import("std");
+const test_device = @import("tp_gpu").test_device;
 const dit = @import("dit.zig");
 const dit_dev = @import("dit_dev.zig");
 const lin = @import("lin.zig");
@@ -879,12 +880,11 @@ test "gpu-resident forward matches comfyui fixture" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     const safetensors = @import("tp_core").safetensors;
-    std.Io.Dir.cwd().access(io, "testdata/gpu-tests", .{}) catch return error.SkipZigTest;
     const dit_path = "models/diffusion_model/krea2CenterSemiraw_v10Fp8.safetensors";
     std.Io.Dir.cwd().access(io, dit_path, .{}) catch return error.SkipZigTest;
     std.Io.Dir.cwd().access(io, "testdata/dit_out.bin", .{}) catch return error.SkipZigTest;
 
-    var ctx = gpu.Context.init(gpa, std.testing.io) catch return error.SkipZigTest;
+    var ctx = try test_device.vulkanContext(gpa, std.testing.io);
     defer ctx.deinit();
 
     const readF32 = struct {
@@ -984,10 +984,8 @@ test "gpu-resident forward matches comfyui fixture" {
 // render is the only other thing that can tell them apart.
 test "the Vulkan W4A8 decode matches ops.w4a8.decode, including the row padding" {
     const gpa = std.testing.allocator;
-    const io = std.testing.io;
     const w4a8 = ops.w4a8;
-    std.Io.Dir.cwd().access(io, "testdata/gpu-tests", .{}) catch return error.SkipZigTest;
-    var ctx = gpu.Context.init(gpa, std.testing.io) catch return error.SkipZigTest;
+    var ctx = try test_device.vulkanContext(gpa, std.testing.io);
     defer ctx.deinit();
     if (!ctx.hasW4A8Decode()) return error.SkipZigTest;
 
@@ -1062,10 +1060,8 @@ test "the Vulkan W4A8 decode matches ops.w4a8.decode, including the row padding"
 // between weights of different shapes.
 test "the Vulkan NVFP4 decode matches ops.nvfp4.decode, including both paddings" {
     const gpa = std.testing.allocator;
-    const io = std.testing.io;
     const nvfp4 = ops.nvfp4;
-    std.Io.Dir.cwd().access(io, "testdata/gpu-tests", .{}) catch return error.SkipZigTest;
-    var ctx = gpu.Context.init(gpa, std.testing.io) catch return error.SkipZigTest;
+    var ctx = try test_device.vulkanContext(gpa, std.testing.io);
     defer ctx.deinit();
     if (!ctx.hasNvfp4Decode()) return error.SkipZigTest;
 

@@ -9,6 +9,7 @@
 //! prefill alike, so a re-prefill reproduces the incremental state exactly.
 
 const std = @import("std");
+const test_device = @import("tp_gpu").test_device;
 const qwen3 = @import("qwen3.zig");
 const qwen35 = @import("qwen35.zig");
 const qwen35_dev = @import("qwen35_dev.zig");
@@ -1075,11 +1076,10 @@ const Fixture = struct {
     lm: qwen35.Model,
 
     fn open(gpa: std.mem.Allocator, io: std.Io) !*Fixture {
-        std.Io.Dir.cwd().access(io, "testdata/gpu-tests", .{}) catch return error.SkipZigTest;
         std.Io.Dir.cwd().access(io, test_path, .{}) catch return error.SkipZigTest;
         const f = try gpa.create(Fixture);
         errdefer gpa.destroy(f);
-        f.ctx = gpu.Context.init(gpa, io) catch return error.SkipZigTest;
+        f.ctx = try test_device.vulkanContext(gpa, io);
         errdefer f.ctx.deinit();
         f.g = try @TypeOf(f.g).open(gpa, io, test_path);
         errdefer f.g.deinit();
@@ -1485,7 +1485,10 @@ test "vulkan qwen35 image prefill places rows on the M-RoPE grid" {
     try m.step(io, prompt[5..6], want);
     try std.testing.expect(relL2(want, got) > 1e-3);
 
-    const be = cuda.Backend.init(gpa) catch return;
+    const be = test_device.cudaBackend(gpa) catch |e| {
+        if (e == error.SkipZigTest) return; // no CUDA device: the Vulkan half stands alone
+        return e;
+    };
     defer be.deinit();
     var c = try qwen35_cuda.CudaLM.init(gpa, be, &f.lm, .{ .initial = 64, .max = 64 });
     defer c.deinit();

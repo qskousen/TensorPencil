@@ -17,6 +17,9 @@ pub const cuda = @import("gpu/cuda.zig");
 
 pub const Held = @import("gpu/held.zig").Held;
 
+/// How a test gets a device: skips only where the machine has none.
+pub const test_device = @import("gpu/test_device.zig");
+
 // A file's tests run only if something here references it: one reached only through
 // a call from another test drops out whenever `-Dtest-filter` skips that caller.
 test {
@@ -32,4 +35,5 @@ test {
     _ = @import("gpu/host_stamp.zig");
     _ = @import("gpu/host_keyed.zig");
     _ = cuda;
+    _ = test_device;
 }
