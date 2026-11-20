@@ -527,10 +527,20 @@
   was open (one mark per encoder lifetime; freeing per forward cost 5-17% on Vulkan). Before a
   backend hosts a CUDA-graph-capturing model beside an embed encoder, give it per-owner
   scratch accounting, or that close frees scratch the graph reads
-- CUDA's other host-pointer-keyed side maps (`weight_aliases`; `bq_scales` until now) were
-  missed by the range eviction: audit every map in `cuda/backend.zig` and `context.zig` keyed
-  by a host address for range eviction, and consider one keyed-cache abstraction so a new one
-  cannot skip it
+- CUDA `evictUnpinned` / `trimUnpinned` / the LRU drop only the base weight: the `bias16`,
+  `bq_scales` and converted copies at that address stay on the device (stamp-checked and
+  valid while the host bytes live, but the VRAM is not given back). Decide whether
+  `evictUnpinned` (the text encoder drop) takes them too
+- CUDA group views (`weight_aliases`) go invalid when their owner is LRU-evicted, and each
+  member then uploads as its own buffer. LLMs pin everything so it does not bite today, but a
+  streamed group loses its single allocation
+- CUDA range eviction frees a weight whose prefetch DMA is queued but not yet issued
+  (`releaseWeight` / `evictWeightKey`); `evictOneWeight` skips such weights, the range path
+  does not
+- an `-Dintegration` run once had 36 of 37 `tp_gpu` CUDA tests skip on `cuCtxCreate`
+  LAUNCH_FAILED (a sticky fault from earlier in that process) after the root binary peaked at
+  the 20G cgroup cap; it did not reproduce. A device test that skips on a failed init reads
+  green: make a lost context a failure under `-Dintegration`, or have the gate count init skips
 - the Vulkan fp8 LUT path (`opMatmulFp8Wide`, devices that flush f16 subnormals) has no held
   check that reaches it on the 3090: run lin-vk-test with `force_fp8_wide`, or on the Arc/AMD
   boxes

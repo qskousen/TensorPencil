@@ -254,6 +254,10 @@ pub const VulkanLM = struct {
     }
 
     pub fn deinit(self: *VulkanLM) void {
+        for (self.lm.layers) |layer| {
+            var gs: [4][]const u8 = undefined;
+            for (layerGroups(layer, &gs)) |g| self.be.evictWeightRange(g);
+        }
         self.kv.deinit(self.gpa, self.be);
         self.be.tensorDestroy(&self.freqs_d);
         self.bufs.deinit(self.be);
@@ -1314,6 +1318,14 @@ test "vulkan k2 moves an expert layer to the host and back" {
     const l = residentMoeLayer(&m) orelse return error.SkipZigTest;
     try m.step(io, prompt[0 .. prompt.len - 1], bufs[0]);
     try m.step(io, prompt[prompt.len - 1 ..], bufs[1]);
+    // The per-expert linears bind each expert as a view of its group, before the round
+    // trip and after it, with no upload of its own.
+    defer VulkanLM.device_route_off = false;
+    VulkanLM.device_route_off = true;
+    try m.resetCache();
+    try m.step(io, prompt[0 .. prompt.len - 1], bufs[2]);
+    VulkanLM.device_route_off = false;
+    const cached = f.ctx.weights.map.count();
 
     try m.migrateLayer(l);
     try m.resetCache();
@@ -1331,6 +1343,11 @@ test "vulkan k2 moves an expert layer to the host and back" {
     try m.step(io, prompt[prompt.len - 1 ..], bufs[5]);
     try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(bufs[0]), std.mem.sliceAsBytes(bufs[4]));
     try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(bufs[1]), std.mem.sliceAsBytes(bufs[5]));
+    VulkanLM.device_route_off = true;
+    try m.resetCache();
+    try m.step(io, prompt[0 .. prompt.len - 1], bufs[2]);
+    VulkanLM.device_route_off = false;
+    try std.testing.expectEqual(cached, f.ctx.weights.map.count());
 
     const exact_prev = ops.matmul.exact_activations;
     defer ops.matmul.exact_activations = exact_prev;

@@ -19,6 +19,7 @@ pub const vk = @import("vk.zig");
 const spv = @import("spv.zig");
 const hazard = @import("hazard.zig");
 const host_stamp = @import("host_stamp.zig");
+const host_keyed = @import("host_keyed.zig");
 pub const coopmat = @import("coopmat.zig");
 
 /// Output rows the int8 cooperative GEMM stores per tile; a weight's rows must be a
@@ -1656,6 +1657,17 @@ const WeightEntry = struct {
 
 /// A `smallBuffer` upload and the host bytes it came from.
 const SmallEntry = struct { db: DeviceBuffer, stamp: host_stamp.Stamp = .{} };
+
+const WeightCache = host_keyed.HostKeyed(Context, Context.WeightKey, WeightEntry, .{ .addr = Context.WeightKey.addr, .release = Context.releaseWeight });
+const SmallCache = host_keyed.HostKeyed(Context, usize, SmallEntry, .{ .addr = plainAddr, .release = releaseSmall });
+
+fn plainAddr(key: usize) usize {
+    return key;
+}
+
+fn releaseSmall(ctx: *Context, _: usize, e: *SmallEntry) void {
+    ctx.freeDeviceBuffer(e.db);
+}
 const ConstEntry = struct { key: usize, db: DeviceBuffer };
 
 /// One storage binding of a recorded descriptor set.
@@ -1998,7 +2010,7 @@ pub const Context = struct {
     /// Per-step penalty-entry wire for opPenalize (id + subtract f32 pairs).
     pen_wire: DeviceBuffer = .{ .buf = .null_handle, .mem = .null_handle, .size = 0 },
     /// Small cached device uploads (biases, norm weights), keyed by host ptr.
-    small_bufs: std.AutoHashMapUnmanaged(usize, SmallEntry) = .empty,
+    small_bufs: SmallCache = .{},
     /// `constBuffer`'s uploads, in upload order, so a mark is a count.
     consts: std.ArrayList(ConstEntry) = .empty,
     /// The bias `verifyGemms` hands its GEMMs: a field, not a static, since the weight
@@ -2006,7 +2018,7 @@ pub const Context = struct {
     check_bias: [gemm_check.rows]f32 = @splat(0),
     /// Device-local transposed weight buffers, keyed by host weight pointer,
     /// LRU-evicted when the device memory budget runs out.
-    weights: std.AutoHashMapUnmanaged(WeightKey, WeightEntry) = .empty,
+    weights: WeightCache = .{},
     /// Bytes the weight and `smallBuffer` caches have uploaded so far, re-uploads included.
     weight_upload_bytes: u64 = 0,
     /// Contiguous weight groups (a MoE layer's experts, one GGUF tensor), sorted by
@@ -3143,19 +3155,8 @@ pub const Context = struct {
             self.gpa.destroy(pf);
             prof = null;
         }
-        var it = self.weights.valueIterator();
-        while (it.next()) |wb| {
-            self.freeDeviceBuffer(wb.db);
-        }
-        self.weights.deinit(self.gpa);
+        inline for (host_keyed_fields) |f| @field(self, f).deinit(self, self.gpa);
         self.weight_groups.deinit(self.gpa);
-        {
-            var sit = self.small_bufs.valueIterator();
-            while (sit.next()) |sb| {
-                self.freeDeviceBuffer(sb.db);
-            }
-            self.small_bufs.deinit(self.gpa);
-        }
         for (self.consts.items) |c| self.freeDeviceBuffer(c.db);
         self.consts.deinit(self.gpa);
         inline for (scratch_fields) |f| {
@@ -3562,7 +3563,7 @@ pub const Context = struct {
         if (self.weight_tag) |t| self.retag(&db, t);
         self.noise_id_next +%= 1;
         self.weight_upload_bytes += db.size;
-        try self.weights.put(self.gpa, key, .{ .db = db, .last_use = self.use_counter, .pinned = self.pinNew(pin_bytes), .noise_id = self.noise_id_next, .stamp = host_stamp.take(key.bytes()) });
+        try self.weights.put(self.gpa, key, key.bytes(), .{ .db = db, .last_use = self.use_counter, .pinned = self.pinNew(pin_bytes), .noise_id = self.noise_id_next });
     }
 
     /// `ensureDeviceBuffer` for a dequant staging buffer, attributed as one on an LLM.
@@ -3645,13 +3646,20 @@ pub const Context = struct {
         fn bytes(k: WeightKey) []const u8 {
             return @as([*]const u8, @ptrFromInt(k.ptr))[0..k.len];
         }
+
+        fn addr(k: WeightKey) usize {
+            return k.ptr;
+        }
     };
 
     /// The cached entry under `key`, its host bytes checked against the upload.
     fn hitWeight(self: *Context, key: WeightKey) ?*WeightEntry {
-        const e = self.weights.getPtr(key) orelse return null;
-        host_stamp.check(e.stamp, key.bytes(), "vulkan weight cache");
-        return e;
+        return self.weights.get(key, key.bytes(), "vulkan weight cache");
+    }
+
+    fn releaseWeight(self: *Context, _: WeightKey, e: *WeightEntry) void {
+        if (e.pinned) self.pinned_bytes -|= e.db.size;
+        self.freeDeviceBuffer(e.db);
     }
 
     const WeightGroup = struct { ptr: usize, len: usize };
@@ -4085,19 +4093,15 @@ pub const Context = struct {
 
     /// Small cached device upload (biases, norm weights, modulation vectors
     /// that are stable per model), keyed by host pointer. The bytes must live, unchanged,
-    /// until the cache drops them: an owner that frees them calls `evictSmallRange` (or
-    /// `evictWeightRange`) first.
+    /// until the cache drops them: an owner that frees them calls `evictWeightRange` first.
     pub fn smallBuffer(self: *Context, bytes: []const u8) Error!vk.Buffer {
         const key = @intFromPtr(bytes.ptr);
-        if (self.small_bufs.get(key)) |e| {
-            if (e.db.size >= bytes.len) {
-                host_stamp.check(e.stamp, bytes, "vulkan smallBuffer");
-                return e.db.buf;
-            }
+        if (self.small_bufs.get(key, bytes, "vulkan smallBuffer")) |e| {
+            if (e.db.size >= bytes.len) return e.db.buf;
             // The same pointer cached first at a shorter length (a row range of a
             // scale vector): re-upload at this one rather than serve a short buffer.
             self.idleForFree();
-            self.freeDeviceBuffer(self.small_bufs.fetchRemove(key).?.value.db);
+            _ = self.small_bufs.remove(self, key);
         }
         const db = try self.tensorCreate(std.mem.alignForward(u64, bytes.len, 4));
         errdefer {
@@ -4105,7 +4109,7 @@ pub const Context = struct {
             self.tensorDestroy(&mut);
         }
         try self.tensorUpload(db, bytes);
-        try self.small_bufs.put(self.gpa, key, .{ .db = db, .stamp = host_stamp.take(bytes) });
+        try self.small_bufs.put(self.gpa, key, bytes, .{ .db = db });
         self.weight_upload_bytes += db.size;
         return db.buf;
     }
@@ -7401,46 +7405,49 @@ pub const Context = struct {
         return count;
     }
 
-    /// Drop every cached weight and `smallBuffer` vector.
+    /// The map and list fields keyed by a host address, which every eviction below walks,
+    /// and those that are not: `consts` keys on static data, never freed, and
+    /// `weight_groups`, a sorted list of registrations rather than a cache, is dropped by
+    /// hand in `evictWeightRange`.
+    const host_keyed_fields = host_keyed.fieldsOf(Context, &.{ "set_slot", "i8_prep", "consts", "weight_groups" });
+
+    /// Drop every cached weight and `smallBuffer` vector. The weight groups stay
+    /// registered: their bytes are still the model's.
     pub fn evictWeights(self: *Context) void {
         self.idleForFree();
-        var it = self.weights.valueIterator();
-        while (it.next()) |wb| {
-            self.freeDeviceBuffer(wb.db);
-        }
-        self.weights.clearRetainingCapacity();
+        inline for (host_keyed_fields) |f| @field(self, f).evictAll(self);
         self.pinned_bytes = 0;
-        var sit = self.small_bufs.valueIterator();
-        while (sit.next()) |sb| {
-            self.freeDeviceBuffer(sb.db);
-        }
-        self.small_bufs.clearRetainingCapacity();
     }
 
-    /// Free the device copy of every weight and `smallBuffer` vector uploaded from
-    /// anywhere inside `bytes`, in every layout. A LoRA's B factor is uploaded by row ranges, each keyed on its
-    /// inner pointer, so evicting `bytes.ptr` alone would leave those to be served to
-    /// whatever the allocator next hands the address to.
+    /// `evictWeightBytes`, and forget the weight groups overlapping `bytes`: the caller is
+    /// about to free them, and a group left registered there would bind a later weight
+    /// as a view of an upload of the freed group's whole span.
     pub fn evictWeightRange(self: *Context, bytes: []const u8) void {
         const lo = @intFromPtr(bytes.ptr);
         const hi = lo + bytes.len;
-        var waited = false;
-        // Re-scanned per removal: removing during iteration is not allowed, and a
-        // range holds a handful of entries.
-        while (true) {
-            var it = self.weights.keyIterator();
-            const key = while (it.next()) |k| {
-                if (k.ptr >= lo and k.ptr < hi) break k.*;
-            } else break;
-            if (!waited) {
-                self.idleForFree();
-                waited = true;
-            }
-            const e = self.weights.fetchRemove(key).?;
-            if (e.value.pinned) self.pinned_bytes -|= e.value.db.size;
-            self.freeDeviceBuffer(e.value.db);
+        var i: usize = 0;
+        while (i < self.weight_groups.items.len) {
+            const g = self.weight_groups.items[i];
+            if (g.ptr < hi and lo < g.ptr + g.len) _ = self.weight_groups.orderedRemove(i) else i += 1;
         }
-        self.evictSmallRange(bytes);
+        self.evictWeightBytes(bytes);
+    }
+
+    /// Free the device copy of every weight and `smallBuffer` vector uploaded from
+    /// anywhere inside `bytes`, in every layout. A weight group there stays registered,
+    /// for an offloaded layer that comes back. A LoRA's B factor is uploaded by row
+    /// ranges, each keyed on its inner pointer, so evicting `bytes.ptr` alone would leave
+    /// those to be served to whatever the allocator next hands the address to.
+    pub fn evictWeightBytes(self: *Context, bytes: []const u8) void {
+        const lo = @intFromPtr(bytes.ptr);
+        const hi = lo + bytes.len;
+        const any = blk: {
+            inline for (host_keyed_fields) |f| if (@field(self, f).anyIn(lo, hi)) break :blk true;
+            break :blk false;
+        };
+        if (!any) return;
+        self.idleForFree();
+        inline for (host_keyed_fields) |f| @field(self, f).evictRange(self, lo, hi);
     }
 
     /// Submit a recorded batch and wait for the device, so a buffer it reads can be freed.
@@ -7522,25 +7529,6 @@ pub const Context = struct {
         }
     }
 
-    /// Free the device copy `smallBuffer` holds of any vector inside `bytes`: one keyed
-    /// on a freed host address serves its stale contents to whatever lands there next.
-    pub fn evictSmallRange(self: *Context, bytes: []const u8) void {
-        const lo = @intFromPtr(bytes.ptr);
-        const hi = lo + bytes.len;
-        var waited = false;
-        while (true) {
-            var it = self.small_bufs.keyIterator();
-            const key = while (it.next()) |k| {
-                if (k.* >= lo and k.* < hi) break k.*;
-            } else return;
-            if (!waited) {
-                self.idleForFree();
-                waited = true;
-            }
-            self.freeDeviceBuffer(self.small_bufs.fetchRemove(key).?.value.db);
-        }
-    }
-
     /// Evict cached weights LRU-first, INCLUDING pinned ones (under VAE-decode
     /// memory pressure the resident DiT pin must yield), until at least `want`
     /// bytes are freed or nothing more is evictable; return the bytes freed.
@@ -7553,7 +7541,7 @@ pub const Context = struct {
         while (freed < want) {
             var lru_key: WeightKey = undefined;
             var lru_use: u64 = std.math.maxInt(u64);
-            var it = self.weights.iterator();
+            var it = self.weights.map.iterator();
             while (it.next()) |e| {
                 if (e.value_ptr.last_use < lru_use) {
                     lru_use = e.value_ptr.last_use;
@@ -7561,7 +7549,7 @@ pub const Context = struct {
                 }
             }
             if (lru_use == std.math.maxInt(u64)) break; // cache empty
-            const e = self.weights.fetchRemove(lru_key).?;
+            const e = self.weights.map.fetchRemove(lru_key).?;
             if (e.value.pinned) self.pinned_bytes -|= e.value.db.size;
             freed += e.value.db.size;
             self.freeDeviceBuffer(e.value.db);
@@ -7602,7 +7590,7 @@ pub const Context = struct {
     /// Bytes held by unpinned cached weights, which free themselves under pressure.
     pub fn evictableWeightBytes(self: *const Context) u64 {
         var n: u64 = 0;
-        var it = self.weights.valueIterator();
+        var it = self.weights.map.valueIterator();
         while (it.next()) |w| if (!w.pinned) {
             n += w.db.size;
         };
@@ -7665,13 +7653,8 @@ pub const Context = struct {
     /// forward's decode and prefill see one perturbed model.
     fn noiseKey(self: *const Context, w_bytes: []const u8) u32 {
         if (!self.weight_noise.on()) return 0;
-        const e = self.weights.get(weightKey(w_bytes, .raw)) orelse return 0;
+        const e = self.weights.map.get(weightKey(w_bytes, .raw)) orelse return 0;
         return self.weight_noise.key(e.noise_id);
-    }
-
-    /// Free every device copy of the weight `bytes` (the CUDA backend's name).
-    pub fn evictWeightBytes(self: *Context, bytes: []const u8) void {
-        self.evictWeightRange(bytes);
     }
 
     /// How many more bytes we may allocate before hitting the device
@@ -7762,7 +7745,7 @@ pub const Context = struct {
     fn evictOneWeight(self: *Context) bool {
         var lru_key: WeightKey = undefined;
         var lru_use: u64 = std.math.maxInt(u64);
-        var it = self.weights.iterator();
+        var it = self.weights.map.iterator();
         while (it.next()) |e| {
             if (e.value_ptr.pinned) continue; // pinned prefix never streams
             if (e.value_ptr.last_use < lru_use) {
@@ -7773,7 +7756,7 @@ pub const Context = struct {
         if (lru_use == std.math.maxInt(u64)) return false;
         if (self.batching) self.flushBatch() catch return false;
         _ = self.d.DeviceWaitIdle(self.device);
-        const e = self.weights.fetchRemove(lru_key).?;
+        const e = self.weights.map.fetchRemove(lru_key).?;
         self.freeDeviceBuffer(e.value.db);
         return true;
     }
@@ -8274,17 +8257,65 @@ test "a weight inside a registered group binds as a view, bit-identical to its o
     var y = try ctx.tensorCreate(2 * rows * 4);
     defer ctx.tensorDestroy(&y);
     try ctx.registerWeightGroup(group);
-    const before = ctx.weights.count();
+    const before = ctx.weights.map.count();
     try ctx.opGemvQuantDual(dt, y, 0, x, group[2 * per ..][0..per], 1.0, rows, cols);
     try ctx.opGemvQuantDual(dt, y, 0, x, group[3 * per ..][0..per], 1.0, rows, cols);
     // Two experts, one upload: the group's.
-    try std.testing.expectEqual(before + 1, ctx.weights.count());
+    try std.testing.expectEqual(before + 1, ctx.weights.map.count());
     try ctx.opGemvQuantDual(dt, y, 0, x, group[2 * per ..][0..per], 1.0, rows, cols);
     try ctx.opGemvQuantDual(dt, y, rows, x, alone, 1.0, rows, cols);
     const got = try gpa.alloc(f32, 2 * rows);
     defer gpa.free(got);
     try ctx.tensorDownload(y, std.mem.sliceAsBytes(got));
     try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(got[rows..]), std.mem.sliceAsBytes(got[0..rows]));
+}
+
+test "evicting a weight group's bytes keeps the group, and evicting its range forgets it" {
+    const gpa = std.testing.allocator;
+    std.Io.Dir.cwd().access(std.testing.io, "testdata/gpu-tests", .{}) catch return error.SkipZigTest;
+    var ctx = Context.init(gpa, std.testing.io) catch return error.SkipZigTest;
+    defer ctx.deinit();
+    const dt: tp_core.dtype.DType = .q4_0;
+    const rows = 256;
+    const cols = 1024;
+    const per = dt.storageBytes(rows * cols);
+    const group = try gpa.alignedAlloc(u8, .of(u64), per * 4);
+    defer gpa.free(group);
+    var prng = std.Random.DefaultPrng.init(5);
+    prng.random().bytes(group);
+    var off: usize = 0;
+    while (off < group.len) : (off += dt.blockBytes()) std.mem.writeInt(u16, group[off..][0..2], 0x2A66, .little);
+    var x = try ctx.tensorCreate(cols * 4);
+    defer ctx.tensorDestroy(&x);
+    const xs = try gpa.alloc(f32, cols);
+    defer gpa.free(xs);
+    @memset(xs, 1);
+    try ctx.tensorUpload(x, std.mem.sliceAsBytes(xs));
+    var y = try ctx.tensorCreate(rows * 4);
+    defer ctx.tensorDestroy(&y);
+    try ctx.registerWeightGroup(group);
+    const Check = struct {
+        fn cachedLen(c: *Context, want: usize) !void {
+            try std.testing.expectEqual(1, c.weights.map.count());
+            var it = c.weights.map.keyIterator();
+            const k = it.next().?;
+            errdefer std.debug.print("cached {d} bytes, want {d}\n", .{ k.len, want });
+            try std.testing.expectEqual(want, k.len);
+        }
+    };
+    try ctx.opGemvQuantDual(dt, y, 0, x, group[per..][0..per], 1.0, rows, cols);
+    try Check.cachedLen(ctx, group.len);
+    // An offloaded layer's group comes back as a group.
+    ctx.evictWeightBytes(group);
+    try std.testing.expectEqual(0, ctx.weights.map.count());
+    try ctx.opGemvQuantDual(dt, y, 0, x, group[per..][0..per], 1.0, rows, cols);
+    try Check.cachedLen(ctx, group.len);
+    // A freed span handed out again holds weights of their own, not views of an upload
+    // of the old group's whole span.
+    ctx.evictWeightRange(group);
+    try std.testing.expectEqual(0, ctx.weights.map.count());
+    try ctx.opGemvQuantDual(dt, y, 0, x, group[per..][0..per], 1.0, rows, cols);
+    try Check.cachedLen(ctx, per);
 }
 
 test "every kernel module, patched as at load, has well-typed access chains, divisions, stores and buffer structs" {

@@ -394,7 +394,7 @@ pub fn generate(
         if (comptime @hasField(MH, "be")) {
             const be = model.be;
             std.debug.print("[entry] be pinned={d} evictable={d} weights={d} dev_used={d} remaining={d}\n", .{
-                be.pinnedWeightBytes(), be.evictableWeightBytes(), be.weights.count(), be.deviceUsed(), model.remaining(),
+                be.pinnedWeightBytes(), be.evictableWeightBytes(), be.weights.map.count(), be.deviceUsed(), model.remaining(),
             });
             if (comptime @hasField(@TypeOf(be.*), "async_uploads")) std.debug.print("[entry] be async_up={}\n", .{be.async_uploads});
         }

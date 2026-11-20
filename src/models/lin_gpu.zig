@@ -457,7 +457,7 @@ pub const Lin = struct {
         for (self.partials) |*b| self.ctx.tensorDestroy(b);
         self.gpa.free(self.partials);
         // `smallBuffer` keys its copy on this address, which the next allocation reuses.
-        self.ctx.evictSmallRange(std.mem.sliceAsBytes(self.zero_bias));
+        self.ctx.evictWeightRange(std.mem.sliceAsBytes(self.zero_bias));
         self.gpa.free(self.zero_bias);
     }
 

@@ -30,5 +30,6 @@ test {
     _ = weight_noise;
     _ = pipe_cache;
     _ = @import("gpu/host_stamp.zig");
+    _ = @import("gpu/host_keyed.zig");
     _ = cuda;
 }

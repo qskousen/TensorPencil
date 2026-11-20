@@ -12,6 +12,7 @@ const std = @import("std");
 const cu = @import("cu.zig");
 const ctxmod = @import("context.zig");
 const host_stamp = @import("../host_stamp.zig");
+const host_keyed = @import("../host_keyed.zig");
 const static_data = @import("tp_core").static_data;
 const kernels = @import("kernels.zig");
 const n_igemm_kinds = @typeInfo(kernels.IgemmKind).@"enum".field_names.len;
@@ -278,6 +279,30 @@ const WeightAlias = struct {
 const Bias16 = struct { db: DeviceBuffer, stamp: host_stamp.Stamp = .{} };
 const ConstEntry = struct { key: usize, db: DeviceBuffer };
 
+const WeightCache = host_keyed.HostKeyed(Backend, usize, WeightEntry, .{ .addr = keyAddr, .release = Backend.releaseWeight });
+/// Views into their owner's buffer: nothing to free.
+const AliasCache = host_keyed.HostKeyed(Backend, usize, WeightAlias, .{ .addr = keyAddr, .release = releaseNothing });
+const Bias16Cache = host_keyed.HostKeyed(Backend, usize, Bias16, .{ .addr = keyAddr, .release = releaseBias16 });
+const BqScaleCache = host_keyed.HostKeyed(Backend, BqScaleKey, BqScale, .{ .addr = BqScaleKey.addr, .release = releaseBqScale });
+
+/// Cache keys are host addresses; the top byte tags a converted copy of the weight
+/// at that address (user-space addresses stay below 2^47 on every OS this targets).
+const key_addr_mask: usize = (1 << 56) - 1;
+
+fn keyAddr(key: usize) usize {
+    return key & key_addr_mask;
+}
+
+fn releaseNothing(_: *Backend, _: usize, _: *WeightAlias) void {}
+
+fn releaseBias16(be: *Backend, _: usize, b: *Bias16) void {
+    be.tensorDestroy(&b.db);
+}
+
+fn releaseBqScale(be: *Backend, _: BqScaleKey, b: *BqScale) void {
+    be.tensorDestroy(&b.db);
+}
+
 /// A queued weight upload for the prefetch thread: memcpy `bytes` (mmap) into a
 /// pinned slot then async-DMA into `db`, recording `ev` (compute waits on it).
 const PrefetchReq = struct { bytes: []const u8, db: DeviceBuffer, ev: cu.CUevent, gen: u64, after: ?cu.CUevent = null };
@@ -296,7 +321,19 @@ const PendingFree = struct { db: DeviceBuffer, ev: cu.CUevent };
 /// Identifies a cached scale row set. The output width belongs in the key because a
 /// 4-bit decode divides the same absmax by 7 where an 8-bit one divides by 127, so
 /// the two are different numbers for the same weight.
-const BqScaleKey = struct { ptr: usize, bits: u8 };
+const BqScaleKey = struct {
+    ptr: usize,
+    bits: u8,
+    rotate: bool,
+
+    fn addr(k: BqScaleKey) usize {
+        return k.ptr;
+    }
+};
+
+/// A weight's row scales and how many rows they cover: a row view sharing the weight's
+/// address computes fewer, which the whole weight must not be served.
+const BqScale = struct { db: DeviceBuffer, rows: usize, stamp: host_stamp.Stamp = .{} };
 
 /// Live weight-noise state; see `weight_noise.zig`.
 pub const WeightNoise = @import("../weight_noise.zig").WeightNoise;
@@ -353,10 +390,11 @@ pub const Backend = struct {
     // weight cache: host pointer -> uploaded device buffer (LRU-stamped for
     // streaming: under memory pressure the least-recently-used weights are
     // evicted and re-uploaded on next use, see reserveForWeights/evictOneWeight).
-    weights: std.AutoHashMapUnmanaged(usize, WeightEntry) = .empty,
+    weights: WeightCache = .{},
     /// `constBuffer`'s uploads, in upload order, so a mark is a count.
     consts: std.ArrayList(ConstEntry) = .empty,
-    weight_aliases: std.AutoHashMapUnmanaged(usize, WeightAlias) = .empty,
+    /// `warmWeightGroup`'s members after the first, each a view of the group's buffer.
+    weight_aliases: AliasCache = .{},
     use_counter: u64 = 0,
     /// Device addresses of cached weights a caller holds across launches (`hold`).
     held: [4]cu.CUdeviceptr = undefined,
@@ -586,7 +624,7 @@ pub const Backend = struct {
     conv_plans: std.AutoHashMapUnmanaged(ConvKey, cudnn.ConvPlan) = .empty,
     // f16 copies of per-channel biases, for the f16-D GEMM epilogue. Keyed by host
     // pointer like the weight cache.
-    bias16: std.AutoHashMapUnmanaged(usize, Bias16) = .empty,
+    bias16: Bias16Cache = .{},
     // fused int8-GEMM+dequant plans (cuDNN op graph), keyed by packed (m,n,k,d_f16).
     // When `use_fused_i8`, opI8GemmLibs uses these instead of cuBLASLt+irescale,
     // the s32 accumulator never round-trips to DRAM.
@@ -653,10 +691,9 @@ pub const Backend = struct {
     // `bq_prep_mods` computes a whole row's scale, `bq_dec_mods` decodes a chunk with it.
     bq_prep_mods: std.AutoHashMapUnmanaged(usize, cu.CUfunction) = .empty,
     bq_dec_mods: std.AutoHashMapUnmanaged(usize, cu.CUfunction) = .empty,
-    /// Per-weight row scales, keyed by the weight's host pointer and bit width. A weight's scale is a
-    /// property of the weight, so it is computed on first use and kept; only an
-    /// activation's has to be recomputed every call. Evicted with the weight's range.
-    bq_scales: std.AutoHashMapUnmanaged(BqScaleKey, DeviceBuffer) = .empty,
+    /// Per-weight row scales, computed on first use and kept: a weight's scale is a
+    /// property of the weight, and only an activation's changes per call.
+    bq_scales: BqScaleCache = .{},
     bq_mods_owned: std.ArrayList(ctxmod.Module) = .empty,
     // int4 (W4A4) variants: prep quantizes to s4 and the GEMM is m16n8k64.s4.
     i4_prep_mods: std.AutoHashMapUnmanaged(usize, cu.CUfunction) = .empty,
@@ -879,9 +916,6 @@ pub const Backend = struct {
             );
         }
         if (self.libs) |*L| {
-            var bit = self.bias16.valueIterator();
-            while (bit.next()) |b| self.tensorDestroy(&b.db);
-            self.bias16.deinit(self.gpa);
             var cit = self.conv_plans.valueIterator();
             while (cit.next()) |p| p.deinit(&L.dnn);
             self.conv_plans.deinit(self.gpa);
@@ -917,25 +951,13 @@ pub const Backend = struct {
         self.free_pending.deinit(self.gpa);
         self.drainPool();
         self.weight_pool.deinit(self.gpa);
-        var it = self.weights.valueIterator();
-        while (it.next()) |e| {
-            if (e.upload_ev) |ev| self.ctx.eventDestroy(ev);
-            var db = e.db;
-            self.tensorDestroy(&db);
-        }
-        self.weights.deinit(self.gpa);
-        self.weight_aliases.deinit(self.gpa);
+        inline for (host_keyed_fields) |f| @field(self, f).deinit(self, self.gpa);
         self.prep_mods.deinit(self.gpa);
         self.conv_pipe_fns.deinit(self.gpa);
         for (self.prep_owned.items) |m| m.unload(self.ctx);
         self.prep_owned.deinit(self.gpa);
         self.bq_prep_mods.deinit(self.gpa);
         self.bq_dec_mods.deinit(self.gpa);
-        {
-            var sit = self.bq_scales.valueIterator();
-            while (sit.next()) |bfr| self.tensorDestroy(bfr);
-            self.bq_scales.deinit(self.gpa);
-        }
         for (self.bq_mods_owned.items) |m| m.unload(self.ctx);
         self.bq_mods_owned.deinit(self.gpa);
         self.i4_prep_mods.deinit(self.gpa);
@@ -1068,7 +1090,7 @@ pub const Backend = struct {
         const key = @intFromPtr(bytes.ptr);
         self.use_counter += 1;
         if (self.aliasWeight(key, bytes)) |_| return;
-        if (self.weights.getPtr(key)) |e| {
+        if (self.weights.map.getPtr(key)) |e| {
             e.last_use = self.use_counter;
             return; // already resident or in flight
         }
@@ -1116,7 +1138,7 @@ pub const Backend = struct {
         self.pf_ring[head % pf_ring_sz] = .{ .bytes = bytes, .db = db, .ev = ev, .gen = gen };
         self.pf_head.store(head + 1, .release); // publish the slot to the thread
         self.pfWakeWorker(); // unpark the prefetch thread if it was blocked on an empty ring
-        self.weights.put(self.gpa, key, .{ .db = db, .last_use = self.use_counter, .pinned = pin, .scoped = self.weight_scope, .noise_id = self.nextNoiseId(), .awaiting_use = true, .upload_ev = ev, .pf_gen = gen, .stamp = host_stamp.take(bytes) }) catch {};
+        self.weights.put(self.gpa, key, bytes, .{ .db = db, .last_use = self.use_counter, .pinned = pin, .scoped = self.weight_scope, .noise_id = self.nextNoiseId(), .awaiting_use = true, .upload_ev = ev, .pf_gen = gen }) catch {};
     }
 
     // ---- buffers ------------------------------------------------------------
@@ -1181,7 +1203,7 @@ pub const Backend = struct {
             self.pinned_bytes >> 20,                 self.streamed_bytes >> 20,           self.pending_free_bytes >> 20,
             self.ctx.freeMiB(),                      self.memTagUsed(.te) >> 20,          self.memTagUsed(.dit) >> 20,
             self.memTagUsed(.vae) >> 20,             self.memTagUsed(.latent) >> 20,      self.memTagUsed(.other) >> 20,
-            self.weights.count(),                    es.pin,                              es.awaiting,
+            self.weights.map.count(),                es.pin,                              es.awaiting,
             es.mru,                                  es.pf,                               es.small,
         });
         return error.DeviceOutOfMemory;
@@ -1454,64 +1476,42 @@ pub const Backend = struct {
         return self.ctx.memTagUsed(tag);
     }
 
-    /// Free a specific weight's device copy, the dynamic offload scheduler
-    /// migrates a layer to the host, so its weights won't be read on the device
-    /// again. Refunds the pin claim (LLM weights are always pinned), so a
+    /// Free every device copy of the weight `bytes` (`evictWeightRange`): the dynamic
+    /// offload scheduler migrates a layer to the host, so its weights won't be read on
+    /// the device again. Refunds the pin claim (LLM weights are always pinned), so a
     /// migrated-back layer can pin again. No-op if not resident.
     pub fn evictWeightBytes(self: *Backend, bytes: []const u8) void {
-        self.evictWeightKey(@intFromPtr(bytes.ptr));
+        self.evictWeightRange(bytes);
     }
 
-    /// Free the device copy of every weight uploaded from anywhere inside
-    /// `bytes`. A caller that hands a GEMM a SUB-SLICE of a buffer keys the
-    /// cache on that inner pointer (a fused linear's rows out of one LoRA B
-    /// factor, `lora_cuda.applyRange`), so evicting the buffer's own address
-    /// alone leaves those entries behind to be served to whatever the allocator
-    /// hands the address to next.
+    /// The map fields keyed by a host address, which every eviction below walks, and
+    /// those keyed on something else (a shape, a size, a static PTX text, a device
+    /// buffer). `constBuffer`'s `consts` keys on static data, which is never freed.
+    const host_keyed_fields = host_keyed.fieldsOf(Backend, &.{
+        "consts",        "free_pending", "weight_pool",   "sdpa_plans",   "conv_plans",
+        "mdq_plans",     "i8_routes",    "fa_fns",        "sage_fns",     "prep_mods",
+        "conv_pipe_fns", "prep_owned",   "lt_plans",      "bq_prep_mods", "bq_dec_mods",
+        "bq_mods_owned", "i4_prep_mods", "i4_prep_owned", "elt_fns",      "elt_mods",
+        "dual_fns",
+    });
+
+    /// Free the device copy of every weight, and everything derived from one (a
+    /// converted copy, a 16-bit bias, block-quant row scales, a group view), keyed
+    /// anywhere inside `bytes`. A caller that hands a GEMM a SUB-SLICE of a buffer keys
+    /// the cache on that inner pointer (a fused linear's rows out of one LoRA B factor,
+    /// `lora_cuda.applyRange`), so evicting the buffer's own address alone leaves those
+    /// entries behind to be served to whatever the allocator hands the address to next.
     pub fn evictWeightRange(self: *Backend, bytes: []const u8) void {
         const lo = @intFromPtr(bytes.ptr);
         const hi = lo + bytes.len;
-        // Re-scanned per removal rather than collected: a range holds a couple
-        // of entries, and removing during iteration is not allowed.
-        while (true) {
-            var it = self.weights.keyIterator();
-            const key = while (it.next()) |k| {
-                const a = k.* & key_addr_mask;
-                if (a >= lo and a < hi) break k.*;
-            } else break;
-            self.evictWeightKey(key);
-        }
-        var synced = false;
-        while (true) {
-            var it = self.bq_scales.keyIterator();
-            const key = while (it.next()) |k| {
-                if (k.ptr >= lo and k.ptr < hi) break k.*;
-            } else break;
-            if (!synced) {
-                _ = self.ctx.api.cuStreamSynchronize(self.ctx.stream);
-                synced = true;
-            }
-            var b = self.bq_scales.fetchRemove(key).?.value;
-            self.tensorDestroy(&b);
-        }
-        while (true) {
-            var it = self.bias16.keyIterator();
-            const key = while (it.next()) |k| {
-                const a = k.* & key_addr_mask;
-                if (a >= lo and a < hi) break k.*;
-            } else return;
-            if (!synced) {
-                _ = self.ctx.api.cuStreamSynchronize(self.ctx.stream);
-                synced = true;
-            }
-            var b = self.bias16.fetchRemove(key).?.value;
-            self.tensorDestroy(&b.db);
-        }
+        const any = blk: {
+            inline for (host_keyed_fields) |f| if (@field(self, f).anyIn(lo, hi)) break :blk true;
+            break :blk false;
+        };
+        if (!any) return;
+        _ = self.ctx.api.cuStreamSynchronize(self.ctx.stream);
+        inline for (host_keyed_fields) |f| @field(self, f).evictRange(self, lo, hi);
     }
-
-    /// Cache keys are host addresses; the top byte tags a converted copy of the weight
-    /// at that address (user-space addresses stay below 2^47 on every OS this targets).
-    const key_addr_mask: usize = (1 << 56) - 1;
 
     fn derivedKey(bytes: []const u8, out: Dt) usize {
         return derivedAddrKey(@intFromPtr(bytes.ptr), out);
@@ -1523,15 +1523,17 @@ pub const Backend = struct {
     }
 
     fn evictWeightKey(self: *Backend, key: usize) void {
-        const e = self.weights.fetchRemove(key) orelse return;
-        if (e.value.upload_ev) |ev| {
+        _ = self.weights.remove(self, key);
+    }
+
+    fn releaseWeight(self: *Backend, _: usize, e: *WeightEntry) void {
+        if (e.upload_ev) |ev| {
             self.ctx.computeWaitEvent(ev) catch {};
             self.ctx.eventDestroy(ev);
         }
         _ = self.ctx.api.cuStreamSynchronize(self.ctx.stream);
-        if (e.value.pinned) self.pinned_bytes -|= e.value.db.size else self.streamed_bytes -|= e.value.db.size;
-        var d = e.value.db;
-        self.tensorDestroy(&d);
+        if (e.pinned) self.pinned_bytes -|= e.db.size else self.streamed_bytes -|= e.db.size;
+        self.tensorDestroy(&e.db);
     }
 
     /// `pins` also takes pinned weights, demoting them to streamed: the last thing
@@ -1543,7 +1545,7 @@ pub const Backend = struct {
         // prefetch thread is about to DMA into them.
         const completed = self.pf_completed.load(.acquire);
         var mru_use: u64 = 0;
-        var it0 = self.weights.valueIterator();
+        var it0 = self.weights.map.valueIterator();
         while (it0.next()) |e| {
             if (e.last_use > mru_use) mru_use = e.last_use;
         }
@@ -1554,7 +1556,7 @@ pub const Backend = struct {
         var sk_mru: usize = 0;
         var sk_pf: usize = 0;
         var sk_small: usize = 0;
-        var it = self.weights.iterator();
+        var it = self.weights.map.iterator();
         while (it.next()) |e| {
             if (e.value_ptr.pinned and !take_pins) {
                 sk_pin += 1;
@@ -1590,7 +1592,7 @@ pub const Backend = struct {
             return false; // only the MRU remains
         }
         self.evictions += 1;
-        const e = self.weights.fetchRemove(lru_key).?;
+        const e = self.weights.map.fetchRemove(lru_key).?;
         if (e.value.pinned) {
             // From here on it is accounted like any streamed buffer, and the cap
             // drops with it so the next touch streams instead of re-pinning.
@@ -1646,7 +1648,7 @@ pub const Backend = struct {
         var best_key: usize = undefined;
         var best_gen: u64 = 0;
         var found = false;
-        var it = self.weights.iterator();
+        var it = self.weights.map.iterator();
         while (it.next()) |e| {
             if (e.value_ptr.pinned) continue;
             if (!e.value_ptr.awaiting_use) continue; // only prefetched-not-consumed
@@ -1660,7 +1662,7 @@ pub const Backend = struct {
         }
         if (!found) return false;
         self.evictions += 1; // invalidate any captured graph (matches evictOneWeight)
-        const e = self.weights.fetchRemove(best_key).?;
+        const e = self.weights.map.fetchRemove(best_key).?;
         std.log.info("[vram] out of room: dropped the farthest-out prefetch gen={d} ({d}MB), it re-streams when reached", .{ best_gen, e.value.db.size >> 20 });
         if (e.value.upload_ev) |ev| {
             _ = self.ctx.api.cuEventSynchronize(ev); // the DMA into this buffer must finish before we free it
@@ -1690,14 +1692,14 @@ pub const Backend = struct {
         _ = self.ctx.api.cuStreamSynchronize(self.ctx.xfer_stream);
         self.drainPending(); // realize any already-deferred frees first
         std.log.info("[evict] evictToFree want={d}MB: cache={d} entries pinned={d}MB streamed={d}MB free={d}MB", .{
-            want >> 20, self.weights.count(), self.pinned_bytes >> 20, self.streamed_bytes >> 20, self.ctx.freeMiB(),
+            want >> 20, self.weights.map.count(), self.pinned_bytes >> 20, self.streamed_bytes >> 20, self.ctx.freeMiB(),
         });
         var freed: u64 = 0;
         var n: usize = 0;
         var skipped_protected: usize = 0;
         while (freed < want) {
             var mru_use: u64 = 0;
-            var it0 = self.weights.valueIterator();
+            var it0 = self.weights.map.valueIterator();
             while (it0.next()) |e| {
                 if (e.last_use > mru_use) mru_use = e.last_use;
             }
@@ -1705,7 +1707,7 @@ pub const Backend = struct {
             var lru_key: usize = undefined;
             var lru_use: u64 = std.math.maxInt(u64);
             skipped_protected = 0;
-            var it = self.weights.iterator();
+            var it = self.weights.map.iterator();
             while (it.next()) |e| {
                 if (e.value_ptr.awaiting_use) {
                     skipped_protected += 1;
@@ -1726,7 +1728,7 @@ pub const Backend = struct {
             }
             if (lru_use == std.math.maxInt(u64)) break; // only protected entries left
             self.evictions += 1;
-            const e = self.weights.fetchRemove(lru_key).?;
+            const e = self.weights.map.fetchRemove(lru_key).?;
             if (e.value.upload_ev) |ev| self.ctx.eventDestroy(ev);
             if (e.value.pinned) self.pinned_bytes -|= e.value.db.size else self.streamed_bytes -|= e.value.db.size;
             var db = e.value.db;
@@ -1735,7 +1737,7 @@ pub const Backend = struct {
             self.tensorDestroy(&db);
         }
         std.log.info("[evict] evictToFree freed={d}MB in {d} weights ({d} protected, cache now {d}, free={d}MB)", .{
-            freed >> 20, n, skipped_protected, self.weights.count(), self.ctx.freeMiB(),
+            freed >> 20, n, skipped_protected, self.weights.map.count(), self.ctx.freeMiB(),
         });
         return freed;
     }
@@ -2126,17 +2128,16 @@ pub const Backend = struct {
         const full = first.ptr[0 .. first.len * count];
         const owner = self.cachedWeight(full) catch return;
         const owner_key = @intFromPtr(first.ptr);
-        const owner_noise_id = self.weights.get(owner_key).?.noise_id;
+        const owner_noise_id = self.weights.map.get(owner_key).?.noise_id;
         for (1..count) |i| {
             const key = owner_key + i * first.len;
             var db = owner.viewBytes(i * first.len);
             db.size = first.len;
-            self.weight_aliases.put(self.gpa, key, .{
+            self.weight_aliases.put(self.gpa, key, full[i * first.len ..][0..first.len], .{
                 .db = db,
                 .owner_key = owner_key,
                 .owner_noise_id = owner_noise_id,
                 .noise_id = self.nextNoiseId(),
-                .stamp = host_stamp.take(full[i * first.len ..][0..first.len]),
             }) catch return;
         }
     }
@@ -2209,12 +2210,12 @@ pub const Backend = struct {
         const hi = lo + self.zero_bias_host.len * @sizeOf(f32);
         var n: u64 = 0;
         if (hi == lo) return 0;
-        var it = self.weights.iterator();
+        var it = self.weights.map.iterator();
         while (it.next()) |e| {
             const a = e.key_ptr.* & key_addr_mask;
             if (a >= lo and a < hi) n += e.value_ptr.db.size;
         }
-        var bit = self.bias16.iterator();
+        var bit = self.bias16.map.iterator();
         while (bit.next()) |e| {
             const a = e.key_ptr.* & key_addr_mask;
             if (a >= lo and a < hi) n += e.value_ptr.db.size;
@@ -2269,25 +2270,15 @@ pub const Backend = struct {
         self.weight_scope = false;
         _ = self.ctx.api.cuStreamSynchronize(self.ctx.stream);
         _ = self.ctx.api.cuStreamSynchronize(self.ctx.xfer_stream);
-        var doomed: std.ArrayList(usize) = .empty;
-        defer doomed.deinit(self.gpa);
-        var it = self.weights.iterator();
-        while (it.next()) |e| {
-            if (e.value_ptr.scoped) doomed.append(self.gpa, e.key_ptr.*) catch return;
-        }
-        for (doomed.items) |key| {
-            const e = self.weights.fetchRemove(key).?.value;
-            if (e.upload_ev) |ev| self.ctx.eventDestroy(ev);
-            if (e.pinned) self.pinned_bytes -|= e.db.size else self.streamed_bytes -|= e.db.size;
-            var db = e.db;
-            self.tensorDestroy(&db);
-            // A 16-bit copy of a scoped f32 bias goes with it.
-            inline for (.{ Dt.f16, Dt.bf16 }) |dt| {
-                if (self.bias16.fetchRemove(derivedAddrKey(key & key_addr_mask, dt))) |kv| {
-                    var b = kv.value.db;
-                    self.tensorDestroy(&b);
-                }
-            }
+        // Everything else keyed at a scoped weight's address (its 16-bit bias, its
+        // block-quant scales) goes with it. Re-scanned per address, so no allocation
+        // can leave a scoped entry behind.
+        while (true) {
+            var it = self.weights.map.iterator();
+            const a = while (it.next()) |e| {
+                if (e.value_ptr.scoped) break keyAddr(e.key_ptr.*);
+            } else return;
+            inline for (host_keyed_fields) |f| @field(self, f).evictRange(self, a, a + 1);
         }
     }
 
@@ -2305,13 +2296,13 @@ pub const Backend = struct {
         self.drainPending();
         var doomed: std.ArrayList(usize) = .empty;
         defer doomed.deinit(self.gpa);
-        var it = self.weights.iterator();
+        var it = self.weights.map.iterator();
         while (it.next()) |e| {
             if (!e.value_ptr.pinned) doomed.append(self.gpa, e.key_ptr.*) catch return 0;
         }
         var freed: u64 = 0;
         for (doomed.items) |key| {
-            const e = self.weights.fetchRemove(key).?.value;
+            const e = self.weights.map.fetchRemove(key).?.value;
             if (e.upload_ev) |ev| self.ctx.eventDestroy(ev);
             self.streamed_bytes -|= e.db.size;
             freed += e.db.size;
@@ -2330,7 +2321,7 @@ pub const Backend = struct {
         const Candidate = struct { key: usize, last_use: u64 };
         var candidates: std.ArrayList(Candidate) = .empty;
         defer candidates.deinit(self.gpa);
-        var it = self.weights.iterator();
+        var it = self.weights.map.iterator();
         while (it.next()) |e| {
             if (!e.value_ptr.pinned and !self.opHolds(e.value_ptr))
                 candidates.append(self.gpa, .{ .key = e.key_ptr.*, .last_use = e.value_ptr.last_use }) catch return 0;
@@ -2343,7 +2334,7 @@ pub const Backend = struct {
         var freed: u64 = 0;
         for (candidates.items) |candidate| {
             if (self.streamed_bytes <= limit) break;
-            const e = self.weights.fetchRemove(candidate.key).?.value;
+            const e = self.weights.map.fetchRemove(candidate.key).?.value;
             if (e.upload_ev) |ev| self.ctx.eventDestroy(ev);
             self.streamed_bytes -|= e.db.size;
             freed += e.db.size;
@@ -2357,20 +2348,7 @@ pub const Backend = struct {
         _ = self.ctx.api.cuStreamSynchronize(self.ctx.stream);
         _ = self.ctx.api.cuStreamSynchronize(self.ctx.xfer_stream); // in-flight prefetch DMAs
         self.drainPending();
-        var it = self.weights.valueIterator();
-        while (it.next()) |e| {
-            if (e.upload_ev) |ev| self.ctx.eventDestroy(ev);
-            var db = e.db;
-            self.tensorDestroy(&db);
-        }
-        self.weights.clearRetainingCapacity();
-        self.weight_aliases.clearRetainingCapacity();
-        var bit = self.bias16.valueIterator();
-        while (bit.next()) |b| self.tensorDestroy(&b.db);
-        self.bias16.clearRetainingCapacity();
-        var sit = self.bq_scales.valueIterator();
-        while (sit.next()) |b| self.tensorDestroy(b);
-        self.bq_scales.clearRetainingCapacity();
+        inline for (host_keyed_fields) |f| @field(self, f).evictAll(self);
         self.drainPool();
         self.pinned_bytes = 0;
         self.streamed_bytes = 0;
@@ -2390,24 +2368,24 @@ pub const Backend = struct {
     fn noiseKey(self: *Backend, bytes: []const u8) u32 {
         if (!self.weight_noise.on()) return 0;
         const key = @intFromPtr(bytes.ptr);
-        if (self.weight_aliases.get(key)) |alias| {
-            if (self.weights.get(alias.owner_key)) |owner|
+        if (self.weight_aliases.map.get(key)) |alias| {
+            if (self.weights.map.get(alias.owner_key)) |owner|
                 if (owner.noise_id == alias.owner_noise_id) return self.weight_noise.key(alias.noise_id);
         }
-        const e = self.weights.getPtr(key) orelse return 0;
+        const e = self.weights.map.getPtr(key) orelse return 0;
         return self.weight_noise.key(e.noise_id);
     }
 
+    /// A group member's view, while the group's upload it was taken from is cached.
     fn aliasWeight(self: *Backend, key: usize, bytes: []const u8) ?DeviceBuffer {
-        const alias = self.weight_aliases.get(key) orelse return null;
-        if (self.weights.getPtr(alias.owner_key)) |owner| {
+        const alias = self.weight_aliases.get(key, bytes, "cuda weight group") orelse return null;
+        if (self.weights.map.getPtr(alias.owner_key)) |owner| {
             if (owner.noise_id == alias.owner_noise_id) {
-                host_stamp.check(alias.stamp, bytes, "cuda weight group");
                 self.touch(owner);
                 return alias.db;
             }
         }
-        _ = self.weight_aliases.remove(key);
+        _ = self.weight_aliases.remove(self, key);
         return null;
     }
 
@@ -2429,15 +2407,10 @@ pub const Backend = struct {
         // sliced to different GEMM widths). Returning it would read the tail out
         // of bounds, drop it and re-upload at the larger size. Sync first: the
         // stale buffer may still back queued reads.
-        if (self.weights.getPtr(key)) |e| if (e.db.size < bytes.len) {
-            _ = self.ctx.api.cuStreamSynchronize(self.ctx.stream);
-            const old = self.weights.fetchRemove(key).?;
-            var d = old.value.db;
-            if (old.value.pinned) self.pinned_bytes -|= d.size else self.streamed_bytes -|= d.size;
-            self.tensorDestroy(&d);
+        if (self.weights.get(key, bytes, "cuda weight cache")) |e| if (e.db.size < bytes.len) {
+            _ = self.weights.remove(self, key);
         };
-        if (self.weights.getPtr(key)) |e| {
-            host_stamp.check(e.stamp, bytes, "cuda weight cache");
+        if (self.weights.map.getPtr(key)) |e| {
             self.touch(e);
             e.awaiting_use = false; // consumed: the prefetch paid off, evictable again
             const gen = e.pf_gen;
@@ -2479,7 +2452,7 @@ pub const Backend = struct {
             const cb = ctxmod.Buffer{ .ptr = db.ptr(), .bytes = @intCast(db.size) };
             self.ctx.uploadWeight(cb, bytes) catch return error.CudaError;
         }
-        try self.weights.put(self.gpa, key, .{ .db = db, .last_use = self.use_counter, .fetch_seq = self.ctx.launch_seq, .pinned = pin, .scoped = self.weight_scope, .noise_id = self.nextNoiseId(), .stamp = host_stamp.take(bytes) });
+        try self.weights.put(self.gpa, key, bytes, .{ .db = db, .last_use = self.use_counter, .fetch_seq = self.ctx.launch_seq, .pinned = pin, .scoped = self.weight_scope, .noise_id = self.nextNoiseId() });
         return db;
     }
 
@@ -2512,7 +2485,7 @@ pub const Backend = struct {
 
     /// Whether the weight cache holds `bytes` under their own address.
     pub fn resident(self: *const Backend, bytes: []const u8) bool {
-        return self.weights.contains(@intFromPtr(bytes.ptr));
+        return self.weights.map.contains(@intFromPtr(bytes.ptr));
     }
 
     /// Claim pin residency for a newly cached `size`-byte weight (first-touch
@@ -4964,12 +4937,11 @@ pub const Backend = struct {
     /// A smaller one is the same address converted earlier as a shorter view (a LoRA B
     /// row range, an SVDQuant up-projection row view): it is dropped for a rebuild.
     fn derivedHit(self: *Backend, key: usize, bytes: []const u8, size: usize) ?DeviceBuffer {
-        const e = self.weights.getPtr(key) orelse return null;
+        const e = self.weights.get(key, bytes, "cuda converted-weight cache") orelse return null;
         if (e.db.size < size) {
             self.evictWeightKey(key);
             return null;
         }
-        host_stamp.check(e.stamp, bytes, "cuda converted-weight cache");
         self.touch(e);
         return e.db;
     }
@@ -4988,7 +4960,7 @@ pub const Backend = struct {
         }
         try fill.run(self, db);
         db.dt = out;
-        try self.weights.put(self.gpa, key, .{ .db = db, .last_use = self.use_counter, .fetch_seq = self.ctx.launch_seq, .pinned = pin, .scoped = self.weight_scope, .noise_id = self.nextNoiseId(), .stamp = host_stamp.take(bytes) });
+        try self.weights.put(self.gpa, key, bytes, .{ .db = db, .last_use = self.use_counter, .fetch_seq = self.ctx.launch_seq, .pinned = pin, .scoped = self.weight_scope, .noise_id = self.nextNoiseId() });
         return db;
     }
 
@@ -5220,14 +5192,10 @@ pub const Backend = struct {
         // Same trap as `cachedWeight`: one host pointer handed out at several
         // lengths (the shared zero-bias array) must not be served from an entry
         // sized by the first, narrowest call.
-        if (self.bias16.get(key)) |b| {
-            if (b.db.size >= bias.len * 2) {
-                host_stamp.check(b.stamp, std.mem.sliceAsBytes(bias), "cuda bias16");
-                return b.db;
-            }
+        if (self.bias16.get(key, std.mem.sliceAsBytes(bias), "cuda bias16")) |b| {
+            if (b.db.size >= bias.len * 2) return b.db;
             _ = self.ctx.api.cuStreamSynchronize(self.ctx.stream);
-            var old = self.bias16.fetchRemove(key).?.value;
-            self.tensorDestroy(&old.db);
+            _ = self.bias16.remove(self, key);
         }
         const src = try self.cachedWeight(std.mem.sliceAsBytes(bias));
         var db: DeviceBuffer = .{};
@@ -5235,7 +5203,7 @@ pub const Backend = struct {
         const n2 = std.mem.alignForward(usize, bias.len, 2);
         try self.ensureDeviceBuffer(&db, n2 * 2);
         try self.pad2dTo(dt, src, db, n2, n2, 1, bias.len, 0, 1.0);
-        self.bias16.put(self.gpa, key, .{ .db = db, .stamp = host_stamp.take(std.mem.sliceAsBytes(bias)) }) catch return error.OutOfMemory;
+        self.bias16.put(self.gpa, key, std.mem.sliceAsBytes(bias), .{ .db = db }) catch return error.OutOfMemory;
         return db;
     }
 
@@ -5870,18 +5838,22 @@ pub const Backend = struct {
     /// This weight's per-row scales, computed once. The full-row prep is run for its
     /// scale output only; its int8 lands in the shared scratch and is thrown away,
     /// which is free because the caller decodes into that scratch straight after.
-    fn bqScaleBuf(self: *Backend, w_db: DeviceBuffer, ptr: usize, rows: usize, cols: usize, block: kernels.PrepBlock, rotate: bool, bits: usize) Error!DeviceBuffer {
-        const key: BqScaleKey = .{ .ptr = ptr, .bits = @intCast(bits) };
-        if (self.bq_scales.get(key)) |bfr| return bfr;
-        const bfr = try self.tensorCreate(rows * 4);
-        errdefer self.tensorDestroy(@constCast(&bfr));
+    fn bqScaleBuf(self: *Backend, w_db: DeviceBuffer, w_bytes: []const u8, rows: usize, cols: usize, block: kernels.PrepBlock, rotate: bool, bits: usize) Error!DeviceBuffer {
+        const key: BqScaleKey = .{ .ptr = @intFromPtr(w_bytes.ptr), .bits = @intCast(bits), .rotate = rotate };
+        if (self.bq_scales.get(key, w_bytes, "cuda block-quant scales")) |s| {
+            if (s.rows >= rows) return s.db;
+            _ = self.ctx.api.cuStreamSynchronize(self.ctx.stream);
+            _ = self.bq_scales.remove(self, key);
+        }
+        var bfr = try self.tensorCreate(rows * 4);
+        errdefer self.tensorDestroy(&bfr);
         const f = try self.bqPrepFn(cols, block, rotate, bits);
         var px = w_db.ptr();
         var pq = self.bq_i8.ptr();
         var pas = bfr.ptr();
         var pp = [_]?*anyopaque{ @ptrCast(&px), @ptrCast(&pq), @ptrCast(&pas) };
         self.ctx.launch(f, .{ @intCast(rows), 1, 1 }, .{ 256, 1, 1 }, @intCast(kernels.prepSharedBytes(cols, false)), &pp) catch return error.CudaError;
-        self.bq_scales.put(self.gpa, key, bfr) catch return error.OutOfMemory;
+        self.bq_scales.put(self.gpa, key, w_bytes, .{ .db = bfr, .rows = rows }) catch return error.OutOfMemory;
         return bfr;
     }
 
@@ -5910,7 +5882,7 @@ pub const Backend = struct {
         const block = blockQFormat(dt) orelse return error.UnsupportedDtype;
         const w_db = try self.cachedWeight(w_bytes);
         try self.ensureDeviceBuffer(&self.bq_i8, blockQScratchBytes(rows, cols));
-        const ws = try self.bqScaleBuf(w_db, @intFromPtr(w_bytes.ptr), rows, cols, block, rotate, 8);
+        const ws = try self.bqScaleBuf(w_db, w_bytes, rows, cols, block, rotate, 8);
         {
             self.ptic();
             defer self.ptoc(.prep);
@@ -5937,7 +5909,7 @@ pub const Backend = struct {
         const block = blockQFormat(dt) orelse return error.UnsupportedDtype;
         const w_db = try self.cachedWeight(w_bytes);
         try self.ensureDeviceBuffer(&self.bq_i8, blockQScratchBytesI4(rows, cols));
-        const ws = try self.bqScaleBuf(w_db, @intFromPtr(w_bytes.ptr), rows, cols, block, rotate, 4);
+        const ws = try self.bqScaleBuf(w_db, w_bytes, rows, cols, block, rotate, 4);
         {
             self.ptic();
             defer self.ptoc(.prep);
@@ -9425,6 +9397,70 @@ test "stacked skinny weights through the pipe MMQ match per-weight grouped GEMVs
     }
     // The pad rows must contribute nothing of their own.
     for (0..m) |t| for (2 * heads..tile) |r| try std.testing.expectEqual(@as(f32, 0), ys[t * tile + r]);
+}
+
+fn testBqScales(be: *Backend, alloc: std.mem.Allocator, w: []const u8, rows: usize, cols: usize) ![]f32 {
+    const db = try be.bqScaleBuf(try be.cachedWeight(w), w, rows, cols, Backend.blockQFormat(.q8_0).?, true, 8);
+    try std.testing.expect(db.size >= rows * 4);
+    const out = try alloc.alloc(f32, rows);
+    try be.tensorDownload(db, std.mem.sliceAsBytes(out));
+    return out;
+}
+
+// Gated on a CUDA device. Each case leaves the cache holding something keyed on the
+// weight's address and then hands that address different bytes, or more of them, as a
+// recycled address would.
+test "every device copy derived from a weight goes with it" {
+    const Held = @import("../held.zig").Held;
+    const gpa = std.testing.allocator;
+    const be = Backend.init(gpa) catch return error.SkipZigTest;
+    defer be.deinit();
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const rows = 256;
+    const cols = 2048;
+    const row_bytes = dtypes.DType.q8_0.storageBytes(cols);
+    try be.ensureDeviceBuffer(&be.bq_i8, Backend.blockQScratchBytes(rows, cols));
+    const w = try testQuantWeightBytes(alloc, .q8_0, rows, cols, 0x51);
+    const other = try testQuantWeightBytes(alloc, .q8_0, rows, cols, 0x52);
+
+    // A row view's scales are not served to the whole weight at its address.
+    _ = try testBqScales(be, alloc, w[0 .. rows / 2 * row_bytes], rows / 2, cols);
+    const whole = try testBqScales(be, alloc, w, rows, cols);
+    be.evictWeights();
+    try std.testing.expectEqualSlices(f32, try testBqScales(be, alloc, w, rows, cols), whole);
+
+    // A scope's end drops its weights' scales with them.
+    be.evictWeights();
+    be.weightScopeBegin();
+    _ = try testBqScales(be, alloc, w, rows, cols);
+    be.weightScopeEnd();
+    const kept = try alloc.dupe(u8, w);
+    @memcpy(w, other);
+    const after_scope = try testBqScales(be, alloc, w, rows, cols);
+    be.evictWeights();
+    try std.testing.expectEqualSlices(f32, try testBqScales(be, alloc, w, rows, cols), after_scope);
+    @memcpy(w, kept);
+
+    // Evicting a weight frees its scales and its converted copies, and evicting a group
+    // its members' views.
+    be.evictWeights();
+    const dense = try alloc.alloc(f32, 64 * 128);
+    for (dense, 0..) |*v, i| v.* = @floatFromInt(i % 7);
+    try be.ensureDeviceBuffer(&be.conv_stage, dense.len * 4);
+    const before = Held.ofCuda(be);
+    _ = try testBqScales(be, alloc, w, rows, cols);
+    _ = try be.weight16(std.mem.sliceAsBytes(dense), .f32, false, 64, 128, 1, 1, .f16);
+    be.warmWeightGroup(w[0 .. 4 * row_bytes], rows / 4);
+    try std.testing.expect(be.weight_aliases.map.count() != 0);
+    be.evictWeightBytes(w);
+    be.evictWeightBytes(std.mem.sliceAsBytes(dense));
+    errdefer std.debug.print("held {d} B; {d} weights, {d} scales, {d} group views left\n", .{
+        before.heldBytes(Held.ofCuda(be)), be.weights.map.count(), be.bq_scales.map.count(), be.weight_aliases.map.count(),
+    });
+    try std.testing.expectEqual(0, before.heldBytes(Held.ofCuda(be)));
+    try std.testing.expectEqual(0, be.weight_aliases.map.count());
 }
 
 // Gated on a CUDA device: the block-quant convrot decode (`opI8GemmBlockQ`) against the
