@@ -579,7 +579,7 @@ tensor name at session build.
 | **f32** | ✅ | ✅ (offload) | ❌ | ❌ |
 | **GGUF q2_k** | ✅ | ✅ →f16 / →bf16³ | ✅ →int8-convrot or →int4-convrot | ✅ ditto |
 | **GGUF q4_k / q8_0** | ✅ | ✅ →f16 / →bf16³ | ✅ →int8-convrot or →bf16 | ✅ →int8-convrot or →bf16 |
-| **GGUF q4_0/q5_k/q6_k/iq4_nl/iq4_xs** | ✅ | ✅ →f16 / →bf16³ | ✅ →bf16 | ✅ →bf16 |
+| **GGUF q4_0/q4_1/q5_0/q5_1/q5_k/q6_k/iq4_nl/iq4_xs** | ✅ | ✅ →f16 / →bf16³ | ✅ →bf16 | ✅ →bf16 |
 
 ¹ fp8 weights decode per GEMM to an f16 scratch (`dequant_fp8_f16`) and run the f16
 GEMM; there is no fp8 tensor-core GEMM. The CUDA fused `opMatmul` (`first`/`last.linear`)
@@ -630,7 +630,8 @@ without the bf16 coop GEMM refuses a Z-Image GGUF.
 - A new block format is `buildPrep`'s `PrepBlock` plus a block walk, and its block must
   divide 256 elements. ⚠️ The decode chunk must divide `cols` (`bqChunk`), or each row's
   tail is silently left undecoded.
-- q4_0/q5_k/q6_k/iq4_nl are wired but no render has been made with one.
+- q3_k, q4_0, q4_1, q5_0, q5_1, q5_k and q6_k render in the SD1.5 UNet of a ComfyUI-GGUF
+  mix (`perfectdeliberate_v20-q3_k.gguf`) on both backends; iq4_nl has not rendered.
 
 Gates: `lin-cuda-test [libs]` / `lin-vk-test` (every route, with and without bias,
 weight-only f32 exact), `cuda-bqdec-test`, `te-test --gguf-gemm <route>`, `vk-wo-bench`,
@@ -1186,7 +1187,7 @@ whole layers to the CPU instead. Per-step weight streaming is diffusion-only.
 ---
 ## 7. Data-format support matrix
 
-DType enum (`src/dtype.zig`): `f8_e4m3, f16, bf16, f32, i8, i4, w4a8, nvfp4, svdq4, q4_0, q8_0, q2_k, q3_k, q4_k, q5_k,
+DType enum (`src/core/dtype.zig`): `f8_e4m3, f16, bf16, f32, i8, i4, w4a8, nvfp4, svdq4, q4_0, q4_1, q5_0, q5_1, q8_0, q2_k, q3_k, q4_k, q5_k,
 q6_k, iq4_nl, iq4_xs, iq2_xxs, iq2_xs, iq3_xxs, iq3_s, q1_0, q2_0_g64, q2_0_g128, w6a8`. `i8`/`i4` are the ComfyUI convrot formats for the **image**
 path; GGUF `q*` are the **LLM** path.
 
@@ -1203,6 +1204,7 @@ path; GGUF `q*` are the **LLM** path.
 | **nvfp4** (E2M1) | ✅ | ✅ | ✅ weight-only; sm_89+ W4A8 (`nvfp4_e4m3` decode + `f8prep` + `f8gemm_pipe_fused`); sm_120 family W4A4 (`f4prep` + `f4gemm_pipe_fused`, block-scaled fp4 `mma`) | ✅ the same hand kernels | E2M1 + fp8 per-16 scale + per-tensor scale (`ops/nvfp4.zig`). Weight-only decodes to bf16 per GEMM, then the bf16 GEMM; `--dit-fp4-gemm w4a8\|w4a4` picks between them on a denoiser trunk, `w4a4` by default |
 | **svdq4** (Nunchaku SVDQuant int4 / fp4) | ✅ | ✅ | ✅ | ✅ | 4-bit codes in Nunchaku's MMA tile order (int4, or E2M1 with an fp8 per-16 micro-scale and a per-row `wcscales * wtscale`) + bf16 per-64 scale for int4 + per-input smoothing + rank-32 low-rank branch (`ops/svdq.zig`). W8A8: the activation times `1/smooth`, the unrotated int8 prep, the weight decoded per GEMM to int8 on a per-row grid. Weight-only (bf16/f16/f32): the exact weight expanded per GEMM. The low-rank branch runs on the raw activation through the LoRA sidecar's GEMMs, in true f32 on the f32 route |
 | **GGUF q4_0** | ✅ ggml | ✅ `gemv_dual_q4_0` | ✅ `gemv_q4_0(_q8n)` | ⤷ dequant→f16 | |
+| **GGUF q4_1 / q5_0 / q5_1** | ✅ ggml | ✅ `gemv_dual_<fmt>` | ✅ `gemv_dual_<fmt>{,_q8}` + `dequant_<fmt>_*` | ⤷ dequant→f16 | 32 elems / 20, 22, 24 B; q4_0's nibble order, plus an added f16 min (q4_1, q5_1) and/or a 5th bit per element, bit j of a u32 `qh` (q5_0, q5_1). No int8 decode, MMQ or embedding gather. Pinned against gguf-py (`tools/gen_legacy_quant_fixtures.py`) |
 | **GGUF q8_0** | ✅ ggml | ✅ `gemv_dual_q8_0` | ✅ `gemv_q8_0(_q8n)` | ⤷ dequant→f16 | |
 | **GGUF q4_k / q5_k / q6_k** | ✅ ggml | ✅ `gemv_dual_*` | ✅ `gemv_*(_q8/_q8n)`; MMQ `mmq_pipe_q{4,5,6}_k` | ⤷ dequant→f16 | MMQ prefill routed for q4_k/q5_k only (`mmqPipeFaster`) |
 | **GGUF q2_k** | ✅ ggml | ✅ `gemv_dual_q2_k` | ✅ decode→int8/int4 convrot (`buildPrep`); `gemv_q2_k_q8` + `dequant_q2_k_*` | ✅ ditto | 256 elems / 84 B |
@@ -1291,9 +1293,9 @@ One source, SPIR-V and PTX; the full list is `dual_table.entries`. By area:
 - attention: `attn_rows_{f32,f16,q8}` · `attn_rows_g{2,4,8}_{f32,f16,q8}` (grouped KV heads) · `attn_merge`
 - k-split: `gemv_combine{,4}`
 - H3 audio: `aa_up_snake` · `aa_down` · `convt1d_ca` · `snake1d_ca` · `mean_heads_pool`
-- dequantizers: `dequant_<fmt>_{f16,bf16}` for fp8, q8_0, q4_0, q1_0, q2_0_g64, q2_0_g128, iq4_nl, iq4_xs, q2_k, q3_k, q4_k, q5_k, q6_k, iq2_xxs, iq2_xs, iq3_xxs, iq3_s
+- dequantizers: `dequant_<fmt>_{f16,bf16}` for fp8, q8_0, q4_0, q4_1, q5_0, q5_1, q1_0, q2_0_g64, q2_0_g128, iq4_nl, iq4_xs, q2_k, q3_k, q4_k, q5_k, q6_k, iq2_xxs, iq2_xs, iq3_xxs, iq3_s
 - integer decodes: `w6a8_decode` (CUDA) · `w6a8_decode_t` (Vulkan) · `dequant_i8row_bf16` · `i{8,4}row_rot_bf16` (PTX only; the SPIR-V build is empty)
-- decode GEMVs: `gemv_{q2_k,q3_k,iq2_xxs,iq2_xs,iq3_xxs,iq3_s}` (f32 activation) and `_q8` (q8_1 activation), the only decode kernel those six formats have · `gemv4_dual_<fmt>` (up to 4 activation rows, each bit-identical to a one-row launch) · `gemvx_dual_<fmt>{,_sdot}` (routed MoE slot)
+- decode GEMVs: `gemv_{q2_k,q3_k,iq2_xxs,iq2_xs,iq3_xxs,iq3_s,q4_1,q5_0,q5_1}` (f32 activation) and `_q8` (q8_1 activation), the only decode kernel those nine formats have · `gemv4_dual_<fmt>` (up to 4 activation rows, each bit-identical to a one-row launch) · `gemvx_dual_<fmt>{,_sdot}` (routed MoE slot)
 
 ⚠️ **A dequantizer and its GEMV decode the same format through different code** (`value` vs
 `group`), so they can drift; the device tests score both against ggml.
@@ -1430,7 +1432,7 @@ Delete a row when it closes.
 | `opMatmulFp8` writes `y` directly | carries `launchHgemm`'s `mpad`-rows requirement implicitly; zimage/anima `.f8_e4m3` arms never exercised. |
 | `mmq_pipe_q4_k` far below int8 peak | LLM q4_k prefill only (not diffusion); bound by shared-memory bank conflicts on fragment loads. Read its block comment before optimizing. |
 | q8_0 MMQ slower than dequant | `mmq_pipe_q8_0` is correct and opt-in (`--dit-gguf-gemm mmq`) but loses to the dequant route and cuBLASLt int8. |
-| GGUF int8 decode in diffusion covers only q2_k/q4_k/q8_0 | q5_k/q6_k/q4_0/iq4_nl DiTs take the bf16 dequant route on CUDA and are CPU-only on Vulkan; widen at `Backend.blockQFormat` plus a block walk in `buildPrep`. |
+| GGUF int8 decode in diffusion covers only q2_k/q4_k/q8_0 | every other block format takes the bf16 dequant route on CUDA; widen at `Backend.blockQFormat` plus a block walk in `buildPrep`. |
 | q2_0 g64 kernels unexecuted | no g64 file here to run them against. |
 | Qwen-Image 2.1 reference editing | the DiT takes reference latents (`Ref`), but nothing produces them: no 2.2-layout VAE encoder, no vision tower for the 8B encoder, no device path for an image prefix. |
 | Qwen-Image 2.1 f16 DiT stream | finite at 1024², but default stays f32 until an interleaved A/B. |

@@ -1038,7 +1038,7 @@ test "the block-quant route policy sends each format to the GEMM that suits it" 
     // q2_k too, even though its WEIGHT could take the s4 regrid: that route is W4A4 and
     // the 4-bit activations, not the weight, are what it costs. int4 stays opt-in.
     try std.testing.expectEqual(@as(?Route, .blockq_i8), routeOfDtype(.q2_k, .auto));
-    for ([_]DType{ .q8_0, .q5_k, .q6_k, .q4_0, .iq4_nl }) |dt|
+    for ([_]DType{ .q8_0, .q5_k, .q6_k, .q4_0, .q4_1, .q5_0, .q5_1, .iq4_nl }) |dt|
         try std.testing.expectEqual(@as(?Route, .blockq_bf16), routeOfDtype(dt, .auto));
 
     // An explicit choice is honoured for every format that has a convrot decode.
@@ -1060,13 +1060,13 @@ test "the block-quant route policy sends each format to the GEMM that suits it" 
     // Asking for int8 or int4 on a format with no convrot decode must NOT reach
     // `opI8GemmBlockQ`, which would refuse mid-forward; it falls back to bf16.
     for ([_]BlockQGemm{ .int8, .int4 }) |g| {
-        for ([_]DType{ .q5_k, .q6_k, .q4_0, .iq4_nl }) |dt|
+        for ([_]DType{ .q5_k, .q6_k, .q4_0, .q4_1, .q5_0, .q5_1, .iq4_nl }) |dt|
             try std.testing.expectEqual(@as(?Route, .blockq_bf16), routeOfDtype(dt, g));
     }
 
     // `f16` is the text encoders' route: weight expanded, activation untouched, for
     // every format with a dequant kernel, shape permitting.
-    for ([_]DType{ .q4_k, .q5_k, .q6_k, .q8_0, .iq4_xs }) |dt|
+    for ([_]DType{ .q4_k, .q5_k, .q6_k, .q8_0, .iq4_xs, .q4_1, .q5_0, .q5_1 }) |dt|
         try std.testing.expectEqual(@as(?Route, .blockq_f16), routeOfDtype(dt, .f16));
     try std.testing.expectEqual(Prep.none, Route.blockq_f16.prep());
 

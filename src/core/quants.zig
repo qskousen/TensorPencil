@@ -45,6 +45,9 @@ const gg = if (have_ggml) struct {
     pub fn blockType(dt: DType) ?ggml.c.enum_ggml_type {
         return switch (dt) {
             .q4_0 => ggml.c.GGML_TYPE_Q4_0,
+            .q4_1 => ggml.c.GGML_TYPE_Q4_1,
+            .q5_0 => ggml.c.GGML_TYPE_Q5_0,
+            .q5_1 => ggml.c.GGML_TYPE_Q5_1,
             .q8_0 => ggml.c.GGML_TYPE_Q8_0,
             .q2_k => ggml.c.GGML_TYPE_Q2_K,
             .q3_k => ggml.c.GGML_TYPE_Q3_K,
@@ -97,7 +100,7 @@ const gg = if (have_ggml) struct {
     pub fn dequantSlice(dt: DType, row: []const u8, elem0: usize, n: usize, dst: []f32) void {
         _ = .{ dt, row, elem0, n, dst };
         @panic("quants.dequantSlice: TensorPencil built with -Dggml=false; " ++
-            "GGUF block-quant (q4_0/q8_0/q2_k/q4_k/q5_k/q6_k/iq4_nl/q1_0) is unavailable");
+            "GGUF block-quant is unavailable");
     }
 };
 
@@ -127,6 +130,31 @@ pub fn usesGgml(dt: DType) bool {
 pub fn dequantSlice(dt: DType, row: []const u8, elem0: usize, n: usize, dst: []f32) void {
     if (dt == .q2_0_g128) return dequantQ2_0G128(row, elem0, n, dst);
     gg.dequantSlice(dt, row, elem0, n, dst);
+}
+
+/// Overwrite every f16 scale field of the block-quant `bytes` with `d`, and every min
+/// field with `m`, so random bytes make a weight with finite, moderate values: random
+/// u16 patterns include NaN and inf. Every other field is legal whatever its bits.
+pub fn pinScales(dt: DType, bytes: []u8, d: u16, m: u16) void {
+    const bb = dt.blockBytes();
+    std.debug.assert(bytes.len % bb == 0);
+    var off: usize = 0;
+    while (off < bytes.len) : (off += bb) {
+        const blk = bytes[off..][0..bb];
+        switch (dt) {
+            .q2_k => {
+                std.mem.writeInt(u16, blk[80..82], d, .little);
+                std.mem.writeInt(u16, blk[82..84], m, .little);
+            },
+            .q3_k => std.mem.writeInt(u16, blk[108..110], d, .little),
+            .q6_k => std.mem.writeInt(u16, blk[208..210], d, .little),
+            .q4_k, .q5_k, .q4_1, .q5_1 => {
+                std.mem.writeInt(u16, blk[0..2], d, .little);
+                std.mem.writeInt(u16, blk[2..4], m, .little);
+            },
+            else => std.mem.writeInt(u16, blk[0..2], d, .little),
+        }
+    }
 }
 
 /// SIMD width for the fused q2_0 dot. Capped at 16 because the code extraction
@@ -454,7 +482,9 @@ const fixtures = @import("quants_fixtures.zig");
 /// before using it, so an upstream renumbering fails loudly instead of silently
 /// testing the wrong format.
 const id_q4_0: u32 = 2;
+const id_q4_1: u32 = 3;
 const id_q5_0: u32 = 6;
+const id_q5_1: u32 = 7;
 const id_q8_0: u32 = 8;
 const id_q2_k: u32 = 10;
 const id_q3_k: u32 = 11;
@@ -474,6 +504,9 @@ test "raw type metadata agrees with DType for the shared block types" {
     if (!have_ggml) return error.SkipZigTest;
     const pairs = [_]struct { id: u32, dt: DType }{
         .{ .id = id_q4_0, .dt = .q4_0 },
+        .{ .id = id_q4_1, .dt = .q4_1 },
+        .{ .id = id_q5_0, .dt = .q5_0 },
+        .{ .id = id_q5_1, .dt = .q5_1 },
         .{ .id = id_q8_0, .dt = .q8_0 },
         .{ .id = id_q4_k, .dt = .q4_k },
         .{ .id = id_q5_k, .dt = .q5_k },
@@ -532,7 +565,9 @@ test "raw quantize/dequantize round-trips every block type ggufy emits" {
         .{ .id = id_q4_k, .name = "q4_K", .snr_floor = 15 },
         .{ .id = id_q3_k, .name = "q3_K", .snr_floor = 10 },
         .{ .id = id_q2_k, .name = "q2_K", .snr_floor = 5 },
+        .{ .id = id_q5_1, .name = "q5_1", .snr_floor = 18 },
         .{ .id = id_q5_0, .name = "q5_0", .snr_floor = 18 },
+        .{ .id = id_q4_1, .name = "q4_1", .snr_floor = 12 },
         .{ .id = id_q4_0, .name = "q4_0", .snr_floor = 12 },
     };
     for (cases) |c| {

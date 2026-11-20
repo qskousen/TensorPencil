@@ -53,6 +53,9 @@ fn dtypeFromGgml(id: u32, q2_0: DType) ?DType {
         0 => .f32,
         1 => .f16,
         2 => .q4_0,
+        3 => .q4_1,
+        6 => .q5_0,
+        7 => .q5_1,
         8 => .q8_0,
         10 => .q2_k,
         11 => .q3_k,
@@ -890,6 +893,40 @@ test "parse synthetic gguf" {
     try std.testing.expectEqual(@as(usize, 34), emb.bytes.len);
     try std.testing.expect(g.get("blk.0.attn_q.weight") == null);
     try std.testing.expectError(error.MissingTensor, g.require("missing"));
+}
+
+test "q4_1, q5_0 and q5_1 tensors load and decode as gguf-py decodes them" {
+    if (!@import("quants.zig").have_ggml) return error.SkipZigTest;
+    const fx = @import("legacy_quant_fixtures.zig");
+    const gpa = std.testing.allocator;
+    const cases = .{
+        .{ "a.weight", DType.q4_1, fx.q4_1_type_id, &fx.q4_1_bytes, &fx.q4_1_expected },
+        .{ "b.weight", DType.q5_0, fx.q5_0_type_id, &fx.q5_0_bytes, &fx.q5_0_expected },
+        .{ "c.weight", DType.q5_1, fx.q5_1_type_id, &fx.q5_1_bytes, &fx.q5_1_expected },
+    };
+    var payload: [3 * 64]u8 = @splat(0);
+    var b = try TestBuilder.init(gpa, 3, cases.len, 0);
+    defer b.deinit();
+    inline for (cases, 0..) |c, i| {
+        @memcpy(payload[i * 64 ..][0..c[3].len], c[3]);
+        try b.tensor(c[0], &.{64}, c[2], i * 64);
+    }
+    const file = try b.finish(&payload);
+    defer gpa.free(file);
+    var g = try Gguf.initFromSlice(gpa, file);
+    defer g.deinit();
+    inline for (cases) |c| {
+        const t = try g.require(c[0]);
+        try std.testing.expectEqual(c[1], t.info.dtype);
+        try std.testing.expectEqual(c[3].len, t.bytes.len);
+        const got = try t.toF32Alloc(gpa);
+        defer gpa.free(got);
+        // ggml may fuse d * q + m where gguf-py rounds twice: one ulp apart at most.
+        for (c[4], got, 0..) |want, v, j| {
+            errdefer std.debug.print("{t}[{d}]: want {d}, got {d}\n", .{ c[1], j, want, v });
+            try std.testing.expectApproxEqRel(want, v, 1e-6);
+        }
+    }
 }
 
 test "the q2_0 variant is detected from file geometry, not the type id" {

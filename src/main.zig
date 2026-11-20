@@ -7205,18 +7205,10 @@ fn dualGemvBench(arena: std.mem.Allocator, io: Io, stdout: *Io.Writer) !void {
     const rnd = prng.random();
     const reps = 50;
     try stdout.print("GB/s, f32 activation (decode's route on Vulkan) and q8_1 staged\n{s:<6} {s:>14} {s:>8} {s:>8} {s:>8} {s:>8}\n", .{ "dtype", "shape", "vk f32", "vk q8", "cu f32", "cu q8" });
-    for ([_]DType{ .q4_0, .q4_k, .q5_k, .q6_k, .q8_0, .q2_k, .q3_k, .iq4_nl, .iq4_xs, .iq2_xxs, .iq2_xs, .iq3_xxs, .iq3_s, .q1_0, .q2_0_g64, .q2_0_g128 }) |dt| for (shapes) |sh| {
+    for (DType.block_quants) |dt| for (shapes) |sh| {
         const w = try arena.alloc(u8, dt.storageBytes(sh.rows * sh.cols));
         rnd.bytes(w);
-        var off: usize = 0;
-        while (off < w.len) : (off += dt.blockBytes()) switch (dt) {
-            .q8_0 => std.mem.writeInt(u16, w[off..][0..2], 0x2A66, .little),
-            .q4_k, .q5_k => {
-                std.mem.writeInt(u16, w[off..][0..2], 0x2A66, .little);
-                std.mem.writeInt(u16, w[off + 2 ..][0..2], 0x251F, .little);
-            },
-            else => std.mem.writeInt(u16, w[off + 208 ..][0..2], 0x2A66, .little),
-        };
+        TensorPencil.quants.pinScales(dt, w, 0x2A66, 0x251F);
         const xh = try arena.alloc(f32, sh.cols);
         for (xh) |*v| v.* = rnd.floatNorm(f32);
         var us: [4]f64 = @splat(std.math.inf(f64));
@@ -7335,11 +7327,7 @@ fn vkGemvBench(arena: std.mem.Allocator, io: Io, stdout: *Io.Writer) !void {
     defer ctx.deinit();
     try stdout.print("== vk-gemv-bench ==\nvulkan device: {s}\n", .{ctx.device_name[0..ctx.device_name_len]});
 
-    const dts = [_]DType{
-        .q8_0,    .q4_0,   .iq4_nl,  .iq4_xs, .q2_k,     .q3_k,
-        .q4_k,    .q5_k,   .q6_k,    .q1_0,   .q2_0_g64, .q2_0_g128,
-        .iq2_xxs, .iq2_xs, .iq3_xxs, .iq3_s,
-    };
+    const dts = DType.block_quants;
 
     const Shape = struct { rows: usize, cols: usize, who: []const u8 };
     const shapes = [_]Shape{
@@ -7392,20 +7380,7 @@ fn vkGemvBench(arena: std.mem.Allocator, io: Io, stdout: *Io.Writer) !void {
             // job, not this one's.
             const q = try arena.alloc(u8, dt.storageBytes(sh.rows * sh.cols));
             rnd.bytes(q);
-            var off: usize = 0;
-            while (off < q.len) : (off += dt.blockBytes()) switch (dt) {
-                .q4_k, .q5_k => {
-                    std.mem.writeInt(u16, q[off..][0..2], 0x2A66, .little);
-                    std.mem.writeInt(u16, q[off + 2 ..][0..2], 0x251F, .little);
-                },
-                .q2_k => {
-                    std.mem.writeInt(u16, q[off + 80 ..][0..2], 0x2A66, .little);
-                    std.mem.writeInt(u16, q[off + 82 ..][0..2], 0x251F, .little);
-                },
-                .q3_k => std.mem.writeInt(u16, q[off + 108 ..][0..2], 0x2A66, .little),
-                .q6_k => std.mem.writeInt(u16, q[off + 208 ..][0..2], 0x2A66, .little),
-                else => std.mem.writeInt(u16, q[off..][0..2], 0x2A66, .little),
-            };
+            TensorPencil.quants.pinScales(dt, q, 0x2A66, 0x251F);
 
             const args = .{ ctx, dt, y_d, @as(usize, 0), x_d, @as([]const u8, q), @as(f32, 1.0), sh.rows, sh.cols };
             const ms = try T.run(false, gpu.Context.opGemvQuantDual, args);
@@ -12975,7 +12950,7 @@ fn linTestWeights(arena: std.mem.Allocator, rnd: std.Random, wf: []const f32, ro
         w.nvfp4 = meta;
         try ws.append(arena, .{ .name = "nvfp4", .w = w });
     }
-    for ([_]TensorPencil.dtype.DType{ .q4_k, .q5_k, .q8_0, .q6_k, .q3_k, .q4_0, .iq4_nl, .iq4_xs, .q2_k }) |dt| {
+    for ([_]TensorPencil.dtype.DType{ .q4_k, .q5_k, .q8_0, .q6_k, .q3_k, .q4_0, .q4_1, .q5_0, .q5_1, .iq4_nl, .iq4_xs, .q2_k }) |dt| {
         const b = try arena.alloc(u8, dt.storageBytes(rows * cols));
         _ = try TensorPencil.quants.quantizeChunk(dt, wf, b, rows, cols, null);
         try ws.append(arena, .{ .name = @tagName(dt), .w = Weight.init(b, dt, rows, cols) });

@@ -255,7 +255,7 @@ test "kindOf sorts every dtype into a class" {
     try std.testing.expectEqual(Kind.bf16, kindOf(.bf16));
     try std.testing.expectEqual(Kind.fp8, kindOf(.f8_e4m3));
     try std.testing.expectEqual(Kind.w4a8, kindOf(.w4a8));
-    for ([_]DType{ .q4_0, .q8_0, .q2_k, .q4_k, .q5_k, .q6_k, .iq4_nl, .iq4_xs }) |dt|
+    for (DType.block_quants) |dt|
         try std.testing.expectEqual(Kind.blockq, kindOf(dt));
     try std.testing.expectEqual(Kind.other, kindOf(.u8));
     try std.testing.expectEqual(Kind.other, kindOf(.f64));

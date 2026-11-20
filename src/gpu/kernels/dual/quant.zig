@@ -30,6 +30,9 @@ pub const Fmt = enum {
     fp8,
     q8_0,
     q4_0,
+    q4_1,
+    q5_0,
+    q5_1,
     q1_0,
     q2_0_g64,
     q2_0_g128,
@@ -53,6 +56,9 @@ inline fn blockBytes(comptime fmt: Fmt) u32 {
         .fp8 => unreachable,
         .q8_0 => 34,
         .q4_0, .iq4_nl => 18,
+        .q4_1 => 20,
+        .q5_0 => 22,
+        .q5_1 => 24,
         .q1_0, .q2_0_g64 => 18,
         .q2_0_g128 => 34,
         .iq4_xs => 136,
@@ -70,7 +76,7 @@ inline fn blockBytes(comptime fmt: Fmt) u32 {
 inline fn blockElems(comptime fmt: Fmt) u32 {
     return switch (fmt) {
         .fp8 => unreachable,
-        .q8_0, .q4_0, .iq4_nl => 32,
+        .q8_0, .q4_0, .q4_1, .q5_0, .q5_1, .iq4_nl => 32,
         .q1_0, .q2_0_g128 => 128,
         .q2_0_g64 => 64,
         else => 256,
@@ -199,6 +205,28 @@ inline fn valueRaw(e: Env, comptime fmt: Fmt, comptime tbl: Slot, base: u32, idx
             const nib = if (j < 16) qs & 15 else qs >> 4;
             const v: f32 = if (fmt == .q4_0) @floatFromInt(@as(i32, @intCast(nib)) - 8) else iq4Value(nib);
             return v * e.f16At(.a, blk);
+        },
+        // q4_0's nibble order with an added min (q4_1), a 5th bit per element, bit j of
+        // qh (q5_0), or both (q5_1). The formats with a min jitter both draws here.
+        .q4_1, .q5_0, .q5_1 => {
+            const blk = base + (idx >> 5) * blockBytes(fmt);
+            const j = idx & 31;
+            const has_m = fmt != .q5_0;
+            const qs_off: u32 = switch (fmt) {
+                .q4_1 => 4,
+                .q5_0 => 6,
+                else => 8,
+            };
+            const qs = e.byte(.a, blk + qs_off + (j & 15));
+            var q = if (j < 16) qs & 15 else qs >> 4;
+            if (fmt != .q4_1) {
+                const qh_off: u32 = if (has_m) 4 else 2;
+                q |= ((e.byte(.a, blk + qh_off + (j >> 3)) >> @intCast(j & 7)) & 1) << 4;
+            }
+            if (!has_m) return @as(f32, @floatFromInt(@as(i32, @intCast(q)) - 16)) * e.f16At(.a, blk);
+            const d = e.f16At(.a, blk) * jitter(e, blk, salt_d);
+            const m = e.f16At(.a, blk + 2) * jitter(e, blk, salt_dmin);
+            return @as(f32, @floatFromInt(q)) * d + m;
         },
         .q1_0 => {
             const blk = base + (idx >> 7) * 18;
@@ -367,18 +395,19 @@ inline fn dequant(e: Env, comptime fmt: Fmt, comptime out: Out) void {
 const group_elems: u32 = 8;
 
 /// One group decoded: eight signed int8 codes packed four per word, plus the
-/// affine scale they take. `value(i) == d * code(i) - m`. Only q2_k has a nonzero
-/// `m`; for every other format the code carries the sign.
+/// affine scale they take. `value(i) == d * code(i) - m`. `m` is nonzero only for the
+/// `hasMin` formats, and q4_1 / q5_1 ADD their min, so theirs is stored negated; for
+/// every other format the code carries the sign.
 const Group = struct {
     w: [2]u32,
     d: f32,
     m: f32,
 };
 
-/// Whether a format's value has a subtracted term, so the dots have to carry the
+/// Whether a format's value has a min term, so the dots have to carry the
 /// activation's own sum. Skipped entirely for the rest.
 inline fn hasMin(comptime fmt: Fmt) bool {
-    return fmt == .q2_k or fmt == .q4_k or fmt == .q5_k;
+    return fmt == .q2_k or fmt == .q4_k or fmt == .q5_k or fmt == .q4_1 or fmt == .q5_1;
 }
 
 /// Word `half` of codebook entry `gi`. Every table is 4-aligned and its entries
@@ -543,6 +572,27 @@ inline fn group(e: Env, comptime fmt: Fmt, comptime tbl: Slot, base: u32, g: u32
             inline for (0..2) |i| {
                 const w = u32At2(e, blk + 2 + (j & 15) + @as(u32, @intCast(i)) * 4);
                 r.w[i] = k.subBytes((w >> shift) & 0x0F0F0F0F, 0x08080808);
+            }
+        },
+        // q4_0's nibbles with an added min (q4_1), a 5th bit out of qh (q5_0), or both
+        // (q5_1). Element j's 5th bit is bit j of qh, so a group's eight are one byte.
+        // Only q4_1's and q5_1's strides are 4-aligned, hence the u16 pairs throughout.
+        .q4_1, .q5_0, .q5_1 => {
+            const blk = base + sb * blockBytes(fmt);
+            const has_m = fmt != .q5_0;
+            const qs = blk + @as(u32, switch (fmt) {
+                .q4_1 => 4,
+                .q5_0 => 6,
+                else => 8,
+            });
+            r.d = e.f16At(.a, blk);
+            if (has_m) r.m = -e.f16At(.a, blk + 2);
+            const shift: u5 = if (j < 16) 0 else 4;
+            const hb = if (fmt == .q4_1) 0 else e.byte(.a, blk + @as(u32, if (has_m) 4 else 2) + (j >> 3));
+            inline for (0..2) |i| {
+                var c = (u32At2(e, qs + (j & 15) + @as(u32, @intCast(i)) * 4) >> shift) & 0x0F0F0F0F;
+                if (fmt != .q4_1) c |= k.byteMask((hb >> @intCast(i * 4)) & 15) & 0x10101010;
+                r.w[i] = if (has_m) c else k.subBytes(c, 0x10101010);
             }
         },
         // q4_0's layout over a non-linear codebook, so the nibble is an INDEX and
@@ -974,6 +1024,24 @@ pub fn GemvQ8N(comptime fmt: Fmt) type {
     return struct {
         pub inline fn run(e: Env) void {
             gemvQ8N(e, fmt, .sdot);
+        }
+    };
+}
+
+/// The `gemv_dual_<fmt>` (f32) and `gemv_dual_<fmt>_q8` (dp4a) entry bodies, as `.run`.
+pub fn Gemv(comptime fmt: Fmt, comptime q8: bool) type {
+    return struct {
+        pub inline fn run(e: Env) void {
+            gemvQ(e, fmt, q8);
+        }
+    };
+}
+
+/// The `dequant_<fmt>_f16` / `_bf16` entry bodies, as `.run`.
+pub fn Dequant(comptime fmt: Fmt, comptime out: Out) type {
+    return struct {
+        pub inline fn run(e: Env) void {
+            dequant(e, fmt, out);
         }
     };
 }

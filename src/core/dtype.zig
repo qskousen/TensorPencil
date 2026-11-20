@@ -56,6 +56,9 @@ pub const DType = enum {
     /// safetensors headers; produced by the GGUF loader. Layouts and
     /// dequantization live in quants.zig.
     q4_0, // 32 elems / 18 B: f16 d + 16 B nibbles; v = (nibble - 8) * d
+    q4_1, // 32 elems / 20 B: f16 d + f16 m + 16 B nibbles; v = nibble * d + m
+    q5_0, // 32 elems / 22 B: f16 d + u32 qh (bit e = element e's 5th bit) + 16 B nibbles; v = (q - 16) * d
+    q5_1, // 32 elems / 24 B: f16 d + f16 m + u32 qh + 16 B nibbles; v = q * d + m
     q8_0, // 32 elems / 34 B: f16 scale + 32 x i8
     q2_k, // 256 elems / 84 B: 16 B 4-bit scales/mins + 64 B 2-bit quants + f16 d + f16 dmin
     q3_k, // 256 elems / 110 B: 32 B high bits + 64 B 2-bit quants + 12 B 6-bit scales + f16 d
@@ -180,6 +183,9 @@ pub const DType = enum {
             .i4, .w4a8, .nvfp4, .svdq4 => .{ .byte_size = null, .bit_size = 4, .block_elems = 1, .block_bytes = null },
             .w6a8 => .{ .byte_size = null, .bit_size = 6, .block_elems = 1, .block_bytes = null },
             .q4_0 => .{ .byte_size = null, .bit_size = null, .block_elems = 32, .block_bytes = 18 },
+            .q4_1 => .{ .byte_size = null, .bit_size = null, .block_elems = 32, .block_bytes = 20 },
+            .q5_0 => .{ .byte_size = null, .bit_size = null, .block_elems = 32, .block_bytes = 22 },
+            .q5_1 => .{ .byte_size = null, .bit_size = null, .block_elems = 32, .block_bytes = 24 },
             .q8_0 => .{ .byte_size = null, .bit_size = null, .block_elems = 32, .block_bytes = 34 },
             .q2_k => .{ .byte_size = null, .bit_size = null, .block_elems = 256, .block_bytes = 84 },
             .q3_k => .{ .byte_size = null, .bit_size = null, .block_elems = 256, .block_bytes = 110 },
@@ -215,6 +221,15 @@ pub const DType = enum {
     pub fn isBlockQuant(self: DType) bool {
         return self.info().block_bytes != null;
     }
+
+    /// Every ggml block-quantized format, in declaration order.
+    pub const block_quants: []const DType = blk: {
+        var out: []const DType = &.{};
+        for (std.enums.values(DType)) |dt| {
+            if (dt.isBlockQuant()) out = out ++ [_]DType{dt};
+        }
+        break :blk out;
+    };
 
     /// Elements per quantization block (1 for scalar dtypes).
     pub fn blockElems(self: DType) usize {

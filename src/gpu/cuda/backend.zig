@@ -2909,7 +2909,7 @@ pub const Backend = struct {
     pub fn quantKernelSupported(dt: dtypes.DType) bool {
         return switch (dt) {
             .q4_0, .q8_0, .q4_k, .q5_k, .q6_k, .iq4_nl, .iq4_xs, .q1_0, .q2_0_g64, .q2_0_g128 => true,
-            .q2_k, .q3_k, .iq2_xxs, .iq2_xs, .iq3_xxs, .iq3_s => true,
+            .q2_k, .q3_k, .iq2_xxs, .iq2_xs, .iq3_xxs, .iq3_s, .q4_1, .q5_0, .q5_1 => true,
             else => false,
         };
     }
@@ -2945,7 +2945,7 @@ pub const Backend = struct {
         // body the Vulkan arm runs (kernels/dual/quant.zig). It stages no scales in
         // shared, so the `cols` cap below is not its to obey.
         switch (dt) {
-            inline .q2_k, .q3_k, .iq2_xxs, .iq2_xs, .iq3_xxs, .iq3_s => |t| {
+            inline .q2_k, .q3_k, .iq2_xxs, .iq2_xs, .iq3_xxs, .iq3_s, .q4_1, .q5_0, .q5_1 => |t| {
                 const tbl = try self.iqTable(dt);
                 return self.dualRows("gemv_dual_" ++ @tagName(t), w_db, x, y, tbl, .{ @intCast(rows), @intCast(cols), 0, 0, 0, 0, 0 }, .{ scale, 0 }, (rows + 1) / 2);
             },
@@ -3079,17 +3079,14 @@ pub const Backend = struct {
     /// kernels still earn their keep. Nothing routes there unless `dual_decode`
     /// says so; on Vulkan, where the hand kernels lose, routing does.
     pub fn dualGemvSupported(dt: dtypes.DType) bool {
-        return switch (dt) {
-            .q2_k, .q3_k, .iq2_xxs, .iq2_xs, .iq3_xxs, .iq3_s, .q8_0, .q4_0, .iq4_nl, .iq4_xs, .q4_k, .q5_k, .q6_k, .q1_0, .q2_0_g64, .q2_0_g128 => true,
-            else => false,
-        };
+        return dt.isBlockQuant();
     }
 
     /// Whether the dual GEMV is this format's ONLY decode, so routing must take
     /// it rather than treat it as a choice.
     pub fn dualGemvOnly(dt: dtypes.DType) bool {
         return switch (dt) {
-            .q2_k, .q3_k, .iq2_xxs, .iq2_xs, .iq3_xxs, .iq3_s => true,
+            .q2_k, .q3_k, .iq2_xxs, .iq2_xs, .iq3_xxs, .iq3_s, .q4_1, .q5_0, .q5_1 => true,
             else => false,
         };
     }
@@ -3105,7 +3102,7 @@ pub const Backend = struct {
         const w_db = try self.cachedWeight(w_bytes);
         const tbl = try self.iqTable(dt);
         switch (dt) {
-            inline .q2_k, .q3_k, .iq2_xxs, .iq2_xs, .iq3_xxs, .iq3_s, .q8_0, .q4_0, .iq4_nl, .iq4_xs, .q4_k, .q5_k, .q6_k, .q1_0, .q2_0_g64, .q2_0_g128 => |t| try self.dualRows(
+            inline else => |t| if (comptime !t.isBlockQuant()) unreachable else try self.dualRows(
                 "gemv_dual_" ++ @tagName(t),
                 w_db,
                 x,
@@ -3116,7 +3113,6 @@ pub const Backend = struct {
                 // Two rows a subgroup (`quant.gemvQ2`).
                 (rows + 1) / 2,
             ),
-            else => unreachable,
         }
     }
 
@@ -3131,7 +3127,7 @@ pub const Backend = struct {
         const w_db = try self.cachedWeight(w_bytes);
         const tbl = try self.iqTable(dt);
         switch (dt) {
-            inline .q2_k, .q3_k, .iq2_xxs, .iq2_xs, .iq3_xxs, .iq3_s, .q8_0, .q4_0, .iq4_nl, .iq4_xs, .q4_k, .q5_k, .q6_k, .q1_0, .q2_0_g64, .q2_0_g128 => |t| try self.dualRows(
+            inline else => |t| if (comptime !t.isBlockQuant()) unreachable else try self.dualRows(
                 "gemv_dual_" ++ @tagName(t) ++ "_q8",
                 w_db,
                 self.q8_act,
@@ -3141,7 +3137,6 @@ pub const Backend = struct {
                 .{ scale, 0 },
                 rows,
             ),
-            else => unreachable,
         }
     }
 
@@ -3545,10 +3540,7 @@ pub const Backend = struct {
         const u = [7]u32{ @intCast(elems), 0, 0, 0, 0, 0, 0 };
         const tbl = try self.iqTable(dt);
         switch (dt) {
-            inline .q4_0, .q8_0, .q4_k, .q5_k, .q6_k, .iq4_nl, .iq4_xs, .q1_0, .q2_0_g64, .q2_0_g128,
-            .q2_k, .q3_k, .iq2_xxs, .iq2_xs, .iq3_xxs, .iq3_s,
-            => |t| try self.dualPairs("dequant_" ++ @tagName(t) ++ "_f16", w_db, self.fp8_w16, tbl, null, u, .{ 0, 0 }, elems),
-            else => return error.UnsupportedDtype,
+            inline else => |t| if (comptime !t.isBlockQuant()) return error.UnsupportedDtype else try self.dualPairs("dequant_" ++ @tagName(t) ++ "_f16", w_db, self.fp8_w16, tbl, null, u, .{ 0, 0 }, elems),
         }
         return self.fp8_w16;
     }
@@ -3562,10 +3554,7 @@ pub const Backend = struct {
         const u = [7]u32{ @intCast(elems), 0, 0, 0, 0, 0, 0 };
         const tbl = try self.iqTable(dt);
         switch (dt) {
-            inline .q4_0, .q8_0, .q4_k, .q5_k, .q6_k, .iq4_nl, .iq4_xs, .q1_0, .q2_0_g64, .q2_0_g128,
-            .q2_k, .q3_k, .iq2_xxs, .iq2_xs, .iq3_xxs, .iq3_s,
-            => |t| try self.dualPairs("dequant_" ++ @tagName(t) ++ "_bf16", w_db, self.fp8_w16, tbl, null, u, .{ 0, 0 }, elems),
-            else => return error.UnsupportedDtype,
+            inline else => |t| if (comptime !t.isBlockQuant()) return error.UnsupportedDtype else try self.dualPairs("dequant_" ++ @tagName(t) ++ "_bf16", w_db, self.fp8_w16, tbl, null, u, .{ 0, 0 }, elems),
         }
         return self.fp8_w16;
     }
@@ -8086,43 +8075,12 @@ fn testQuantWeightBytes(gpa: std.mem.Allocator, dt: dtypes.DType, rows: usize, c
     const rand = prng.random();
     const wbytes = try gpa.alloc(u8, dt.storageBytes(rows * cols));
     rand.bytes(wbytes);
-    const d16: u16 = 0x2A66; // 0.05
-    const min16: u16 = 0x251F; // 0.02
-    const bb = dt.blockBytes();
-    var off: usize = 0;
-    while (off < wbytes.len) : (off += bb) {
-        switch (dt) {
-            .q8_0, .q4_0 => std.mem.writeInt(u16, wbytes[off..][0..2], d16, .little),
-            .q4_k, .q5_k => {
-                std.mem.writeInt(u16, wbytes[off..][0..2], d16, .little);
-                std.mem.writeInt(u16, wbytes[off + 2 ..][0..2], min16, .little);
-            },
-            .q6_k => std.mem.writeInt(u16, wbytes[off + 208 ..][0..2], d16, .little),
-            // iq4_xs: d at +0, and the sub-block scales are 6 bits split across
-            // scales_h (+2) and scales_l (+4). Random bytes there are fine — a
-            // scale is `ls - 32`, so every code is legal — but scales_h's top
-            // 16-6*2 bits are padding ggml never reads, so leave the random
-            // bytes as they are and only pin d.
-            .iq4_xs => std.mem.writeInt(u16, wbytes[off..][0..2], d16, .little),
-            .q2_k => {
-                std.mem.writeInt(u16, wbytes[off + 80 ..][0..2], d16, .little);
-                std.mem.writeInt(u16, wbytes[off + 82 ..][0..2], min16, .little);
-            },
-            .q3_k => std.mem.writeInt(u16, wbytes[off + 108 ..][0..2], d16, .little),
-            // The codebook formats carry d at +0 and nothing else a random byte can
-            // make illegal: every grid index is masked to its table's size and every
-            // sign index to 7 bits, so the whole rest of the block is fair game.
-            .iq2_xxs, .iq2_xs, .iq3_xxs, .iq3_s => std.mem.writeInt(u16, wbytes[off..][0..2], d16, .little),
-            // Everything left carries a lone f16 scale at the block head.
-            .iq4_nl, .q1_0, .q2_0_g64, .q2_0_g128 => std.mem.writeInt(u16, wbytes[off..][0..2], d16, .little),
-            else => unreachable,
-        }
-    }
+    @import("tp_core").quants.pinScales(dt, wbytes, 0x2A66, 0x251F); // 0.05, 0.02
     return wbytes;
 }
 
-// Gated on a CUDA device: the six formats whose only device decode is the dual
-// kernel (kernels/dual/quant.zig), against ggml. Both entry points are checked,
+// Gated on a CUDA device: every block quant's dual kernel (kernels/dual/quant.zig)
+// against ggml. Both entry points are checked,
 // because they read `value` through different paths: the dequantizer walks the
 // tensor as one stream from byte 0, the GEMV points it at a row base, and a
 // row-base slip is invisible on a one-row weight.
@@ -8131,7 +8089,7 @@ fn testQuantWeightBytes(gpa: std.mem.Allocator, dt: dtypes.DType, rows: usize, c
 // it against, so a table that failed to upload, or landed at the wrong offset,
 // yields plausible small numbers rather than a fault. ggml is the only reference
 // that catches it.
-test "q2_k/q3_k/iq2_xxs/iq2_xs/iq3_xxs/iq3_s device decode matches ggml" {
+test "every block quant's dual device decode matches ggml" {
     const quants = @import("tp_core").quants;
     const gpa = std.testing.allocator;
     const be = Backend.init(gpa) catch return error.SkipZigTest;
@@ -8139,14 +8097,10 @@ test "q2_k/q3_k/iq2_xxs/iq2_xs/iq3_xxs/iq3_s device decode matches ggml" {
 
     const rows = 8;
     const cols = 512; // two super-blocks per row
-    // EVERY block quant, not just the six whose only decode this is: the rest
-    // also have a hand-written kernel, and comparing the two (`TP_DUAL_DECODE`,
-    // `vk-gemv-bench`) is meaningless unless both compute the same thing.
-    const dts = [_]dtypes.DType{
-        .q2_k,   .q3_k, .iq2_xxs, .iq2_xs, .iq3_xxs, .iq3_s,     .q8_0,
-        .q4_0,   .iq4_nl, .iq4_xs, .q4_k,  .q5_k,    .q6_k,      .q1_0,
-        .q2_0_g64, .q2_0_g128,
-    };
+    // Not just the formats whose only decode this is: the rest also have a
+    // hand-written kernel, and comparing the two (`TP_DUAL_DECODE`, `vk-gemv-bench`)
+    // is meaningless unless both compute the same thing.
+    const dts = dtypes.DType.block_quants;
 
     // ⚠️ Every weight stays alive to the end: the device weight cache keys on the
     // HOST POINTER, so a freed one's address serves the next dtype's upload.
@@ -9006,7 +8960,7 @@ test "opMatmulQuant matches CPU reference" {
     // Every weight buffer stays alive for the whole test: the device weight
     // cache is keyed by host pointer, so free-then-realloc at the same address
     // would alias a stale upload.
-    const dts = [_]dtypes.DType{ .q4_k, .iq4_xs };
+    const dts = [_]dtypes.DType{ .q4_k, .iq4_xs, .q4_1, .q5_0, .q5_1 };
     var ws: [dts.len][]u8 = undefined;
     inline for (dts, 0..) |dt, i| ws[i] = try testQuantWeightBytes(gpa, dt, rows, cols, 55 + i);
     defer for (ws) |w| gpa.free(w);

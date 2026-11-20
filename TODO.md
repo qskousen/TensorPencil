@@ -541,9 +541,13 @@
 - the CPU UNet (every CPU conv with checkpoint-order weights) decodes every conv weight to
   f32 on every forward, 2.2 GB of decode per SD1.5 forward: deliberate to keep quantized
   files small, but its cost against the GEMMs in a CPU render is unmeasured
-- the GGUF reader lacks the legacy ggml types Q4_1 (3), Q5_0 (6) and Q5_1 (7), which
-  stable-diffusion.cpp-style SD GGUFs mix in (`perfectdeliberate_v20-q3_k.gguf` fails with
-  `UnsupportedTensorType`). With one, `lora-restack-test` stage 7 also covers
-  `installSdLoras`' int8 `quantizeLora` failure path on CUDA, which no file here reaches
+- CUDA LLM embedding gathers are per-format hand kernels: `opEmbedGatherQuant` covers only
+  q8_0/q4_k/q5_k/q6_k/iq4_xs with `else => unreachable`, yet `qwen3_cuda.init` accepts an
+  iq4_nl `embed` (reads as a ReleaseFast crash; not run). q4_0/q4_1/q5_0/q5_1 embeddings have
+  no device gather either; one dual row-gather body would cover every block quant on both
+  backends
+- q4_1/q5_0/q5_1 have no CUDA int8 block decode (`blockQFormat`), MMQ or hand GEMV, so they
+  run the dual GEMV and the bf16 dequant route like q4_0; whether that matters for an LLM in
+  these formats is unmeasured
 - `lora-restack-test` stage 6 times include the text re-encode `setLoras` forces; time the
   denoise alone if the sidecar's own per-swap cost is wanted

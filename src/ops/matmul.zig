@@ -206,7 +206,7 @@ pub const Error = error{ UnsupportedDType, UnsupportedCheckpoint, QuantBackendUn
 pub fn supportsDType(dt: DType) bool {
     return switch (dt) {
         .f8_e4m3, .bf16, .f16, .f32, .i8, .i4, .w4a8, .w6a8, .nvfp4, .svdq4 => true,
-        .q4_0, .q8_0, .q2_k, .q3_k, .q4_k, .q5_k, .q6_k, .iq4_nl, .iq4_xs, .iq2_xxs, .iq2_xs, .iq3_xxs, .iq3_s, .q1_0, .q2_0_g64 => have_ggml,
+        .q4_0, .q4_1, .q5_0, .q5_1, .q8_0, .q2_k, .q3_k, .q4_k, .q5_k, .q6_k, .iq4_nl, .iq4_xs, .iq2_xxs, .iq2_xs, .iq3_xxs, .iq3_s, .q1_0, .q2_0_g64 => have_ggml,
         // q2_0_g128 decodes natively (quants.dequantQ2_0G128), so it needs no ggml.
         .q2_0_g128 => true,
         else => false,
@@ -440,7 +440,7 @@ fn matmulExact(
     if (bias) |b| std.debug.assert(b.len == w.rows);
     switch (w.dtype) {
         .f8_e4m3, .bf16, .f16, .f32, .i8, .i4, .w4a8, .w6a8, .nvfp4, .svdq4 => {},
-        .q4_0, .q8_0, .q2_k, .q3_k, .q4_k, .q5_k, .q6_k, .iq4_nl, .iq4_xs, .iq2_xxs, .iq2_xs, .iq3_xxs, .iq3_s, .q1_0, .q2_0_g64 => {
+        .q4_0, .q4_1, .q5_0, .q5_1, .q8_0, .q2_k, .q3_k, .q4_k, .q5_k, .q6_k, .iq4_nl, .iq4_xs, .iq2_xxs, .iq2_xs, .iq3_xxs, .iq3_s, .q1_0, .q2_0_g64 => {
             if (have_ggml) {
                 // ggml rows are whole blocks; block-aligned k-slicing depends on it.
                 std.debug.assert(w.cols % w.dtype.blockElems() == 0);
@@ -839,7 +839,7 @@ fn packedTask(
         inline .f8_e4m3, .bf16, .f16, .f32, .i8 => |dt| {
             packedTaskTyped(dt, y, x, m, w, bias, row_start, row_end, panel, tok);
         },
-        inline .q4_0, .q8_0, .q2_k, .q3_k, .q4_k, .q5_k, .q6_k, .iq4_nl, .iq4_xs, .iq2_xxs, .iq2_xs, .iq3_xxs, .iq3_s, .q1_0, .q2_0_g64, .q2_0_g128 => |dt| {
+        inline .q4_0, .q4_1, .q5_0, .q5_1, .q8_0, .q2_k, .q3_k, .q4_k, .q5_k, .q6_k, .iq4_nl, .iq4_xs, .iq2_xxs, .iq2_xs, .iq3_xxs, .iq3_s, .q1_0, .q2_0_g64, .q2_0_g128 => |dt| {
             packedTaskBlock(dt, y, x, m, w, bias, row_start, row_end, panel, tok);
         },
         else => unreachable, // validated in matmul()
@@ -1766,8 +1766,8 @@ fn testBlockQuantAgainstNaive(m: usize, rows: usize, cols: usize, dt: DType, wit
             // bytes are sign bits / 2-bit codes, so random ones need no pinning
             // (every bit pattern is a valid quant and there is no per-sub-block
             // scale to blow up).
-            .q8_0, .q1_0, .q2_0_g64, .q2_0_g128 => std.mem.writeInt(u16, wbytes[off..][0..2], d16, .little),
-            .q4_k, .q5_k => {
+            .q8_0, .q1_0, .q2_0_g64, .q2_0_g128, .q5_0 => std.mem.writeInt(u16, wbytes[off..][0..2], d16, .little),
+            .q4_k, .q5_k, .q4_1, .q5_1 => {
                 std.mem.writeInt(u16, wbytes[off..][0..2], d16, .little);
                 std.mem.writeInt(u16, wbytes[off + 2 ..][0..2], min16, .little);
             },
@@ -1851,6 +1851,15 @@ test "matmul block quants packed path" {
     try testBlockQuantAgainstNaive(37, NR + 5, KC + 256, .q4_k, false);
     try testBlockQuantAgainstNaive(19, 33, 512, .q5_k, true);
     try testBlockQuantAgainstNaive(small_m_max, NR, KC + 256, .q6_k, false);
+}
+
+test "matmul q4_1, q5_0 and q5_1 on both paths" {
+    // Their ggml vec_dot pairs with a Q8_1 activation, not the Q8_0 of q4_0.
+    for ([_]DType{ .q4_1, .q5_0, .q5_1 }) |dt| {
+        try testBlockQuantAgainstNaive(1, 9, 64, dt, false);
+        try testBlockQuantAgainstNaive(3, 12, 256, dt, true);
+        try testBlockQuantAgainstNaive(37, NR + 5, KC + 32, dt, false);
+    }
 }
 
 test "matmul q1_0 on both paths" {

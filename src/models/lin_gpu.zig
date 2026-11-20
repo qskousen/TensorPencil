@@ -1070,17 +1070,13 @@ fn llmRoute(c: Caps, w: Weight, m: usize) ?Route {
 const full: Caps = .{ .f16w = true, .bf16w = true, .i8 = true, .i4dec = true, .w4a8dec = true, .nvfp4dec = true, .coop_fp8 = true, .wo_pack = true, .f32_gemm = true };
 
 test "every block quant is raw, and the dual GEMV is its decode" {
-    for ([_]DType{
-        .q8_0,    .q4_0,   .iq4_nl,  .iq4_xs, .q2_k,     .q3_k,
-        .q4_k,    .q5_k,   .q6_k,    .q1_0,   .q2_0_g64, .q2_0_g128,
-        .iq2_xxs, .iq2_xs, .iq3_xxs, .iq3_s,
-    }) |dt|
+    for (DType.block_quants) |dt|
         try std.testing.expect(gpu.Context.dequantOnly(dt) and gpu.Context.dualGemv(dt));
     try std.testing.expect(!gpu.Context.dequantOnly(.bf16) and !gpu.Context.dualGemv(.bf16));
 }
 
 test "a block quant decodes through the dual GEMV and prefills through the coop GEMM" {
-    for ([_]DType{ .q8_0, .q4_k, .q5_k, .q6_k, .iq4_nl, .iq4_xs, .q4_0, .q1_0, .q2_0_g64, .q2_0_g128, .iq3_s }) |dt|
+    for (DType.block_quants) |dt|
         try std.testing.expectEqual(@as(?Route, .gemv_dual), llmRoute(Caps.none, fake(dt, 4096, 4096), 1));
     // A small batch takes the grouped dual GEMV, a long one the coop GEMM or nothing.
     const q4 = fake(.q4_k, 4096, 4096);
