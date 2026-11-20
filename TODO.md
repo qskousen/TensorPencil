@@ -541,5 +541,9 @@
 - the CPU UNet (every CPU conv with checkpoint-order weights) decodes every conv weight to
   f32 on every forward, 2.2 GB of decode per SD1.5 forward: deliberate to keep quantized
   files small, but its cost against the GEMMs in a CPU render is unmeasured
-- SD LoRA `dropLoras` still calls `gpu_ctx.evictWeights()` (the whole Vulkan cache) where
-  `evictLoraStack` now range-evicts every factor; switch it and measure the re-upload saved
+- the GGUF reader lacks the legacy ggml types Q4_1 (3), Q5_0 (6) and Q5_1 (7), which
+  stable-diffusion.cpp-style SD GGUFs mix in (`perfectdeliberate_v20-q3_k.gguf` fails with
+  `UnsupportedTensorType`). With one, `lora-restack-test` stage 7 also covers
+  `installSdLoras`' int8 `quantizeLora` failure path on CUDA, which no file here reaches
+- `lora-restack-test` stage 6 times include the text re-encode `setLoras` forces; time the
+  denoise alone if the sidecar's own per-swap cost is wanted

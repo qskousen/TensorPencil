@@ -5558,8 +5558,7 @@ pub const Session = struct {
     fn dropLoras(self: *Session) void {
         self.detachLoras();
         if (self.sd()) |m| if (m.lora) |sl| {
-            if (self.cu_be) |be| for (&sl.stacks) |*st| st.forEachFactorBytes(be, evictFactorBytes);
-            if (self.gpu_ctx) |c| c.evictWeights();
+            for (&sl.stacks) |*st| self.evictLoraStack(st);
             sl.deinit(self.gpa);
             self.gpa.destroy(sl);
             m.lora = null;
@@ -5649,11 +5648,6 @@ pub const Session = struct {
             }
         }
 
-        self.lora_sts = sts;
-        m.lora = sl;
-        m.unet.lora = if (sl.stacks[0].index.count() > 0) &sl.stacks[0] else null;
-        m.clip.lora = if (sl.stacks[1].index.count() > 0) &sl.stacks[1] else null;
-        if (m.clip_g) |*g| g.lora = if (sl.stacks[2].index.count() > 0) &sl.stacks[2] else null;
         // The int8 A each device linear's own staged activation can feed.
         if (self.cu_be != null) {
             try lin_cuda.quantizeLora(gpa, &sl.stacks[0], m.unet.device_lins, lin_cuda.blockq_gemm, .w8a8);
@@ -5661,6 +5655,14 @@ pub const Session = struct {
             if (m.clip_g) |*g| try lin_cuda.quantizeLora(gpa, &sl.stacks[2], g.device_lins, lin_cuda.encoder_gemm, lin_cuda.dual_lin.encoderInt8());
         }
         try note(progress, "  lora: {d} keys over {d} file(s), {d} MB\n", .{ applied, specs.len, sl.bytes() >> 20 });
+
+        // Published last: a failure above frees `sl` and `sts` in the errdefers, so
+        // the session must not point at them until nothing can fail.
+        self.lora_sts = sts;
+        m.lora = sl;
+        m.unet.lora = if (sl.stacks[0].index.count() > 0) &sl.stacks[0] else null;
+        m.clip.lora = if (sl.stacks[1].index.count() > 0) &sl.stacks[1] else null;
+        if (m.clip_g) |*g| g.lora = if (sl.stacks[2].index.count() > 0) &sl.stacks[2] else null;
     }
 
     /// The component stores a LoRA's key map reads, resolved afresh; `views`
@@ -5723,6 +5725,19 @@ pub const Session = struct {
             // Three stacks, attached by `installSdLoras`, which `installLoras` routes to.
             .sd15, .sdxl => unreachable,
         }
+    }
+
+    /// Whether a stack is installed; reads only the pointers, so it is safe to ask
+    /// after a failed `setLoras`.
+    pub fn hasLoras(self: *const Session) bool {
+        switch (self.models) {
+            .sd15, .sdxl => |*m| {
+                const g = if (m.clip_g) |*c| c.lora != null else false;
+                if (m.lora != null or m.unet.lora != null or m.clip.lora != null or g) return true;
+            },
+            else => {},
+        }
+        return self.lora != null or self.lora_sts.len > 0;
     }
 
     /// Resident factor bytes of the installed stack, 0 when there is none. What a
@@ -5827,8 +5842,11 @@ pub const Session = struct {
         return self.step_upload.load(.acquire);
     }
 
-    fn weightUploads(self: *const Session) u64 {
-        return if (self.cu_be) |b| b.weightUploadBytes() else 0;
+    /// Weight bytes the device caches have uploaded so far, on either backend.
+    pub fn weightUploads(self: *const Session) u64 {
+        if (self.cu_be) |b| return b.weightUploadBytes();
+        if (self.gpu_ctx) |c| return c.weight_upload_bytes;
+        return 0;
     }
 
     fn cachedWeightBytes(self: *const Session) u64 {

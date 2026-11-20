@@ -11848,10 +11848,14 @@ fn loraScheduleTest(io: Io, stdout: *Io.Writer, ckpt: []const u8, lora_path: []c
 /// `lora-restack-test <ckpt> <lora>`: swap a LoRA stack on a LIVE session and
 /// prove the swap is both real and clean. Non-zero exit on either failure.
 ///
-/// Three renders of one prompt at one seed through ONE resident session:
+/// Renders of one prompt at one seed through ONE resident session:
 ///
 ///   1. with the sidecar   2. after `setLoras(&.{})`   3. after putting it back
 ///   4. with the dial moved on the live session   5. a stack installed at that dial
+///   6. repeated renders with no swap, after a swap, and after a swap plus a
+///      whole-cache drop, whose uploads show a swap re-uploads only its stack
+///   7. installs failed at chosen allocations, each of which must leave nothing
+///      attached, then one that must render what the fresh stack did
 ///
 /// and the two checks that matter are different defects.
 ///
@@ -11903,7 +11907,8 @@ fn loraRestackTest(arena: std.mem.Allocator, io: Io, stdout: *Io.Writer, ckpt: [
     try stdout.print("== lora-restack-test ==\nckpt: {s}\nlora: {s}\n", .{ ckpt, lora_path });
     // A real allocator, not `arena`: a merged family re-merges gigabytes per swap
     // and every one must come back, or the test measures its own harness.
-    var sess = pipeline.Session.init(io, std.heap.smp_allocator, opts, stdout) catch |err| {
+    var fault: FaultAllocator = .{ .child = std.heap.smp_allocator };
+    var sess = pipeline.Session.init(io, fault.allocator(), opts, stdout) catch |err| {
         // Not a pass: a test that could not load has tested nothing.
         try stdout.print("cannot load: {t}\n", .{err});
         try stdout.flush();
@@ -11945,9 +11950,86 @@ fn loraRestackTest(arena: std.mem.Allocator, io: Io, stdout: *Io.Writer, ckpt: [
     const dial_exact = std.mem.eql(u8, dialed.rgb, fresh.rgb);
     const dial_moves = !std.mem.eql(u8, dialed.rgb, a);
 
+    // What a swap costs the render after it, against no swap and against dropping
+    // every device weight. Arms alternate order per rep so drift lands on both.
+    const Arm = enum { none, swap, full };
+    const reps = 3;
+    var up_max: [3]u64 = @splat(0);
+    var up_min: [3]u64 = @splat(std.math.maxInt(u64));
+    var ms_sum: [3]f64 = @splat(0);
+    var arms_exact = true;
+    for (0..reps) |r| {
+        const order: [3]Arm = if (r % 2 == 0) .{ .none, .swap, .full } else .{ .full, .swap, .none };
+        for (order) |arm| {
+            if (arm != .none) try sess.setLoras(io, &at04);
+            if (arm == .full) {
+                if (sess.cu_be) |b| {
+                    b.bindThread();
+                    b.evictWeights();
+                }
+                if (sess.gpu_ctx) |c| c.evictWeights();
+            }
+            const up0 = sess.weightUploads();
+            const t0 = Io.Clock.real.now(io);
+            var img = try sess.generate(opts, null);
+            defer img.deinit(arena);
+            const ms = @as(f64, @floatFromInt(Io.Clock.real.now(io).nanoseconds - t0.nanoseconds)) / 1e6;
+            const up = sess.weightUploads() - up0;
+            const i = @intFromEnum(arm);
+            up_max[i] = @max(up_max[i], up);
+            up_min[i] = @min(up_min[i], up);
+            ms_sum[i] += ms;
+            arms_exact = arms_exact and std.mem.eql(u8, img.rgb, fresh.rgb);
+        }
+    }
+    // A model that re-streams every render uploads as much with no swap as after a
+    // full drop, and then there is no cache for a swap to keep.
+    const full_extra = up_min[2] -| up_max[0];
+    const swap_extra = up_max[1] -| up_min[0];
+    const keeps_moot = full_extra < stack_bytes;
+    const swap_keeps = keeps_moot or 2 * swap_extra < full_extra;
+
     // Half the stack, so ordinary workspace jitter cannot trip either way. The
     // defect this separates from noise is a WHOLE stack, not a few MB.
     const slack = stack_bytes / 2;
+
+    // A failed install must leave the session with nothing attached: a pointer left
+    // into the freed stack is a use-after-free on the next render and a double free
+    // on the next swap. The tail allocations are the ones made after the stack is
+    // built, which is where publishing too early shows.
+    const n0 = fault.count.load(.monotonic);
+    try sess.setLoras(io, &at04);
+    const n_allocs = fault.count.load(.monotonic) - n0;
+    var points: [40]u64 = undefined;
+    var n_points: usize = 0;
+    for ([_]u64{ 0, n_allocs / 4, n_allocs / 2, 3 * n_allocs / 4 }) |k| {
+        points[n_points] = k;
+        n_points += 1;
+    }
+    for (0..@min(n_allocs, points.len - n_points)) |i| {
+        points[n_points] = n_allocs - 1 - i;
+        n_points += 1;
+    }
+    var injected: usize = 0;
+    for (points[0..n_points]) |k| {
+        fault.fail_at.store(fault.count.load(.monotonic) + k, .monotonic);
+        const r = sess.setLoras(io, &at04);
+        fault.fail_at.store(std.math.maxInt(u64), .monotonic);
+        r catch |err| {
+            injected += 1;
+            if (sess.hasLoras()) {
+                // Not another swap: that would free the dangling stack a second time.
+                try stdout.print("FAIL: an install failed at allocation {d} of {d} ({t}) left a stack attached\n", .{ k + 1, n_allocs, err });
+                try stdout.flush();
+                std.process.exit(1);
+            }
+        };
+    }
+    try sess.setLoras(io, &at04);
+    var after_faults = try sess.generate(opts, null);
+    defer after_faults.deinit(arena);
+    const faults_exact = std.mem.eql(u8, after_faults.rgb, fresh.rgb);
+    const faults_no_leak = sess.deviceUsed() < vram_with2 + slack;
     const removed_differs = !std.mem.eql(u8, a, without.rgb);
     const restored_exact = std.mem.eql(u8, a, with2.rgb);
     const freed = vram_without + slack < vram_with1;
@@ -11963,8 +12045,19 @@ fn loraRestackTest(arena: std.mem.Allocator, io: Io, stdout: *Io.Writer, ckpt: [
     try stdout.print("putting it back does not grow VRAM: {s}\n", .{if (no_leak) "yes" else "NO"});
     try stdout.print("moving the dial changes the image: {s}\n", .{if (dial_moves) "yes" else "NO"});
     try stdout.print("a moved dial renders what a fresh stack at that strength renders: {s}\n", .{if (dial_exact) "yes" else "NO"});
+    try stdout.print("\nthe render after ({d} reps, uploads min-max MB, mean ms):\n", .{reps});
+    for ([_][]const u8{ "no swap", "a swap", "a swap and a whole-cache drop" }, 0..) |name, i| {
+        try stdout.print("  {s}: {d}-{d} MB, {d:.0} ms\n", .{ name, up_min[i] >> 20, up_max[i] >> 20, ms_sum[i] / reps });
+    }
+    try stdout.print("every one renders what a fresh stack renders: {s}\n", .{if (arms_exact) "yes" else "NO"});
+    try stdout.print("\ninstalls failed at {d} of {d} allocations, each leaving nothing attached\n", .{ injected, n_allocs });
+    try stdout.print("an install after them renders what a fresh stack renders: {s}\n", .{if (faults_exact) "yes" else "NO"});
+    try stdout.print("and holds no more VRAM than one stack: {s}\n", .{if (faults_no_leak) "yes" else "NO"});
+    if (keeps_moot) {
+        try stdout.print("a swap keeps the model's weights: moot, this model re-uploads every render\n", .{});
+    } else try stdout.print("a swap keeps the model's weights: {s}\n", .{if (swap_keeps) "yes" else "NO"});
 
-    if (!removed_differs or !restored_exact or !freed or !no_leak or !dial_moves or !dial_exact) {
+    if (!removed_differs or !restored_exact or !freed or !no_leak or !dial_moves or !dial_exact or !arms_exact or !swap_keeps or injected == 0 or !faults_exact or !faults_no_leak) {
         // Say WHICH: the four mean different things, and only the last two can
         // see a missing eviction.
         if (!removed_differs) try stdout.print("FAIL: the LoRA is not reaching the forward at all\n", .{});
@@ -11973,11 +12066,49 @@ fn loraRestackTest(arena: std.mem.Allocator, io: Io, stdout: *Io.Writer, ckpt: [
         if (!no_leak) try stdout.print("FAIL: the swap leaked a stack's worth of VRAM (missing device eviction)\n", .{});
         if (!dial_moves) try stdout.print("FAIL: moving the dial does not reach the forward\n", .{});
         if (!dial_exact) try stdout.print("FAIL: a moved dial is not the strength it claims\n", .{});
+        if (!arms_exact) try stdout.print("FAIL: a render after a swap or a cache drop differs from a fresh stack's\n", .{});
+        if (!swap_keeps) try stdout.print("FAIL: a swap re-uploads the model, not just the stack\n", .{});
+        if (injected == 0) try stdout.print("FAIL: no injected allocation failure reached an install\n", .{});
+        if (!faults_exact) try stdout.print("FAIL: an install after failed ones renders differently\n", .{});
+        if (!faults_no_leak) try stdout.print("FAIL: failed installs left device memory behind\n", .{});
         try stdout.flush();
         std.process.exit(1);
     }
     try stdout.print("ok\n", .{});
 }
+
+/// Forwards to `child`, failing every allocation from the `fail_at`-th on; the count
+/// is shared by every thread the session runs.
+const FaultAllocator = struct {
+    child: std.mem.Allocator,
+    count: std.atomic.Value(u64) = .init(0),
+    fail_at: std.atomic.Value(u64) = .init(std.math.maxInt(u64)),
+
+    fn allocator(self: *FaultAllocator) std.mem.Allocator {
+        return .{ .ptr = self, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
+    }
+
+    fn alloc(ctx: *anyopaque, len: usize, a: std.mem.Alignment, ra: usize) ?[*]u8 {
+        const self: *FaultAllocator = @ptrCast(@alignCast(ctx));
+        if (self.count.fetchAdd(1, .monotonic) >= self.fail_at.load(.monotonic)) return null;
+        return self.child.rawAlloc(len, a, ra);
+    }
+
+    fn resize(ctx: *anyopaque, memory: []u8, a: std.mem.Alignment, new_len: usize, ra: usize) bool {
+        const self: *FaultAllocator = @ptrCast(@alignCast(ctx));
+        return self.child.rawResize(memory, a, new_len, ra);
+    }
+
+    fn remap(ctx: *anyopaque, memory: []u8, a: std.mem.Alignment, new_len: usize, ra: usize) ?[*]u8 {
+        const self: *FaultAllocator = @ptrCast(@alignCast(ctx));
+        return self.child.rawRemap(memory, a, new_len, ra);
+    }
+
+    fn free(ctx: *anyopaque, memory: []u8, a: std.mem.Alignment, ra: usize) void {
+        const self: *FaultAllocator = @ptrCast(@alignCast(ctx));
+        self.child.rawFree(memory, a, ra);
+    }
+};
 
 /// `lora-vk-test`: the Vulkan sidecar (`lora_gpu.apply`) against the host apply, on the
 /// fused-linear shapes `lora-cuda-test` uses and every rank real files ship. No

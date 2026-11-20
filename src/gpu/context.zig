@@ -1951,6 +1951,8 @@ pub const Context = struct {
     /// Device-local transposed weight buffers, keyed by host weight pointer,
     /// LRU-evicted when the device memory budget runs out.
     weights: std.AutoHashMapUnmanaged(WeightKey, WeightEntry) = .empty,
+    /// Bytes the weight and `smallBuffer` caches have uploaded so far, re-uploads included.
+    weight_upload_bytes: u64 = 0,
     /// Contiguous weight groups (a MoE layer's experts, one GGUF tensor), sorted by
     /// address: a weight inside one binds as a view of the group's single buffer,
     /// which keeps a model with thousands of experts under the driver's allocation
@@ -3453,14 +3455,14 @@ pub const Context = struct {
         return .{ .buf = buf, .mem = mem, .size = size };
     }
 
-    /// Central device-buffer free, keeps `device_used` honest. All
-    /// DeviceBuffer teardown must route through here.
     /// Wait until the device has finished everything submitted, so a buffer it may
     /// still be reading can be destroyed.
     pub fn waitIdle(self: *Context) void {
         _ = self.d.DeviceWaitIdle(self.device);
     }
 
+    /// Central device-buffer free, keeps `device_used` honest. All
+    /// DeviceBuffer teardown must route through here.
     fn freeDeviceBuffer(self: *Context, db: DeviceBuffer) void {
         self.d.DestroyBuffer(self.device, db.buf, null);
         self.d.FreeMemory(self.device, db.mem, null);
@@ -3504,6 +3506,7 @@ pub const Context = struct {
         var db = uploaded;
         if (self.weight_tag) |t| self.retag(&db, t);
         self.noise_id_next +%= 1;
+        self.weight_upload_bytes += db.size;
         try self.weights.put(self.gpa, key, .{ .db = db, .last_use = self.use_counter, .pinned = self.pinNew(pin_bytes), .noise_id = self.noise_id_next, .stamp = host_stamp.take(key.bytes()) });
     }
 
@@ -4048,6 +4051,7 @@ pub const Context = struct {
         }
         try self.tensorUpload(db, bytes);
         try self.small_bufs.put(self.gpa, key, .{ .db = db, .stamp = host_stamp.take(bytes) });
+        self.weight_upload_bytes += db.size;
         return db.buf;
     }
 
@@ -7326,9 +7330,9 @@ pub const Context = struct {
         return count;
     }
 
-    /// Drop a cached weight buffer (e.g. when its model is unloaded).
+    /// Drop every cached weight and `smallBuffer` vector.
     pub fn evictWeights(self: *Context) void {
-        _ = self.d.DeviceWaitIdle(self.device);
+        self.idleForFree();
         var it = self.weights.valueIterator();
         while (it.next()) |wb| {
             self.freeDeviceBuffer(wb.db);
@@ -7342,13 +7346,6 @@ pub const Context = struct {
         self.small_bufs.clearRetainingCapacity();
     }
 
-    /// Evict cached weights LRU-first, INCLUDING pinned ones (under VAE-decode
-    /// memory pressure the resident DiT pin must yield), until at least `want`
-    /// bytes are freed or nothing more is evictable; return the bytes freed.
-    /// The "make just enough room, keep the rest resident" counterpart to the
-    /// full `evictWeights` nuke: used on a VAE-decode OOM so the untouched
-    /// weights stay cached instead of being dropped and re-uploaded. Dropped
-    /// weights re-upload from their mmap on next use.
     /// Free the device copy of every weight and `smallBuffer` vector uploaded from
     /// anywhere inside `bytes`, in every layout. A LoRA's B factor is uploaded by row ranges, each keyed on its
     /// inner pointer, so evicting `bytes.ptr` alone would leave those to be served to
@@ -7459,6 +7456,10 @@ pub const Context = struct {
         }
     }
 
+    /// Evict cached weights LRU-first, INCLUDING pinned ones (under VAE-decode
+    /// memory pressure the resident DiT pin must yield), until at least `want`
+    /// bytes are freed or nothing more is evictable; return the bytes freed.
+    /// Used on a VAE-decode OOM, so the untouched weights stay cached.
     pub fn evictToFree(self: *Context, want: u64) u64 {
         if (want == 0) return 0;
         if (self.batching) self.flushBatch() catch {};

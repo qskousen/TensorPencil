@@ -633,6 +633,7 @@ pub fn sidecars(gpa: std.mem.Allocator, m: Model, store: WeightStore, path: []co
         const db: ?adapter.Base = if (p.dora != null) try adapter.baseOf(gpa, base) else null;
         defer if (db) |b| gpa.free(b.w);
         const term = termFor(gpa, alloc, p, db, shape, out_rows, t.row_off) catch |err| {
+            if (err == error.OutOfMemory) return err;
             const what = if (err == error.UnsupportedLora) "DoRA over LoKr, which the sidecar does not apply" else "a shape this weight cannot take";
             std.log.err("lora: {s}: {s} is {s} ({t})", .{ path, e.key_ptr.*, what, err });
             return if (err == error.UnsupportedLora) error.UnsupportedLora else err;
