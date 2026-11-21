@@ -209,14 +209,24 @@
 - vulkan diffusion pinning (`gpu/weight_pin.zig`): validate on the AMD and Intel boxes, a
   `--vram-budget` render against the fit render, byte-identical. RADV's and Intel's
   `VK_EXT_memory_budget` numbers feed `pin_floor` and are unchecked there
-- diffusion: cfg lockstep (`models/cfg_lanes.zig`) covers SD1.5/SDXL and krea2. Every other
-  family runs two forwards per step and streams each weight twice under a budget: zimage, anima,
+- diffusion: cfg lockstep (`models/cfg_lanes.zig`) covers SD1.5/SDXL, krea2, Z-Image and Anima.
+  Every other family runs two forwards per step and streams each weight twice under a budget:
   mageflow (two streams), moss_image, qwen_image21 (target pass), fibo2, fibo, sensenova (canvas
   pass), minimax_h3_image. Per family: name the state carried between blocks as
   `Workspace.lane_fields`, wrap each block in `ls.each`, read buffers off the workspace at each
   call (a copied handle struct goes stale when a lane swaps), add `initLane` / `laneBytes` /
-  `forwardLanes`, wire `predict*` like krea2's `predictRaw`, and gate with
-  `cfg-lockstep-test <ckpt> --text-encoder P` on both backends
+  `forwardLanes`, wire `predict*` like krea2's `predictRaw`, run a stage once when its inputs are
+  the same for every lane (Z-Image's noise refiner), and gate with
+  `cfg-lockstep-test <ckpt> --text-encoder P [--negative T]` on both backends
+- diffusion: Z-Image refuses cfg (`error.CondLengthMismatch` in `Session.denoiser`) when the prompt
+  and the negative pad to different 32-row caption buckets, so a short negative against a long
+  prompt cannot render. Check what ComfyUI does (separate passes with their own image positions,
+  or a repeat to a common length) and match it; if each lane keeps its own positions, lockstep's
+  shared noise refiner must become per lane (`img_d` a lane field)
+- diffusion: `auto` cfg lockstep is taken only when the denoiser streams, but on Z-Image it also
+  saves the second noise-refiner pass (fit case CUDA 2.314 -> 2.230 s/step, Vulkan 13.70 -> 13.21,
+  one ABC/CBA pass). Let `auto` take lockstep in the fit case for a family whose lockstep skips
+  work, when the lane fits
 - diffusion: under lockstep the step-2 replan leaves a window of four largest weights (Vulkan
   SDXL 1024 at 5 GiB: 184 MB of pins demoted). Sizing it by the largest lockstep block (~95 MB,
   from shapes) could keep ~140 MB more pinned; unmeasured

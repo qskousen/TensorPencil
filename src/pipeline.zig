@@ -294,7 +294,7 @@ pub const LoraSpec = struct {
 /// How a cfg render runs its cond and uncond forwards: one after the other, or block by
 /// block in lockstep so a streamed weight is fetched once per step (`cfg_lanes`). Both
 /// give the same bits; `auto` takes lockstep when the pin plan streams more than the
-/// second lane costs. Only SD and krea2 have a lockstep forward yet.
+/// second lane costs. SD, krea2, Z-Image and Anima have a lockstep forward.
 pub const CfgLockstep = enum { auto, on, off };
 
 pub const Options = struct {
@@ -2712,12 +2712,17 @@ pub const Denoiser = struct {
     /// Padded caption length, i.e. how many rows of the joint sequence the text half
     /// occupies. The image half starts here.
     zi_cap_padded: usize = 0,
-    /// Z-Image's Vulkan state, when the device can run its GEMMs. Null means the
-    /// trunk runs on the CPU, which is also the case on every CUDA backend, which
-    /// has no Z-Image forward at all yet.
+    /// Z-Image's Vulkan state, when the device can run its GEMMs. Null (with the CUDA
+    /// state below null too) means the trunk runs on the CPU.
     zi_vk: ?zimage_gpu.Session = null,
     zi_vk_neg: ?zimage_gpu.Session = null,
     zi_vk_ws: ?zimage_gpu.Workspace = null,
+    /// The negative session's lane when Z-Image's or Anima's two forwards run in
+    /// lockstep (`cfg_lanes`); null runs them one after the other.
+    zi_vk_lane: ?zimage_gpu.Workspace = null,
+    zi_cu_lane: ?zimage_cuda.Workspace = null,
+    an_vk_lane: ?anima_gpu.Workspace = null,
+    an_cu_lane: ?anima_cuda.Workspace = null,
     /// Mage-Flow's device state, when the backend can run its GEMMs. Null means
     /// the trunk runs on the CPU.
     mf_cu: ?mageflow_cuda.Session = null,
@@ -2809,6 +2814,10 @@ pub const Denoiser = struct {
         if (self.zi_vk) |*x| x.deinit(gpa, self.sess.gpu_ctx.?);
         if (self.zi_vk_neg) |*x| x.deinit(gpa, self.sess.gpu_ctx.?);
         if (self.zi_vk_ws) |*w| w.deinit(self.sess.gpu_ctx.?);
+        if (self.zi_vk_lane) |*w| w.deinit(self.sess.gpu_ctx.?);
+        if (self.zi_cu_lane) |*w| w.deinit(self.sess.cu_be.?);
+        if (self.an_vk_lane) |*w| w.deinit(self.sess.gpu_ctx.?);
+        if (self.an_cu_lane) |*w| w.deinit(self.sess.cu_be.?);
         if (self.mf_cu) |*x| x.deinit(gpa, self.sess.cu_be.?);
         if (self.mf_cu_neg) |*x| x.deinit(gpa, self.sess.cu_be.?);
         if (self.mf_cu_ws) |*w| w.deinit(self.sess.cu_be.?);
@@ -3249,6 +3258,14 @@ pub const Denoiser = struct {
         std.debug.assert(v_out.len == zimage.latent_channels * self.lat_h * self.lat_w);
         std.debug.assert(latent.len == v_out.len);
 
+        if (self.zi_cu_lane) |*lane| {
+            try zimage_cuda.forwardLanes(dit, s.cu_be.?, &.{ &self.zi_cu.?, &self.zi_cu_neg.? }, &self.zi_cu_ws.?, lane[0..1], s.io, gpa, &.{ v_out, self.v_neg.? }, latent, sigma, cancel);
+            return sampler.applyCfg(v_out, self.v_neg.?, self.cfg);
+        }
+        if (self.zi_vk_lane) |*lane| {
+            try zimage_gpu.forwardLanes(dit, s.gpu_ctx.?, &.{ &self.zi_vk.?, &self.zi_vk_neg.? }, &self.zi_vk_ws.?, lane[0..1], s.io, gpa, &.{ v_out, self.v_neg.? }, latent, sigma, cancel);
+            return sampler.applyCfg(v_out, self.v_neg.?, self.cfg);
+        }
         if (self.zi_cu) |*cu| {
             const b = s.cu_be.?;
             try zimage_cuda.forward(dit, b, cu, &self.zi_cu_ws.?, s.io, gpa, v_out, latent, sigma, cancel);
@@ -3322,6 +3339,14 @@ pub const Denoiser = struct {
         // the host forward rather than silently rendering the wrong prompt.
         const scheduled = (self.cond_pos.sched != null and self.cond_pos.data.ptr != cp.data.ptr);
         if (!scheduled) {
+            if (self.an_cu_lane) |*lane| {
+                try anima_cuda.forwardLanes(dit, s.cu_be.?, &.{ &self.an_cu.?, &self.an_cu_neg.? }, &self.an_cu_ws.?, lane[0..1], s.io, gpa, &.{ v_out, self.v_neg.? }, latent, sigma, cancel);
+                return sampler.applyCfg(v_out, self.v_neg.?, self.cfg);
+            }
+            if (self.an_vk_lane) |*lane| {
+                try anima_gpu.forwardLanes(dit, s.gpu_ctx.?, &.{ &self.an_vk.?, &self.an_vk_neg.? }, &self.an_vk_ws.?, lane[0..1], s.io, gpa, &.{ v_out, self.v_neg.? }, latent, sigma, cancel);
+                return sampler.applyCfg(v_out, self.v_neg.?, self.cfg);
+            }
             if (self.an_cu) |*cu| {
                 const b = s.cu_be.?;
                 try anima_cuda.forward(dit, b, cu, &self.an_cu_ws.?, s.io, gpa, v_out, latent, sigma, cancel);
@@ -3471,7 +3496,8 @@ pub const Denoiser = struct {
 
     /// Whether this denoiser runs its cond and uncond forwards in lockstep.
     pub fn lockstep(self: *const Denoiser) bool {
-        return self.sd_eps_neg != null or self.cu_lane != null or self.vk_lane != null;
+        return self.sd_eps_neg != null or self.cu_lane != null or self.vk_lane != null or
+            self.zi_cu_lane != null or self.zi_vk_lane != null or self.an_cu_lane != null or self.an_vk_lane != null;
     }
 
     /// Both branches' UNet forwards in lockstep, on the device that built the lane.
@@ -8948,9 +8974,9 @@ pub const Session = struct {
                 d.zi_cap_neg = try m.dit.capTokens(self.io, gpa, cn.data, cn.seq);
             }
 
-            // Vulkan only, there is no CUDA Z-Image forward yet, and that case
-            // says so rather than being quietly 100x slow: a silent CPU trunk under
-            // `--backend cuda` reads as a hang, not as a fallback.
+            // A device that cannot run the trunk says so rather than being quietly 100x
+            // slow: a silent CPU trunk reads as a hang, not as a fallback.
+            const act = self.actFor(.denoiser);
             if (self.gpu_ctx) |gc| {
                 if (zimage_gpu.supported(gc, &m.dit)) {
                     self.setMemTag(.latent);
@@ -8959,7 +8985,9 @@ pub const Session = struct {
                     if (d.zi_cap_neg) |cn| {
                         d.zi_vk_neg = try zimage_gpu.Session.init(gpa, self.io, gc, &m.dit, lat_h, lat_w, cn, d.zi_cap_padded, sigmas);
                     }
-                    d.zi_vk_ws = try zimage_gpu.Workspace.init(gc, &m.dit, lat_h, lat_w, d.zi_cap_padded, self.actFor(.denoiser));
+                    d.zi_vk_ws = try zimage_gpu.Workspace.init(gc, &m.dit, lat_h, lat_w, d.zi_cap_padded, act);
+                    if (use_cfg and self.cfgLockstep(zimage_gpu.Workspace.laneBytes(&m.dit, lat_h, lat_w, d.zi_cap_padded, act)))
+                        d.zi_vk_lane = try zimage_gpu.Workspace.initLane(gc, &m.dit, lat_h, lat_w, d.zi_cap_padded, act);
                 } else {
                     std.log.warn("Z-Image: this device has no tensor-core pipeline for the DiT's " ++
                         "weights; the trunk runs on the CPU. Expect CPU sampling speed.", .{});
@@ -8972,7 +9000,9 @@ pub const Session = struct {
                     if (d.zi_cap_neg) |cn| {
                         d.zi_cu_neg = try zimage_cuda.Session.init(gpa, self.io, b, &m.dit, lat_h, lat_w, cn, d.zi_cap_padded, sigmas);
                     }
-                    d.zi_cu_ws = try zimage_cuda.Workspace.init(b, &m.dit, lat_h, lat_w, d.zi_cap_padded, self.actFor(.denoiser));
+                    d.zi_cu_ws = try zimage_cuda.Workspace.init(b, &m.dit, lat_h, lat_w, d.zi_cap_padded, act);
+                    if (use_cfg and self.cfgLockstep(zimage_cuda.Workspace.laneBytes(&m.dit, lat_h, lat_w, d.zi_cap_padded)))
+                        d.zi_cu_lane = try zimage_cuda.Workspace.initLane(b, &m.dit, lat_h, lat_w, d.zi_cap_padded, act);
                 } else {
                     std.log.warn("Z-Image: this checkpoint's weight dtype has no CUDA GEMM path; " ++
                         "the trunk runs on the CPU. Expect CPU sampling speed.", .{});
@@ -9021,7 +9051,10 @@ pub const Session = struct {
                         const cn = cond_neg.?;
                         d.an_cu_neg = try anima_cuda.Session.init(gpa, b, dit, lat_h, lat_w, cn.data, cn.seq, sigmas, d.an_mods.?);
                     }
-                    d.an_cu_ws = try anima_cuda.Workspace.init(b, dit, lat_h, lat_w, self.actFor(.denoiser));
+                    const act = self.actFor(.denoiser);
+                    d.an_cu_ws = try anima_cuda.Workspace.init(b, dit, lat_h, lat_w, act);
+                    if (use_cfg and self.cfgLockstep(anima_cuda.Workspace.laneBytes(dit, lat_h, lat_w)))
+                        d.an_cu_lane = try anima_cuda.Workspace.initLane(b, dit, lat_h, lat_w, act);
                 } else {
                     warnAnimaCpu();
                 }
@@ -9032,7 +9065,11 @@ pub const Session = struct {
                         const cn = cond_neg.?;
                         d.an_vk_neg = try anima_gpu.Session.init(gpa, self.io, gc, dit, lat_h, lat_w, cn.data, cn.seq, sigmas, d.an_mods.?);
                     }
-                    d.an_vk_ws = try anima_gpu.Workspace.init(gc, dit, lat_h, lat_w, d.an_vk.?.tc, self.actFor(.denoiser));
+                    const act = self.actFor(.denoiser);
+                    const tc = d.an_vk.?.tc;
+                    d.an_vk_ws = try anima_gpu.Workspace.init(gc, dit, lat_h, lat_w, tc, act);
+                    if (use_cfg and self.cfgLockstep(anima_gpu.Workspace.laneBytes(dit, lat_h, lat_w, tc)))
+                        d.an_vk_lane = try anima_gpu.Workspace.initLane(gc, dit, lat_h, lat_w, tc, act);
                 } else {
                     warnAnimaCpu();
                 }

@@ -27,6 +27,7 @@ const test_device = @import("tp_gpu").test_device;
 const build_options = @import("build_options");
 const anima = @import("anima.zig");
 const anima_dev = @import("anima_dev.zig");
+const cfg_lanes = @import("cfg_lanes.zig");
 const dev_trace = @import("dev_trace.zig");
 const lin = @import("lin.zig");
 const lin_gpu = @import("lin_gpu.zig");
@@ -302,7 +303,8 @@ fn f16Bits(v: f32) u16 {
     return @bitCast(@as(f16, @floatCast(v)));
 }
 
-/// Per-resolution device scratch, shared by both conditioning branches.
+/// Per-resolution device scratch, shared by both conditioning branches. A lockstep
+/// forward adds an `initLane` per session past the first.
 pub const Workspace = struct {
     x_d: Buf, // [seq][dim] the running activation
     nrm_d: Buf, // [seq][dim] modulated pre-norm
@@ -322,11 +324,10 @@ pub const Workspace = struct {
 
     const fields = [_][]const u8{ "x_d", "nrm_d", "dlt_d", "q_d", "k_d", "v_d", "attn_d", "mlp_d", "mod_d", "patch_d", "qt_d", "kt_d", "v16_d" };
 
-    /// `tc` comes from the SESSION (`Session.tc`), not from `useFlash(ctx)` again: the
-    /// f16 attention scratch exists only on the flash path, and two independent reads of
-    /// a mutable global could disagree if it were flipped between the two constructions.
-    /// One decision, made once, passed in.
-    pub fn init(ctx: *gpu.Context, model: *const DiT, lat_h: usize, lat_w: usize, tc: bool, act: gpu.Dt) !Workspace {
+    /// What a forward carries from one block to the next (`cfg_lanes`): the residual.
+    pub const lane_fields = .{"x_d"};
+
+    fn sizes(model: *const DiT, lat_h: usize, lat_w: usize, tc: bool) [fields.len]usize {
         const cfg = model.cfg;
         const seq = (lat_h / cfg.patch) * (lat_w / cfg.patch);
         const seq_pad = std.mem.alignForward(usize, seq, 128);
@@ -337,7 +338,7 @@ pub const Workspace = struct {
         // GEMM writes `i8_mpad` rows (`opI8Prep` pads m up to 128 and the coop tile is
         // 128x128), not `m`. The CUDA twin learned the second one the hard way,
         // `compute-sanitizer` caught `igemm_pipe_fused` writing past a seq-sized buffer.
-        const sizes = [fields.len]usize{
+        return .{
             seq_pad * d * 4,
             seq_pad * d * 4,
             seq_pad * d * 4,
@@ -352,14 +353,44 @@ pub const Workspace = struct {
             if (tc) d * seq_pad * 2 else 16,
             if (tc) seq_pad * d * 2 else 16,
         };
+    }
+
+    /// `tc` comes from the SESSION (`Session.tc`), not from `useFlash(ctx)` again: the
+    /// f16 attention scratch exists only on the flash path, and two independent reads of
+    /// a mutable global could disagree if it were flipped between the two constructions.
+    /// One decision, made once, passed in.
+    pub fn init(ctx: *gpu.Context, model: *const DiT, lat_h: usize, lat_w: usize, tc: bool, act: gpu.Dt) !Workspace {
+        return create(ctx, model, lat_h, lat_w, tc, act, fields);
+    }
+
+    /// A workspace holding only `lane_fields`: a second session's lane for
+    /// `forwardLanes`.
+    pub fn initLane(ctx: *gpu.Context, model: *const DiT, lat_h: usize, lat_w: usize, tc: bool, act: gpu.Dt) !Workspace {
+        return create(ctx, model, lat_h, lat_w, tc, act, lane_fields);
+    }
+
+    /// Device bytes `initLane` takes.
+    pub fn laneBytes(model: *const DiT, lat_h: usize, lat_w: usize, tc: bool) u64 {
+        const z = sizes(model, lat_h, lat_w, tc);
+        var total: u64 = 0;
+        inline for (fields, z) |name, size| {
+            inline for (lane_fields) |f| {
+                if (comptime std.mem.eql(u8, name, f)) total += size;
+            }
+        }
+        return total;
+    }
+
+    /// A workspace with the buffers in `which` created and every other one empty.
+    fn create(ctx: *gpu.Context, model: *const DiT, lat_h: usize, lat_w: usize, tc: bool, act: gpu.Dt, comptime which: anytype) !Workspace {
+        const z = sizes(model, lat_h, lat_w, tc);
         var self: Workspace = undefined;
-        var made: usize = 0;
-        errdefer inline for (fields, 0..) |name, i| {
-            if (i < made) ctx.tensorDestroy(&@field(self, name));
-        };
-        inline for (fields, sizes) |name, size| {
-            @field(self, name) = try ctx.tensorCreate(size);
-            made += 1;
+        inline for (fields) |name| @field(self, name) = .none;
+        errdefer self.deinit(ctx);
+        inline for (fields, z) |name, size| {
+            inline for (which) |f| {
+                if (comptime std.mem.eql(u8, name, f)) @field(self, name) = try ctx.tensorCreate(size);
+            }
         }
         // The attention block and the sublayer delta stay f32 (`anima_dev.streamDtFor`).
         inline for (.{ "x_d", "nrm_d", "mlp_d" }) |name| @field(self, name).dt = act;
@@ -398,40 +429,73 @@ pub fn forward(
     sigma: f32,
     cancel: ?*std.atomic.Value(bool),
 ) !void {
-    const cfg = model.cfg;
-    std.debug.assert(x_lat.len == cfg.channels * sess.lat_h * sess.lat_w);
-    std.debug.assert(out.len == cfg.out_channels * sess.lat_h * sess.lat_w);
+    return forwardLanes(model, ctx, &.{sess}, ws, &.{}, io, gpa, &.{out}, x_lat, sigma, cancel);
+}
 
+/// `forward` for each of `sessions` over the same latent and sigma, block by block in
+/// lockstep (`cfg_lanes`); `spare[i]` is an `initLane` workspace for `sessions[i + 1]`.
+/// Each `outs[i]` is what `forward` with `sessions[i]` alone writes, bit for bit.
+pub fn forwardLanes(
+    model: *const DiT,
+    ctx: *gpu.Context,
+    sessions: []const *Session,
+    ws: *Workspace,
+    spare: []Workspace,
+    io: std.Io,
+    gpa: std.mem.Allocator,
+    outs: []const []f32,
+    x_lat: []const f32,
+    sigma: f32,
+    cancel: ?*std.atomic.Value(bool),
+) !void {
+    std.debug.assert(sessions.len == outs.len and sessions.len <= cfg_lanes.max_lanes and spare.len + 1 >= sessions.len);
+    const cfg = model.cfg;
+    const s0 = sessions[0];
+    std.debug.assert(x_lat.len == cfg.channels * s0.lat_h * s0.lat_w);
+    for (sessions, outs) |sess, out| {
+        std.debug.assert(out.len == cfg.out_channels * s0.lat_h * s0.lat_w);
+        std.debug.assert(sess.lat_h == s0.lat_h and sess.lat_w == s0.lat_w and sess.tc == s0.tc);
+    }
+
+    // Every session holds the same schedule.
     var owned: ?[]f32 = null;
     defer if (owned) |b| gpa.free(b);
-    const mod = sess.tv(sigma) orelse blk: {
+    const mod = s0.tv(sigma) orelse blk: {
         const tbl = try model.modulationTable(io, gpa, sigma);
         anima.foldModulationTable(cfg, tbl);
         owned = tbl;
         break :blk tbl;
     };
-    const patches = try anima.patchify(gpa, cfg, x_lat, sess.lat_h, sess.lat_w);
+    const patches = try anima.patchify(gpa, cfg, x_lat, s0.lat_h, s0.lat_w);
     defer gpa.free(patches);
     try ctx.tensorUpload(ws.mod_d, std.mem.sliceAsBytes(mod));
     try ctx.tensorUpload(ws.patch_d, std.mem.sliceAsBytes(patches));
-    try lin_gpu.presize(ctx, sess.lin_plan, model.device_lins);
+    for (sessions) |sess| try lin_gpu.presize(ctx, sess.lin_plan, model.device_lins);
+
+    var ds: [cfg_lanes.max_lanes]Dev = undefined;
+    for (sessions, ds[0..sessions.len]) |sess, *d| d.* = .{ .model = model, .ctx = ctx, .sess = sess, .ws = ws };
+    var ls: cfg_lanes.Lanes(Dev, Workspace) = .{ .ds = ds[0..sessions.len], .ws = ws, .spare = spare };
+    defer ls.select(0);
 
     try ctx.beginBatch();
     errdefer if (ctx.batching) ctx.abortBatch();
-    try anima_dev.body(Dev{ .model = model, .ctx = ctx, .sess = sess, .ws = ws }, model, sess.seq, cancel);
+    try anima_dev.body(&ls, model, s0.seq, cancel);
     try ctx.endBatch();
-    // A 16-bit stream that overflowed can leave the output finite (`allFinite`).
-    if (ws.x_d.dt != .f32 and !try ctx.allFinite(ws.x_d, sess.seq * cfg.dim)) return error.NonFiniteActivation;
 
     // Row-wise, so this is exactly what the CPU `finalize` computes.
-    const rows = try gpa.alloc(f32, sess.seq * cfg.dim);
+    const rows = try gpa.alloc(f32, s0.seq * cfg.dim);
     defer gpa.free(rows);
-    try ctx.downloadF32At(ws.x_d, 0, rows);
     const div = anima_dev.streamDiv(ws.x_d.dt);
-    if (div != 1) for (rows) |*v| {
-        v.* *= div;
-    };
-    try model.finalize(io, gpa, out, rows, mod[cfg.n_layers * 9 * cfg.dim ..][0 .. 2 * cfg.dim], sess.lat_h, sess.lat_w);
+    for (outs, 0..) |out, i| {
+        ls.select(i);
+        // A 16-bit stream that overflowed can leave the output finite (`allFinite`).
+        if (ws.x_d.dt != .f32 and !try ctx.allFinite(ws.x_d, s0.seq * cfg.dim)) return error.NonFiniteActivation;
+        try ctx.downloadF32At(ws.x_d, 0, rows);
+        if (div != 1) for (rows) |*v| {
+            v.* *= div;
+        };
+        try model.finalize(io, gpa, out, rows, mod[cfg.n_layers * 9 * cfg.dim ..][0 .. 2 * cfg.dim], s0.lat_h, s0.lat_w);
+    }
 }
 
 /// `anima_dev`'s ops on this backend.

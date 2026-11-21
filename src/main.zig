@@ -12805,18 +12805,20 @@ const LoraVkDev = struct {
 };
 
 /// `cfg-lockstep-test <ckpt> [--text-encoder P] [--vae P] [--backend B] [--size N]
-/// [--vram-budget GiB|min]`: one cfg
-/// prediction at three sigmas with the cond and uncond forwards run one after the other,
-/// in lockstep, and one after the other again, through the pipeline on the device. The
-/// two orderings must agree bit for bit, and the repeat says the forward is deterministic
-/// at all. The negative prompt is several times the positive's length, so the lanes
-/// differ in context length (two CLIP windows to one on SD). Any family with a lockstep
-/// forward. Exits non-zero on any difference.
+/// [--vram-budget GiB|min] [--prompt T] [--negative T]`: one cfg prediction at three
+/// sigmas with the cond and uncond forwards run one after the other, in lockstep, and one
+/// after the other again, through the pipeline on the device. The two orderings must
+/// agree bit for bit, and the repeat says the forward is deterministic at all. The
+/// default negative is several times the positive's length, so the lanes differ in
+/// context length (two CLIP windows to one on SD); a family that pads its context
+/// (Z-Image to the same 32-row bucket, Anima to 512 rows) needs a `--negative` that
+/// differs within or past that. Any family with a lockstep forward. Exits non-zero on
+/// any difference.
 fn cfgLockstepTest(io: Io, stdout: *Io.Writer, args: []const []const u8) !void {
     const pipeline = TensorPencil.pipeline;
     const gpa = std.heap.smp_allocator;
     var opts: pipeline.Options = .{ .prompt = "a red fox sitting on a mossy rock in a misty pine forest, morning light", .dit_path = args[0], .backend = .cuda, .preview = false };
-    const negative = "blurry, low quality, jpeg artifacts, watermark, signature, text, logo, cropped, " ++
+    var negative: []const u8 = "blurry, low quality, jpeg artifacts, watermark, signature, text, logo, cropped, " ++
         "out of frame, deformed, disfigured, extra limbs, extra fingers, mutated hands, poorly drawn face, " ++
         "bad anatomy, bad proportions, duplicate, morbid, mutilated, oversaturated, underexposed, " ++
         "overexposed, grainy, noisy, washed out, flat lighting, ugly, tiling, cartoon, 3d render";
@@ -12836,6 +12838,10 @@ fn cfgLockstepTest(io: Io, stdout: *Io.Writer, args: []const []const u8) !void {
             size = try std.fmt.parseInt(usize, v, 10);
         } else if (std.mem.eql(u8, args[i], "--vram-budget")) {
             if (std.mem.eql(u8, v, "min")) opts.vram_min_weights = true else opts.vram_budget = @intFromFloat(try std.fmt.parseFloat(f64, v) * (1 << 30));
+        } else if (std.mem.eql(u8, args[i], "--prompt")) {
+            opts.prompt = v;
+        } else if (std.mem.eql(u8, args[i], "--negative")) {
+            negative = v;
         } else return error.InvalidArgs;
     }
     if (i != args.len) return error.InvalidArgs;

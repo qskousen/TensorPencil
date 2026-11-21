@@ -228,7 +228,7 @@ NextDiT over a Qwen3-4B penultimate-layer conditioning, Flux AutoencoderKL.
 - Head width is 128 (no padding). The timestep MLP, AdaLN linears (precomputed at `Session.init`),
   the caption half, patchify and the final layer run on the host.
 
-Gates: `zimage-cuda-test --layers --lat --cap --sigma` (overflow only shows at depth and real scale), `--dequant-at-load f32|bf16` (dense path for the same file); `zimage-cuda-bench`.
+Gates: `zimage-cuda-test --layers --lat --cap --sigma` (overflow only shows at depth and real scale), `--dequant-at-load f32|bf16` (dense path for the same file); `zimage-cuda-bench`; `cfg-lockstep-test <ckpt> --text-encoder P --vae P --backend B [--vram-budget G] --negative T` (lockstep against two forwards, bit for bit; the negative must pad to the positive's 32-row caption bucket).
 
 ### 2D. Anima (Cosmos-Predict2 `MiniTrainDIT` + `llm_adapter`)
 
@@ -278,7 +278,7 @@ Cosmos-Predict2 trunk conditioned through a T5-indexed LLM adapter over Qwen3-0.
   width by `Context.i8PrepPipe`, plan from `coopmat.fusedPrepPlan`) at any width that is a multiple
   of 256 up to 32768; past that it takes the 3-pass chain. It matches `ops.matmul.emulateActQuant`.
 
-Gates: `anima-cuda-test`; `lin-vk-test` (every model width of the int8 prep against the emulation); `anima-cuda-bench`, `anima-vk-bench`, `vk-prep-bench`, `diffusion-profile --ab prep3`.
+Gates: `anima-cuda-test`; `lin-vk-test` (every model width of the int8 prep against the emulation); `anima-cuda-bench`, `anima-vk-bench`, `vk-prep-bench`, `diffusion-profile --ab prep3`; `cfg-lockstep-test <ckpt> --text-encoder P --vae P --backend B [--vram-budget G] --negative T` (lockstep against two forwards, bit for bit; the context pads to 512 rows, so only a negative past 512 tokens differs in length).
 
 ### 2E. MiniMax H3 (joint audio-video DiT)
 
@@ -1176,7 +1176,7 @@ whole layers to the CPU instead. Per-step weight streaming is diffusion-only.
 |---|---|---|---|---|---|
 | pin-all weight residency | — | ✅ | ✅ | ✅ | all |
 | diffusion: pin what the budget holds, stream the rest, demote pins on a budget refusal (`gpu/weight_pin.zig`) | — | ✅ | ✅ | ✅ | every image family |
-| diffusion cfg: cond and uncond block by block in lockstep, so a streamed weight uploads once a step; taken when the pin plan streams more than the second lane costs, never under `min`; the step-2 replan then may lower the pin cap to leave a window one block's streamed weights fit in (`models/cfg_lanes.zig`, `--cfg-lockstep`) | — | ✅ | ✅ | ✅ | SD1.5 / SDXL, krea2; every other family runs two forwards |
+| diffusion cfg: cond and uncond block by block in lockstep, so a streamed weight uploads once a step; taken when the pin plan streams more than the second lane costs, never under `min`; the step-2 replan then may lower the pin cap to leave a window one block's streamed weights fit in (`models/cfg_lanes.zig`, `--cfg-lockstep`) | — | ✅ | ✅ | ✅ | SD1.5 / SDXL, krea2, Z-Image (its noise refiner runs once for both lanes), Anima; every other family runs two forwards |
 | `--cpu-layers` static split | ❌ | ❌ | ✅ | ✅ | qwen3/qwen35 |
 | `--offload-grow` dynamic offload | ❌ | ❌ | ✅ | ✅ | qwen3/qwen35 |
 | GUI-driven split (`autoOffload`/`settleTo`/`imageReclaim`) | — | ✅ | ✅ | ✅ | gemma3/gemma4/k2 |

@@ -3,7 +3,15 @@
 //! upload of the step's modulation table and patches and its download of the image rows;
 //! the final layer runs on the host (`DiT.finalLayer`).
 //!
-//! The adapter holds `ws`, whose activation buffers go by the names below, and supplies
+//! `body` runs over one or more lanes (`cfg_lanes.Lanes`), one per conditioning: each
+//! joint block runs for every lane before the next, and only the joint residual `x_d` is
+//! per lane (`Workspace.lane_fields`). The noise refiner reads only the latent, the sigma
+//! and the image positions, which start past the caption, so lanes of one caption length
+//! (the only kind `forwardLanes` takes) share it: it runs once, on lane 0, and each lane's
+//! join reads its output from the shared `img_d`.
+//!
+//! The adapter holds `ws`, whose activation buffers go by the names below (read through
+//! the pointer at each call, since selecting a lane swaps its handles), and supplies
 //! the ops. `modNorm` is the modulated norm, whose table layout is the adapter's own (one
 //! backend folds the norm weight into it, the other applies it first); `qkNormRope` the
 //! per-head norms and rope of q and k for a `Stage`; `attention` scores q/k/v into
@@ -43,27 +51,37 @@ const Act = @import("tp_gpu").context.Dt;
 /// caption-plus-image sequence (each has its own rope table).
 pub const Stage = enum { image, joint };
 
-pub fn body(d: anytype, model: *const zimage.DiT, cancel: ?*std.atomic.Value(bool)) !void {
-    const ws = d.ws;
+pub fn body(ls: anytype, model: *const zimage.DiT, cancel: ?*std.atomic.Value(bool)) !void {
+    const d = ls.ds[0];
     const dim = model.cfg.dim;
     const g = d.geom;
 
     try d.embed();
-    d.trace("x_embed", 0, ws.img_d, g.n_img * dim);
+    d.trace("x_embed", 0, d.ws.img_d, g.n_img * dim);
     for (model.noise_refiner, 0..) |*blk, i| {
         if (cancel) |c| if (c.load(.acquire)) return error.Canceled;
         try d.blockBegin(.image, i);
-        try block(d, model.cfg, blk, ws.img_d, g.img_padded, .image, i * 4 * dim);
-        d.trace("refiner", i, ws.img_d, g.img_padded * dim);
+        try block(d, model.cfg, blk, d.ws.img_d, g.img_padded, .image, i * 4 * dim);
+        d.trace("refiner", i, d.ws.img_d, g.img_padded * dim);
     }
 
-    try d.join();
+    try ls.each(join, .{});
     for (model.layers, 0..) |*blk, i| {
         if (cancel) |c| if (c.load(.acquire)) return error.Canceled;
+        // Weight prefetch, once for every lane.
         try d.blockBegin(.joint, i);
-        try block(d, model.cfg, blk, ws.x_d, g.seq, .joint, (model.noise_refiner.len + i) * 4 * dim);
-        d.trace("layer", i, ws.x_d, g.seq * dim);
+        try ls.each(jointBlock, .{ model, blk, i });
     }
+}
+
+fn join(d: anytype) !void {
+    try d.join();
+}
+
+fn jointBlock(d: anytype, model: *const zimage.DiT, blk: anytype, i: usize) !void {
+    const seq = d.geom.seq;
+    try block(d, model.cfg, blk, d.ws.x_d, seq, .joint, (model.noise_refiner.len + i) * 4 * model.cfg.dim);
+    d.trace("layer", i, d.ws.x_d, seq * model.cfg.dim);
 }
 
 /// One `JointTransformerBlock`, `x` `[rows][dim]` in place; `base` is this block's

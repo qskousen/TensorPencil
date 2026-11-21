@@ -3,8 +3,14 @@
 //! adapter's upload of the step's (folded) modulation table and patches and its download
 //! of the sequence; the final layer runs on the host (`DiT.finalize`).
 //!
+//! `body` runs over one or more lanes (`cfg_lanes.Lanes`), one per conditioning: each
+//! block runs for every lane before the next, and only the residual `x_d` is per lane
+//! (`Workspace.lane_fields`). A lane's context, and so its cross-attention length, is its
+//! own session's.
+//!
 //! The adapter holds `ws` (`x_d` the residual, `nrm_d`, `q_d`/`k_d`/`v_d`, `attn_d`,
-//! `dlt_d`, `mlp_d`) and supplies the ops: `lnMod` (weightless LayerNorm plus the
+//! `dlt_d`, `mlp_d`), read through the pointer at each call since selecting a lane swaps
+//! its handles, and supplies the ops: `lnMod` (weightless LayerNorm plus the
 //! table's scale and shift), `qkNormRope` (self-attention's per-head norms and
 //! split-half rope), `qNorm` (cross-attention's query norm), `selfAttn`, `crossAttn`
 //! (against block `bi`'s cached K/V), `gelu` and `gatedAdd`. The op order here is what
@@ -32,14 +38,19 @@ pub fn streamDiv(dt: Act) f32 {
     return if (dt == .f16) 32 else 1;
 }
 
-pub fn body(d: anytype, model: *const anima.DiT, seq: usize, cancel: ?*std.atomic.Value(bool)) !void {
-    const div = streamDiv(d.ws.x_d.dt);
-    try d.embed(1 / div);
+pub fn body(ls: anytype, model: *const anima.DiT, seq: usize, cancel: ?*std.atomic.Value(bool)) !void {
+    const div = streamDiv(ls.ws.x_d.dt);
+    try ls.each(embed, .{1 / div});
     for (model.blocks, 0..) |*blk, bi| {
         if (cancel) |c| if (c.load(.acquire)) return error.Canceled;
-        try d.blockBegin(bi);
-        try block(d, model.cfg, blk, bi, seq, bi * 9 * model.cfg.dim, div);
+        // Weight prefetch, once for every lane.
+        try ls.ds[0].blockBegin(bi);
+        try ls.each(block, .{ model.cfg, blk, bi, seq, bi * 9 * model.cfg.dim, div });
     }
+}
+
+fn embed(d: anytype, k: f32) !void {
+    try d.embed(k);
 }
 
 /// One `Block`: three sublayers of the same shape (modulated LayerNorm, sublayer, gated

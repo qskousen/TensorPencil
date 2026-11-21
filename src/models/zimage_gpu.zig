@@ -34,6 +34,7 @@ const test_device = @import("tp_gpu").test_device;
 const build_options = @import("build_options");
 const zimage = @import("zimage.zig");
 const zimage_dev = @import("zimage_dev.zig");
+const cfg_lanes = @import("cfg_lanes.zig");
 const dev_trace = @import("dev_trace.zig");
 const lin = @import("lin.zig");
 const lin_gpu = @import("lin_gpu.zig");
@@ -222,7 +223,8 @@ pub const Session = struct {
 /// agree on it.
 const StepMod = struct { mods: []const f32, final: []const f32 };
 
-/// Per-resolution device scratch, shared by both conditioning branches.
+/// Per-resolution device scratch, shared by both conditioning branches. A lockstep
+/// forward adds an `initLane` per session past the first.
 pub const Workspace = struct {
     x_d: Buf, // [seq][dim] the joint sequence
     img_d: Buf, // [img_padded][dim] the image half during the refiner stage
@@ -242,43 +244,84 @@ pub const Workspace = struct {
 
     const fields = [_][]const u8{ "x_d", "img_d", "nrm_d", "dlt_d", "q_d", "k_d", "v_d", "attn_d", "mg_d", "mu_d", "mv_d", "imgin_d" };
 
-    pub fn init(ctx: *gpu.Context, model: *const DiT, lat_h: usize, lat_w: usize, cap_padded_cap: usize, act: gpu.Dt) !Workspace {
+    /// What a forward carries from one block to the next (`cfg_lanes`): the joint
+    /// residual. The refiner's `img_d` is computed once for every lane.
+    pub const lane_fields = .{"x_d"};
+
+    const Layout = struct { elems: [fields.len]usize, dts: [fields.len]gpu.Dt, seq: usize };
+
+    fn layout(model: *const DiT, lat_h: usize, lat_w: usize, cap_padded_cap: usize, act: gpu.Dt) Layout {
         const cfg = model.cfg;
         const n_img = (lat_h / cfg.patch) * (lat_w / cfg.patch);
         const img_padded = cfg.padded(n_img);
         const seq = cap_padded_cap + img_padded;
         const seq_pad = std.mem.alignForward(usize, seq, 128);
-        // The attention block and the sublayer delta stay f32 (`zimage_cuda.Workspace.act`
-        // says why); each buffer is sized at the dtype it is tagged with.
-        const dts = [fields.len]gpu.Dt{ act, act, act, .f32, .f32, .f32, .f32, .f32, act, act, .f32, .f32 };
-        const elems = [fields.len]usize{
-            seq * cfg.dim,
-            img_padded * cfg.dim,
-            seq * cfg.dim,
-            // A GEMM output, and the int8 and fp8 GEMMs store whole 128-row tiles.
-            seq_pad * cfg.dim,
-            // q/k/v are 128-row PADDED: the f16 conversion writes whole padded
-            // rows, and `opAttnOut` writes `rows_pad` of them back into `attn_d`.
-            seq_pad * cfg.qDim(),
-            seq_pad * cfg.kvDim(),
-            seq_pad * cfg.kvDim(),
-            seq_pad * cfg.qDim(),
-            seq_pad * cfg.mlp_dim,
-            seq_pad * cfg.mlp_dim,
-            model.modulatedBlocks() * 4 * cfg.dim + cfg.dim,
-            n_img * cfg.patchDim(),
+        return .{
+            .seq = seq,
+            // The attention block and the sublayer delta stay f32
+            // (`zimage_cuda.Workspace.act` says why); each buffer is sized at the dtype
+            // it is tagged with.
+            .dts = .{ act, act, act, .f32, .f32, .f32, .f32, .f32, act, act, .f32, .f32 },
+            .elems = .{
+                seq * cfg.dim,
+                img_padded * cfg.dim,
+                seq * cfg.dim,
+                // A GEMM output, and the int8 and fp8 GEMMs store whole 128-row tiles.
+                seq_pad * cfg.dim,
+                // q/k/v are 128-row PADDED: the f16 conversion writes whole padded
+                // rows, and `opAttnOut` writes `rows_pad` of them back into `attn_d`.
+                seq_pad * cfg.qDim(),
+                seq_pad * cfg.kvDim(),
+                seq_pad * cfg.kvDim(),
+                seq_pad * cfg.qDim(),
+                seq_pad * cfg.mlp_dim,
+                seq_pad * cfg.mlp_dim,
+                model.modulatedBlocks() * 4 * cfg.dim + cfg.dim,
+                n_img * cfg.patchDim(),
+            },
         };
-        var self: Workspace = undefined;
-        var made: usize = 0;
-        errdefer inline for (fields, 0..) |name, i| {
-            if (i < made) ctx.tensorDestroy(&@field(self, name));
-        };
-        inline for (fields, elems, dts) |name, n, dt| {
-            @field(self, name) = try ctx.tensorCreate(n * dt.bytes());
-            @field(self, name).dt = dt;
-            made += 1;
+    }
+
+    pub fn init(ctx: *gpu.Context, model: *const DiT, lat_h: usize, lat_w: usize, cap_padded_cap: usize, act: gpu.Dt) !Workspace {
+        var self = try create(ctx, model, lat_h, lat_w, cap_padded_cap, act, fields);
+        errdefer self.deinit(ctx);
+        const cfg = model.cfg;
+        self.attn = try attn_gpu.Scratch.init(ctx, layout(model, lat_h, lat_w, cap_padded_cap, act).seq, cfg.n_heads, cfg.n_kv_heads, cfg.head_dim, attn_gpu.s_bytes_cap);
+        return self;
+    }
+
+    /// A workspace holding only `lane_fields`: a second session's lane for
+    /// `forwardLanes`.
+    pub fn initLane(ctx: *gpu.Context, model: *const DiT, lat_h: usize, lat_w: usize, cap_padded_cap: usize, act: gpu.Dt) !Workspace {
+        return create(ctx, model, lat_h, lat_w, cap_padded_cap, act, lane_fields);
+    }
+
+    /// Device bytes `initLane` takes.
+    pub fn laneBytes(model: *const DiT, lat_h: usize, lat_w: usize, cap_padded_cap: usize, act: gpu.Dt) u64 {
+        const l = layout(model, lat_h, lat_w, cap_padded_cap, act);
+        var total: u64 = 0;
+        inline for (fields, l.elems, l.dts) |name, n, dt| {
+            inline for (lane_fields) |f| {
+                if (comptime std.mem.eql(u8, name, f)) total += n * dt.bytes();
+            }
         }
-        self.attn = try attn_gpu.Scratch.init(ctx, seq, cfg.n_heads, cfg.n_kv_heads, cfg.head_dim, attn_gpu.s_bytes_cap);
+        return total;
+    }
+
+    /// A workspace with the buffers in `which` created, every other one and the
+    /// attention scratch empty.
+    fn create(ctx: *gpu.Context, model: *const DiT, lat_h: usize, lat_w: usize, cap_padded_cap: usize, act: gpu.Dt, comptime which: anytype) !Workspace {
+        const l = layout(model, lat_h, lat_w, cap_padded_cap, act);
+        var self: Workspace = undefined;
+        inline for (fields) |name| @field(self, name) = .none;
+        self.attn = .none;
+        errdefer self.deinit(ctx);
+        inline for (fields, l.elems, l.dts) |name, n, dt| {
+            inline for (which) |f| {
+                if (comptime std.mem.eql(u8, name, f)) @field(self, name) = try ctx.tensorCreate(n * dt.bytes());
+            }
+            @field(self, name).dt = dt;
+        }
         return self;
     }
 
@@ -312,32 +355,58 @@ pub fn forward(
     sigma: f32,
     cancel: ?*std.atomic.Value(bool),
 ) !void {
+    return forwardLanes(model, ctx, &.{sess}, ws, &.{}, io, gpa, &.{out}, x_lat, sigma, cancel);
+}
+
+/// `forward` for each of `sessions` over the same latent and sigma, block by block in
+/// lockstep (`cfg_lanes`); `spare[i]` is an `initLane` workspace for `sessions[i + 1]`.
+/// Each `outs[i]` is what `forward` with `sessions[i]` alone writes, bit for bit. The
+/// sessions must share a caption length, which places the image rows (`zimage_dev`).
+pub fn forwardLanes(
+    model: *const DiT,
+    ctx: *gpu.Context,
+    sessions: []const *Session,
+    ws: *Workspace,
+    spare: []Workspace,
+    io: std.Io,
+    gpa: std.mem.Allocator,
+    outs: []const []f32,
+    x_lat: []const f32,
+    sigma: f32,
+    cancel: ?*std.atomic.Value(bool),
+) !void {
+    std.debug.assert(sessions.len == outs.len and sessions.len <= cfg_lanes.max_lanes and spare.len + 1 >= sessions.len);
     const cfg = model.cfg;
     const dim = cfg.dim;
-    std.debug.assert(x_lat.len == cfg.channels * sess.lat_h * sess.lat_w);
-    std.debug.assert(out.len == x_lat.len);
+    const s0 = sessions[0];
+    std.debug.assert(x_lat.len == cfg.channels * s0.lat_h * s0.lat_w);
+    for (sessions, outs) |sess, out| {
+        std.debug.assert(out.len == x_lat.len);
+        std.debug.assert(sess.lat_h == s0.lat_h and sess.lat_w == s0.lat_w);
+        if (sess.cap_padded != s0.cap_padded) return error.CondLengthMismatch;
+    }
 
-    // The step's modulation, from the precomputed schedule where possible.
+    // The step's modulation, from the precomputed schedule where possible; every session
+    // holds the same one.
     var owned_mods: ?[]f32 = null;
     var owned_final: ?[]f32 = null;
     defer if (owned_mods) |b| gpa.free(b);
     defer if (owned_final) |b| gpa.free(b);
-    const step = sess.tv(sigma) orelse blk: {
+    const step = s0.tv(sigma) orelse blk: {
         const adaln = try model.adalnInput(io, gpa, sigma);
         defer gpa.free(adaln);
         owned_mods = try model.modulationTable(io, gpa, adaln);
         owned_final = try model.finalScale(io, gpa, adaln);
         break :blk StepMod{ .mods = owned_mods.?, .final = owned_final.? };
     };
-    const patches = try zimage.patchify(gpa, cfg, x_lat, sess.lat_h, sess.lat_w);
+    const patches = try zimage.patchify(gpa, cfg, x_lat, s0.lat_h, s0.lat_w);
     defer gpa.free(patches);
     try ctx.tensorUpload(ws.mv_d, std.mem.sliceAsBytes(step.mods));
     try ctx.tensorUpload(ws.imgin_d, std.mem.sliceAsBytes(patches));
-    try lin_gpu.presize(ctx, sess.lin_plan, model.device_lins);
+    for (sessions) |sess| try lin_gpu.presize(ctx, sess.lin_plan, model.device_lins);
 
-    try ctx.beginBatch();
-    errdefer if (ctx.batching) ctx.abortBatch();
-    const d: Dev = .{
+    var ds: [cfg_lanes.max_lanes]Dev = undefined;
+    for (sessions, ds[0..sessions.len]) |sess, *d| d.* = .{
         .model = model,
         .ctx = ctx,
         .sess = sess,
@@ -345,18 +414,26 @@ pub fn forward(
         .geom = .{ .n_img = sess.n_img, .img_padded = sess.img_padded, .seq = sess.seq },
         .zero_off = @intCast(model.zeroShiftOffset()),
     };
-    try zimage_dev.body(d, model, cancel);
-    try ctx.endBatch();
-    // A 16-bit stream that overflowed can leave the output finite (`allFinite`).
-    if (ws.x_d.dt != .f32 and !try ctx.allFinite(ws.x_d, sess.seq * dim)) return error.NonFiniteActivation;
+    var ls: cfg_lanes.Lanes(Dev, Workspace) = .{ .ds = ds[0..sessions.len], .ws = ws, .spare = spare };
+    defer ls.select(0);
 
-    const img_rows = try gpa.alloc(f32, sess.n_img * dim);
+    try ctx.beginBatch();
+    errdefer if (ctx.batching) ctx.abortBatch();
+    try zimage_dev.body(&ls, model, cancel);
+    try ctx.endBatch();
+
+    const img_rows = try gpa.alloc(f32, s0.n_img * dim);
     defer gpa.free(img_rows);
-    try ctx.downloadF32At(ws.x_d, sess.cap_padded * dim, img_rows);
-    const final = try gpa.alloc(f32, sess.n_img * cfg.patchDim());
+    const final = try gpa.alloc(f32, s0.n_img * cfg.patchDim());
     defer gpa.free(final);
-    try model.finalLayer(io, gpa, final, img_rows, step.final, sess.n_img);
-    zimage.unpatchify(cfg, out, final, sess.lat_h, sess.lat_w);
+    for (sessions, outs, 0..) |sess, out, i| {
+        ls.select(i);
+        // A 16-bit stream that overflowed can leave the output finite (`allFinite`).
+        if (ws.x_d.dt != .f32 and !try ctx.allFinite(ws.x_d, sess.seq * dim)) return error.NonFiniteActivation;
+        try ctx.downloadF32At(ws.x_d, sess.cap_padded * dim, img_rows);
+        try model.finalLayer(io, gpa, final, img_rows, step.final, sess.n_img);
+        zimage.unpatchify(cfg, out, final, sess.lat_h, sess.lat_w);
+    }
 }
 
 /// `zimage_dev`'s ops on this backend.

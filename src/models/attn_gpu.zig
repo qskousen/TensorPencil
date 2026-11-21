@@ -161,6 +161,9 @@ pub const Scratch = struct {
 
     const fields = [_][]const u8{ "qh", "kh", "v16", "s", "part", "md" };
 
+    /// No buffers; `deinit` of it is a no-op.
+    pub const none: Scratch = .{ .qh = .none, .kh = .none, .v16 = .none, .s = .none, .part = .none, .md = .none };
+
     pub fn init(ctx: *gpu.Context, rows_cap: usize, heads: usize, kv_heads: usize, hd: usize, cap: usize) !Scratch {
         return initRect(ctx, rows_cap, rows_cap, heads, kv_heads, hd, cap);
     }
