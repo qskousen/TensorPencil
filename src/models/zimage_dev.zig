@@ -20,6 +20,18 @@
 const std = @import("std");
 const zimage = @import("zimage.zig");
 const Weight = @import("tp_ops").matmul.Weight;
+const cfg_lanes = @import("cfg_lanes.zig");
+
+/// Weight bytes the largest joint block reads, the window a lockstep forward keeps
+/// (`cfg_lanes.weightBytes`). The noise refiner runs once.
+pub fn blockWeightBytes(model: *const zimage.DiT) u64 {
+    var most: u64 = 0;
+    for (model.layers) |*blk| {
+        const a = &blk.attn;
+        most = @max(most, cfg_lanes.weightBytes(&[_]Weight{ a.q, a.k, a.v, a.out, blk.ffn.w1, blk.ffn.w3, blk.ffn.w2 }));
+    }
+    return most;
+}
 
 /// Exact power-of-two prescale on V across attention's f16 cast. Q and K are RMS-normed
 /// on the way in; V is not, and this trunk's V reaches ~98000 by the deep blocks, past

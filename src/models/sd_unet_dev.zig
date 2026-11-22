@@ -16,8 +16,53 @@
 
 const std = @import("std");
 const sd_unet = @import("sd_unet.zig");
+const ops = @import("tp_ops");
+const cfg_lanes = @import("cfg_lanes.zig");
 
-pub const SampleMode = @import("tp_ops").conv.SampleMode;
+pub const SampleMode = ops.conv.SampleMode;
+
+/// Weight bytes the largest step of `body` (a ResBlock, a transformer block, a
+/// projection or a sampling conv) reads, the window a lockstep forward keeps
+/// (`cfg_lanes.weightBytes`).
+pub fn blockWeightBytes(u: *const sd_unet.UNet) u64 {
+    var most = @max(convBytes(u.stem), convBytes(u.out_conv));
+    for ([_][]const sd_unet.Stage{ u.input_stages, u.output_stages }) |stages| for (stages) |st| {
+        if (st.res) |rb| most = @max(most, resBytes(rb));
+        if (st.attn) |sp| most = @max(most, spatialBytes(sp));
+        if (st.sample) |cv| most = @max(most, convBytes(cv));
+    };
+    return @max(most, resBytes(u.mid_res1), resBytes(u.mid_res2), spatialBytes(u.mid_attn));
+}
+
+/// A conv's device weight: both backends convert a dense one to 16 bits once and cache a
+/// block quant as stored.
+fn convBytes(cv: ops.conv.Conv2d) u64 {
+    const n = cv.co * cv.patchLen();
+    return switch (cv.w) {
+        .krsc => n * 2,
+        .torch => |t| if (t.w.dtype.isBlockQuant()) cfg_lanes.weightBytes(&[_]ops.matmul.Weight{t.w}) else n * 2,
+    };
+}
+
+fn resBytes(rb: sd_unet.ResBlock) u64 {
+    return convBytes(rb.in_conv) + convBytes(rb.out_conv) + (if (rb.skip) |sk| convBytes(sk) else 0) +
+        cfg_lanes.weightBytes(&[_]ops.matmul.Weight{rb.emb.w});
+}
+
+fn spatialBytes(sp: sd_unet.SpatialTransformer) u64 {
+    var most = @max(projBytes(sp.proj_in), projBytes(sp.proj_out));
+    for (sp.blocks) |b| most = @max(most, cfg_lanes.weightBytes(&[_]ops.matmul.Weight{
+        b.attn1.q, b.attn1.k, b.attn1.v, b.attn1.out.w, b.attn2.q, b.attn2.k, b.attn2.v, b.attn2.out.w, b.ff_proj.w, b.ff_out.w,
+    }));
+    return most;
+}
+
+fn projBytes(p: sd_unet.Proj) u64 {
+    return switch (p) {
+        .conv => |cv| convBytes(cv),
+        .linear => |l| cfg_lanes.weightBytes(&[_]ops.matmul.Weight{l.w}),
+    };
+}
 
 pub fn body(ls: anytype, lat_h: usize, lat_w: usize, cancel: ?*std.atomic.Value(bool)) !void {
     const u = ls.ds[0].u;
@@ -211,4 +256,16 @@ fn proj(d: anytype, dst: anytype, src: anytype, h: usize, w: usize, p: sd_unet.P
         .conv => |cv| try d.conv(dst, src, h, w, cv, .stride1, null),
         .linear => |lin| try d.gemm(dst, src, h * w, lin.w, lin.b),
     }
+}
+
+test "a conv's device bytes: 16 bits for a dense weight whatever it is stored as, a block quant as stored" {
+    const W = ops.matmul.Weight;
+    const f32s: [8 * 9 * 4]f32 = @splat(0);
+    const raw: [8 * 9 * 4 * 4]u8 = @splat(0);
+    var cv: ops.conv.Conv2d = .{ .w = .{ .krsc = &f32s }, .co = 8, .ci = 4, .k = 3 };
+    try std.testing.expectEqual(@as(u64, 8 * 36 * 2), convBytes(cv));
+    cv.w = .{ .torch = .{ .w = W{ .bytes = &raw, .dtype = .f32, .rows = 8, .cols = 36 } } };
+    try std.testing.expectEqual(@as(u64, 8 * 36 * 2), convBytes(cv));
+    cv.w = .{ .torch = .{ .w = W{ .bytes = raw[0 .. 8 * 18], .dtype = .q4_0, .rows = 8, .cols = 36 } } };
+    try std.testing.expectEqual(@as(u64, 8 * 18), convBytes(cv));
 }

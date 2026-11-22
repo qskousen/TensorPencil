@@ -23,6 +23,19 @@
 const std = @import("std");
 const anima = @import("anima.zig");
 const Weight = @import("tp_ops").matmul.Weight;
+const cfg_lanes = @import("cfg_lanes.zig");
+
+/// Weight bytes the largest block reads, the window a lockstep forward keeps
+/// (`cfg_lanes.weightBytes`). The cross keys and values are each session's own.
+pub fn blockWeightBytes(model: *const anima.DiT) u64 {
+    var most: u64 = 0;
+    for (model.blocks) |*blk| {
+        const sa = &blk.self_attn;
+        const ca = &blk.cross_attn;
+        most = @max(most, cfg_lanes.weightBytes(&[_]Weight{ sa.q, sa.k, sa.v, sa.out, ca.q, ca.out, blk.mlp1, blk.mlp2 }));
+    }
+    return most;
+}
 
 /// The dtype the residual, the norm output and the MLP buffer are stored at when `want`
 /// is asked for, on either backend; the attention block and the sublayer delta stay f32.

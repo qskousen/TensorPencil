@@ -57,6 +57,7 @@ pub const sd_unet_gpu = @import("models/sd_unet_gpu.zig");
 pub const conv_gpu = @import("models/conv_gpu.zig");
 pub const conv_cuda = @import("models/conv_cuda.zig");
 pub const sd_unet_cuda = @import("models/sd_unet_cuda.zig");
+pub const sd_unet_dev = @import("models/sd_unet_dev.zig");
 /// Runs classifier-free guidance's two forwards block by block in lockstep.
 pub const cfg_lanes = @import("models/cfg_lanes.zig");
 /// SD-family VAE decoder (AutoencoderKL).
@@ -90,6 +91,7 @@ pub const lin_gpu = @import("models/lin_gpu.zig");
 pub const dit = @import("models/dit.zig");
 pub const dit_gpu = @import("models/dit_gpu.zig");
 pub const dit_cuda = @import("models/dit_cuda.zig");
+pub const dit_dev = @import("models/dit_dev.zig");
 /// SenseNova U1.5, a Qwen3-shaped MoT trunk that generates in pixel space: no VAE
 /// and no separate text encoder, the prompt's own KV cache is the conditioning.
 pub const sensenova = @import("models/sensenova.zig");
@@ -210,6 +212,7 @@ test {
     _ = conv_gpu;
     _ = conv_cuda;
     _ = sd_unet_cuda;
+    _ = sd_unet_dev;
     _ = cfg_lanes;
     _ = sd_vae;
     _ = sd_vae_gpu;
@@ -271,6 +274,7 @@ test {
     _ = dit;
     _ = dit_gpu;
     _ = dit_cuda;
+    _ = dit_dev;
     _ = sensenova;
     _ = sensenova_gpu;
     _ = sensenova_cuda;

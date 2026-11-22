@@ -85,20 +85,27 @@ pub fn pinMargin(c: anytype, margin: u64) u64 {
 /// saves no upload until a re-uploaded weight pins into it. So the cap only rises,
 /// unless `lockstep_block` is set: a lockstep forward (`cfg_lanes`) reads each streamed
 /// weight of a block again for every lane, which only a window that holds the block's
-/// weights (`lockstep_block` bytes, kept beside the usual few) serves from the cache.
+/// weights (`lockstep_block` bytes) serves from the cache (`lockstepRoom`).
 /// The caller demotes the pins above a lowered cap.
 pub fn pinMeasured(c: anytype, working_set: u64, margin: u64, lockstep_block: ?u64) ?u64 {
     if (c.min_weights or c.pin_budget == std.math.maxInt(u64)) return null;
     const total = if (c.budget_override > 0)
         c.budget_override
     else if (c.memGetInfo()) |mi| mi.free + c.deviceUsed() else return null;
-    const cap = total -| (reserve(c, working_set, pinMargin(c, margin)) + (lockstep_block orelse 0));
+    const cap = total -| (reserve(c, working_set, pinMargin(c, margin)) + lockstepRoom(c, lockstep_block orelse 0));
     if (cap == c.pin_budget or (cap < c.pin_budget and lockstep_block == null)) return null;
     c.pin_budget = cap;
     // The floor stood in for a working set not yet allocated; it is now. It keeps the
     // whole margin: it guards the card, which no budget demotion protects.
     c.pin_floor = @min(c.pin_floor, margin);
     return cap;
+}
+
+/// Window past `reserve`'s few weights that a lockstep forward needs: its largest block
+/// and the next weight. CUDA's block-ahead prefetch wants a little more, which its budget
+/// rung takes by demoting pins in the step after; reserving a second block only costs pins.
+pub fn lockstepRoom(c: anytype, block: u64) u64 {
+    return (block + c.max_weight_bytes) -| stream_window_weights * c.max_weight_bytes;
 }
 
 /// Account a pinned weight of `size` bytes leaving the cache to make room: it streams
@@ -220,11 +227,15 @@ test "pinMeasured lowers a cap that leaves no streaming window only under lockst
     try std.testing.expectEqual(@as(?u64, null), pinMeasured(&f, 3000, 0, 0));
 }
 
-test "under lockstep pinMeasured keeps a block's weights beside the window" {
+test "under lockstep pinMeasured keeps a block and the next weight in the window" {
     var f: Fake = .{ .pin_budget = 10_000 - 3000 - stream_window_weights * 50, .budget_override = 10_000, .max_weight_bytes = 50 };
     const cap = pinMeasured(&f, 3000, 0, 700) orelse return error.TestUnexpectedResult;
-    try std.testing.expectEqual(@as(u64, 10_000 - 3000 - stream_window_weights * 50 - 700), cap);
+    try std.testing.expectEqual(@as(u64, 10_000 - 3000 - 700 - 50), cap);
     try std.testing.expectEqual(@as(?u64, null), pinMeasured(&f, 3000, 0, 700));
+
+    // A block the few weights' window already holds takes nothing more.
+    f = .{ .pin_budget = 10_000 - 3000 - stream_window_weights * 50, .budget_override = 10_000, .max_weight_bytes = 50 };
+    try std.testing.expectEqual(@as(?u64, null), pinMeasured(&f, 3000, 0, 120));
 }
 
 test "demote lowers the cap to what stays pinned" {

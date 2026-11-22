@@ -19,8 +19,20 @@
 const std = @import("std");
 const dit = @import("dit.zig");
 const Weight = @import("tp_ops").matmul.Weight;
+const cfg_lanes = @import("cfg_lanes.zig");
 
 const F = dit.features;
+
+/// Weight bytes the largest block reads, the window a lockstep forward keeps
+/// (`cfg_lanes.weightBytes`).
+pub fn blockWeightBytes(model: *const dit.DiT) u64 {
+    var most: u64 = 0;
+    for (model.blocks) |*blk| {
+        const a = &blk.attn;
+        most = @max(most, cfg_lanes.weightBytes(&[_]Weight{ a.wq, a.wk, a.wv, a.gate, a.wo, blk.mlp.gate, blk.mlp.up, blk.mlp.down }));
+    }
+    return most;
+}
 
 pub fn Stage(comptime Buf: type) type {
     return struct { buf: Buf, scale: f32 };

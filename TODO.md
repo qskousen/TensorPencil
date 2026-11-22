@@ -228,12 +228,11 @@
   saves the second noise-refiner pass (fit case CUDA 2.314 -> 2.230 s/step, Vulkan 13.70 -> 13.21,
   one ABC/CBA pass; Fibo 2 likewise, CUDA 1.405 -> 1.370, Vulkan 3.130 -> 3.070). Let `auto`
   take lockstep in the fit case for a family whose lockstep skips work, when the lane fits
-- diffusion: under lockstep the step-2 replan keeps `lane_block` bytes beside the window of four
-  largest weights. SD, krea2, Z-Image and Anima report no `lane_block`, so they keep only the four
-  weights, which can be smaller than one block on another shape or budget (it was for Vulkan
-  Mage-Flow, where lockstep then saved nothing). Report it for them too. The sum is conservative;
-  max(four weights, block + one weight) might pin more, but CUDA prefetches a block ahead, so
-  check whether it needs two blocks first. Unmeasured
+- diffusion: `cfg_lanes.weightBytes` sizes a block from the checkpoint's bytes, but Vulkan decodes
+  int4 convrot to int8 at upload, so a Vulkan int4 block (krea2 int4: reported 207 MB) holds about
+  twice that. Harmless on krea2, where the four-weight window already covered it (measured), but
+  `weight_pin.lockstepRoom` can come out short for an int4 family whose block outgrows the window on
+  Vulkan. Size a weight as the backend stores it. Unmeasured
 - diffusion: the first image's arm reserve does not count the lockstep lane, so Vulkan SDXL 1024
   at 5 GiB demotes 34 pins over steps 1-2 (CUDA 0). Check a second image at the same size arms
   without demotions

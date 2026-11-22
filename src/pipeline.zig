@@ -75,6 +75,8 @@ const zimage_text = @import("tp_models").models.zimage_text;
 const zimage_gpu = @import("tp_models").models.zimage_gpu;
 const zimage_cuda = @import("tp_models").models.zimage_cuda;
 const zimage_dev = @import("tp_models").models.zimage_dev;
+const dit_dev = @import("tp_models").models.dit_dev;
+const sd_unet_dev = @import("tp_models").models.sd_unet_dev;
 const sensenova_dev = @import("tp_models").models.sensenova_dev;
 const minimax_h3_dev = @import("tp_models").models.minimax_h3_dev;
 const anima_dev = @import("tp_models").models.anima_dev;
@@ -2738,8 +2740,8 @@ pub const Denoiser = struct {
     /// The negative session's lane when the two run in lockstep (`cfg_lanes`).
     mf_cu_lane: ?mageflow_cuda.Workspace = null,
     mf_vk_lane: ?mageflow_gpu.Workspace = null,
-    /// The weight bytes one block of a lockstep forward reads (`lockstepBlock`); 0 for a
-    /// family that does not report it, which keeps only the usual few weights' window.
+    /// The weight bytes the largest block of a lockstep forward reads (`lockstepBlock`),
+    /// set by `Session.cfgLockstep`.
     lane_block: u64 = 0,
     qi_cu: ?qwen_image21_cuda.Session = null,
     qi_cu_neg: ?qwen_image21_cuda.Session = null,
@@ -8800,7 +8802,7 @@ pub const Session = struct {
                 self.setMemTag(.latent);
                 defer self.setMemTag(.dit);
                 d.sd_cu_ws = try sd_unet_cuda.Workspace.init(gpa, b, &m.unet, lat_h, lat_w, seq_cap_sd);
-                if (use_cfg and self.cfgLockstep(sd_unet_cuda.Workspace.laneBytes(b, &m.unet, lat_h, lat_w, seq_cap_sd), 0)) {
+                if (use_cfg and self.cfgLockstep(&d, sd_unet_cuda.Workspace.laneBytes(b, &m.unet, lat_h, lat_w, seq_cap_sd), sd_unet_dev.blockWeightBytes(&m.unet))) {
                     d.sd_cu_lane = try sd_unet_cuda.Workspace.initLane(gpa, b, &m.unet, lat_h, lat_w, seq_cap_sd);
                     d.sd_eps_neg = try gpa.alloc(f32, n);
                 }
@@ -8808,7 +8810,7 @@ pub const Session = struct {
                 self.setMemTag(.latent);
                 defer self.setMemTag(.dit);
                 d.sd_vk_ws = try sd_unet_gpu.Workspace.init(gpa, gc, &m.unet, lat_h, lat_w, seq_cap_sd);
-                if (use_cfg and self.cfgLockstep(sd_unet_gpu.Workspace.laneBytes(gc, &m.unet, lat_h, lat_w, seq_cap_sd), 0)) {
+                if (use_cfg and self.cfgLockstep(&d, sd_unet_gpu.Workspace.laneBytes(gc, &m.unet, lat_h, lat_w, seq_cap_sd), sd_unet_dev.blockWeightBytes(&m.unet))) {
                     d.sd_vk_lane = try sd_unet_gpu.Workspace.initLane(gpa, gc, &m.unet, lat_h, lat_w, seq_cap_sd);
                     d.sd_eps_neg = try gpa.alloc(f32, n);
                 }
@@ -8845,11 +8847,8 @@ pub const Session = struct {
                     const seq_txt_cap = @max(cond_pos.seq, if (cond_neg) |cn| cn.seq else 0);
                     const act = self.actFor(.denoiser);
                     d.mf_cu_ws = try mageflow_cuda.Workspace.init(b, &m.dit, seq_txt_cap, n_tok, act);
-                    const block = mageflow_dev.blockWeightBytes(&m.dit);
-                    if (use_cfg and self.cfgLockstep(mageflow_cuda.Workspace.laneBytes(&m.dit, seq_txt_cap, n_tok), block)) {
+                    if (use_cfg and self.cfgLockstep(&d, mageflow_cuda.Workspace.laneBytes(&m.dit, seq_txt_cap, n_tok), mageflow_dev.blockWeightBytes(&m.dit)))
                         d.mf_cu_lane = try mageflow_cuda.Workspace.initLane(b, &m.dit, seq_txt_cap, n_tok, act);
-                        d.lane_block = block;
-                    }
                 } else {
                     std.log.warn("Mage-Flow: this checkpoint's weight dtype has no CUDA GEMM path; " ++
                         "the trunk runs on the CPU. Expect CPU sampling speed.", .{});
@@ -8867,11 +8866,8 @@ pub const Session = struct {
                     const seq_txt_cap = @max(cond_pos.seq, if (cond_neg) |cn| cn.seq else 0);
                     const act = self.actFor(.denoiser);
                     d.mf_vk_ws = try mageflow_gpu.Workspace.init(gc, &m.dit, seq_txt_cap, n_tok, act);
-                    const block = mageflow_dev.blockWeightBytes(&m.dit);
-                    if (use_cfg and self.cfgLockstep(mageflow_gpu.Workspace.laneBytes(&m.dit, seq_txt_cap, n_tok), block)) {
+                    if (use_cfg and self.cfgLockstep(&d, mageflow_gpu.Workspace.laneBytes(&m.dit, seq_txt_cap, n_tok), mageflow_dev.blockWeightBytes(&m.dit)))
                         d.mf_vk_lane = try mageflow_gpu.Workspace.initLane(gc, &m.dit, seq_txt_cap, n_tok, act);
-                        d.lane_block = block;
-                    }
                 }
             }
             return d;
@@ -8990,11 +8986,8 @@ pub const Session = struct {
                     if (neg) |cn| d.fb_cu_neg = try fibo2_cuda.Session.init(gpa, self.io, b, &m.dit, lat_h, lat_w, cn.data, cn.seq, sigmas, null);
                     const act = self.actFor(.denoiser);
                     d.fb_cu_ws = try fibo2_cuda.Workspace.init(b, &m.dit, lat_h * lat_w, act);
-                    const block = fibo2_dev.blockWeightBytes(&m.dit);
-                    if (neg != null and self.cfgLockstep(fibo2_cuda.Workspace.laneBytes(&m.dit, lat_h * lat_w), block)) {
+                    if (neg != null and self.cfgLockstep(&d, fibo2_cuda.Workspace.laneBytes(&m.dit, lat_h * lat_w), fibo2_dev.blockWeightBytes(&m.dit)))
                         d.fb_cu_lane = try fibo2_cuda.Workspace.initLane(b, &m.dit, lat_h * lat_w, act);
-                        d.lane_block = block;
-                    }
                     return d;
                 }
                 std.log.warn("Fibo 2.0: this checkpoint's weight dtype has no CUDA GEMM path; the trunk runs on the CPU.", .{});
@@ -9006,11 +8999,8 @@ pub const Session = struct {
                     if (neg) |cn| d.fb_vk_neg = try fibo2_gpu.Session.init(gpa, self.io, gc, &m.dit, lat_h, lat_w, cn.data, cn.seq, sigmas, null);
                     const act = self.actFor(.denoiser);
                     d.fb_vk_ws = try fibo2_gpu.Workspace.init(gc, &m.dit, lat_h * lat_w, text_cap, act);
-                    const block = fibo2_dev.blockWeightBytes(&m.dit);
-                    if (neg != null and self.cfgLockstep(fibo2_gpu.Workspace.laneBytes(&m.dit, lat_h * lat_w, act), block)) {
+                    if (neg != null and self.cfgLockstep(&d, fibo2_gpu.Workspace.laneBytes(&m.dit, lat_h * lat_w, act), fibo2_dev.blockWeightBytes(&m.dit)))
                         d.fb_vk_lane = try fibo2_gpu.Workspace.initLane(gc, &m.dit, lat_h * lat_w, act);
-                        d.lane_block = block;
-                    }
                     return d;
                 }
                 std.log.warn("Fibo 2.0: this checkpoint's weight dtype has no Vulkan path (or the device has no tensor cores); the trunk runs on the CPU.", .{});
@@ -9047,7 +9037,7 @@ pub const Session = struct {
                         d.zi_vk_neg = try zimage_gpu.Session.init(gpa, self.io, gc, &m.dit, lat_h, lat_w, cn, d.zi_cap_padded, sigmas);
                     }
                     d.zi_vk_ws = try zimage_gpu.Workspace.init(gc, &m.dit, lat_h, lat_w, d.zi_cap_padded, act);
-                    if (use_cfg and self.cfgLockstep(zimage_gpu.Workspace.laneBytes(&m.dit, lat_h, lat_w, d.zi_cap_padded, act), 0))
+                    if (use_cfg and self.cfgLockstep(&d, zimage_gpu.Workspace.laneBytes(&m.dit, lat_h, lat_w, d.zi_cap_padded, act), zimage_dev.blockWeightBytes(&m.dit)))
                         d.zi_vk_lane = try zimage_gpu.Workspace.initLane(gc, &m.dit, lat_h, lat_w, d.zi_cap_padded, act);
                 } else {
                     std.log.warn("Z-Image: this device has no tensor-core pipeline for the DiT's " ++
@@ -9062,7 +9052,7 @@ pub const Session = struct {
                         d.zi_cu_neg = try zimage_cuda.Session.init(gpa, self.io, b, &m.dit, lat_h, lat_w, cn, d.zi_cap_padded, sigmas);
                     }
                     d.zi_cu_ws = try zimage_cuda.Workspace.init(b, &m.dit, lat_h, lat_w, d.zi_cap_padded, act);
-                    if (use_cfg and self.cfgLockstep(zimage_cuda.Workspace.laneBytes(&m.dit, lat_h, lat_w, d.zi_cap_padded), 0))
+                    if (use_cfg and self.cfgLockstep(&d, zimage_cuda.Workspace.laneBytes(&m.dit, lat_h, lat_w, d.zi_cap_padded), zimage_dev.blockWeightBytes(&m.dit)))
                         d.zi_cu_lane = try zimage_cuda.Workspace.initLane(b, &m.dit, lat_h, lat_w, d.zi_cap_padded, act);
                 } else {
                     std.log.warn("Z-Image: this checkpoint's weight dtype has no CUDA GEMM path; " ++
@@ -9114,7 +9104,7 @@ pub const Session = struct {
                     }
                     const act = self.actFor(.denoiser);
                     d.an_cu_ws = try anima_cuda.Workspace.init(b, dit, lat_h, lat_w, act);
-                    if (use_cfg and self.cfgLockstep(anima_cuda.Workspace.laneBytes(dit, lat_h, lat_w), 0))
+                    if (use_cfg and self.cfgLockstep(&d, anima_cuda.Workspace.laneBytes(dit, lat_h, lat_w), anima_dev.blockWeightBytes(dit)))
                         d.an_cu_lane = try anima_cuda.Workspace.initLane(b, dit, lat_h, lat_w, act);
                 } else {
                     warnAnimaCpu();
@@ -9129,7 +9119,7 @@ pub const Session = struct {
                     const act = self.actFor(.denoiser);
                     const tc = d.an_vk.?.tc;
                     d.an_vk_ws = try anima_gpu.Workspace.init(gc, dit, lat_h, lat_w, tc, act);
-                    if (use_cfg and self.cfgLockstep(anima_gpu.Workspace.laneBytes(dit, lat_h, lat_w, tc), 0))
+                    if (use_cfg and self.cfgLockstep(&d, anima_gpu.Workspace.laneBytes(dit, lat_h, lat_w, tc), anima_dev.blockWeightBytes(dit)))
                         d.an_vk_lane = try anima_gpu.Workspace.initLane(gc, dit, lat_h, lat_w, tc, act);
                 } else {
                     warnAnimaCpu();
@@ -9183,7 +9173,7 @@ pub const Session = struct {
             if (use_cfg) d.cu_neg = try dit_cuda.Session.init(gpa, self.io, b, dit, lat_h, lat_w, cond_neg.?.data, cond_neg.?.seq);
             const act = self.actFor(.denoiser);
             d.cu_ws = try dit_cuda.Workspace.init(b, lat_h, lat_w, seq_cap, act);
-            if (use_cfg and self.cfgLockstep(dit_cuda.Workspace.laneBytes(lat_h, lat_w, seq_cap, act), 0))
+            if (use_cfg and self.cfgLockstep(&d, dit_cuda.Workspace.laneBytes(lat_h, lat_w, seq_cap, act), dit_dev.blockWeightBytes(dit)))
                 d.cu_lane = try dit_cuda.Workspace.initLane(b, lat_h, lat_w, seq_cap, act);
         } else if (self.gpu_ctx) |gc| {
             if (dit_gpu.supported(gc, dit)) {
@@ -9191,7 +9181,7 @@ pub const Session = struct {
                 if (use_cfg) d.vk_neg = try dit_gpu.Session.init(gpa, self.io, gc, dit, lat_h, lat_w, cond_neg.?.data, cond_neg.?.seq, sigmas);
                 const act = self.actFor(.denoiser);
                 d.vk_ws = try dit_gpu.Workspace.init(gc, lat_h, lat_w, seq_cap, act);
-                if (use_cfg and self.cfgLockstep(dit_gpu.Workspace.laneBytes(gc, lat_h, lat_w, seq_cap), 0))
+                if (use_cfg and self.cfgLockstep(&d, dit_gpu.Workspace.laneBytes(gc, lat_h, lat_w, seq_cap), dit_dev.blockWeightBytes(dit)))
                     d.vk_lane = try dit_gpu.Workspace.initLane(gc, lat_h, lat_w, seq_cap, act);
             }
         }
@@ -9272,20 +9262,21 @@ pub const Session = struct {
 
     /// Whether a cfg render on the device runs its two forwards in lockstep
     /// (`cfg_lanes`): under `.auto`, when the pin plan streams more of the denoiser each
-    /// forward than the second lane's `lane_bytes` and the `block` of weights the window
-    /// must then hold (`Denoiser.lane_block`), both of which come out of the pins. Never
+    /// forward than the second lane's `lane_bytes` and the window its largest `block` of
+    /// weights needs (`weight_pin.lockstepRoom`), both of which come out of the pins. Never
     /// under `min`, which keeps no streaming window for the second lane to hit.
-    fn cfgLockstep(self: *const Session, lane_bytes: u64, block: u64) bool {
+    fn cfgLockstep(self: *const Session, d: *Denoiser, lane_bytes: u64, block: u64) bool {
         const on = switch (self.cfg_lockstep) {
             .on => true,
             .off => false,
             .auto => switch (self.pinCache() orelse return false) {
-                inline else => |b| !b.min_weights and cfg_lanes.worthIt(self.planned_stream, lane_bytes + block),
+                inline else => |b| !b.min_weights and cfg_lanes.worthIt(self.planned_stream, lane_bytes + weight_pin.lockstepRoom(b, block)),
             },
         };
-        if (on) std.log.info("[diff-vram] cfg: cond and uncond run each block back to back: {d}MB of the denoiser streams per forward, the second lane takes {d}MB and its window {d}MB ({t})", .{
+        if (on) std.log.info("[diff-vram] cfg: cond and uncond run each block back to back: {d}MB of the denoiser streams per forward, the second lane takes {d}MB and its largest block {d}MB ({t})", .{
             self.planned_stream >> 20, lane_bytes >> 20, block >> 20, self.cfg_lockstep,
         });
+        if (on) d.lane_block = block;
         return on;
     }
 
