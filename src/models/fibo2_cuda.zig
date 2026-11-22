@@ -10,6 +10,7 @@
 const std = @import("std");
 const fibo2 = @import("fibo2.zig");
 const dev = @import("fibo2_dev.zig");
+const cfg_lanes = @import("cfg_lanes.zig");
 const lin_cuda = @import("lin_cuda.zig");
 const cuda = @import("tp_gpu").cuda;
 const ops = @import("tp_ops");
@@ -235,30 +236,35 @@ fn stepTable(model: *const DiT, io: std.Io, gpa: std.mem.Allocator, sigma: f32, 
     @memcpy(final, f);
 }
 
-/// Activation buffers, shared by both CFG branches, so sized for the most gists.
+/// Activation buffers, shared by both CFG branches, so sized for the most gists. A
+/// lockstep forward adds an `initLane` per session past the first.
 pub const Workspace = struct {
-    x_d: Buf,
-    nrm_d: Buf,
-    dlt_d: Buf,
-    q_d: Buf,
-    k_d: Buf,
-    v_d: Buf,
-    attn_d: Buf,
-    mg_d: Buf,
-    mu_d: Buf,
-    mv_d: Buf,
-    imgin_d: Buf,
+    x_d: Buf = .{},
+    nrm_d: Buf = .{},
+    dlt_d: Buf = .{},
+    q_d: Buf = .{},
+    k_d: Buf = .{},
+    v_d: Buf = .{},
+    attn_d: Buf = .{},
+    mg_d: Buf = .{},
+    mu_d: Buf = .{},
+    mv_d: Buf = .{},
+    imgin_d: Buf = .{},
     /// The residual, norm output, delta and FFN halves; the attention block stays f32.
-    act: Dt,
+    act: Dt = .f32,
 
     const fields = [_][]const u8{ "x_d", "nrm_d", "dlt_d", "q_d", "k_d", "v_d", "attn_d", "mg_d", "mu_d", "mv_d", "imgin_d" };
 
-    pub fn init(be: *Backend, model: *const DiT, n_img: usize, act: Dt) !Workspace {
+    /// What a forward carries from one block to the next (`cfg_lanes`): the residual.
+    /// The refiner and the patches are computed once for every lane.
+    pub const lane_fields = .{"x_d"};
+
+    fn sizes(model: *const DiT, n_img: usize) [fields.len]usize {
         const cfg = model.cfg;
         const dim = cfg.dim;
         // A quantized route's GEMM writes whole 128-row tiles.
         const rows = std.mem.alignForward(usize, cfg.max_gist + n_img, 128);
-        const sizes = [fields.len]usize{
+        return .{
             rows * dim * 4,
             rows * dim * 4,
             rows * dim * 4,
@@ -271,16 +277,33 @@ pub const Workspace = struct {
             ((cfg.n_refiner_layers + cfg.n_layers) * 4 * dim + dim) * 4,
             n_img * cfg.channels * 4,
         };
-        var self: Workspace = undefined;
-        var made: usize = 0;
-        errdefer inline for (fields, 0..) |name, i| {
-            if (i < made) be.tensorDestroy(&@field(self, name));
-        };
-        inline for (fields, sizes) |name, size| {
-            @field(self, name) = try be.tensorCreate(size);
-            made += 1;
+    }
+
+    pub fn init(be: *Backend, model: *const DiT, n_img: usize, act: Dt) !Workspace {
+        return create(be, model, n_img, act, fields);
+    }
+
+    /// A workspace holding only `lane_fields`: a second session's lane for
+    /// `forwardLanes`.
+    pub fn initLane(be: *Backend, model: *const DiT, n_img: usize, act: Dt) !Workspace {
+        return create(be, model, n_img, act, lane_fields);
+    }
+
+    /// Device bytes `initLane` takes.
+    pub fn laneBytes(model: *const DiT, n_img: usize) u64 {
+        return cfg_lanes.laneBytes(Workspace, fields, sizes(model, n_img));
+    }
+
+    /// A workspace with the buffers in `which` created and every other one empty.
+    fn create(be: *Backend, model: *const DiT, n_img: usize, act: Dt, comptime which: anytype) !Workspace {
+        const z = sizes(model, n_img);
+        var self: Workspace = .{ .act = act };
+        errdefer self.deinit(be);
+        inline for (fields, z) |name, size| {
+            inline for (which) |f| {
+                if (comptime std.mem.eql(u8, name, f)) @field(self, name) = try be.tensorCreate(size);
+            }
         }
-        self.act = act;
         inline for (.{ "x_d", "nrm_d", "dlt_d", "mg_d", "mu_d" }) |name| @field(self, name).dt = act;
         return self;
     }
@@ -311,17 +334,40 @@ pub fn forward(
     sigma: f32,
     cancel: ?*std.atomic.Value(bool),
 ) !void {
+    return forwardLanes(model, be, &.{sess}, ws, &.{}, io, gpa, &.{out}, x_lat, sigma, cancel);
+}
+
+/// `forward` for each of `sessions` over the same latent and sigma, block by block in
+/// lockstep (`cfg_lanes`); `spare[i]` is an `initLane` workspace for `sessions[i + 1]`.
+/// Each `outs[i]` is what `forward` with `sessions[i]` alone writes, bit for bit.
+pub fn forwardLanes(
+    model: *const DiT,
+    be: *Backend,
+    sessions: []const *Session,
+    ws: *Workspace,
+    spare: []Workspace,
+    io: std.Io,
+    gpa: std.mem.Allocator,
+    outs: []const []f32,
+    x_lat: []const f32,
+    sigma: f32,
+    cancel: ?*std.atomic.Value(bool),
+) !void {
+    std.debug.assert(sessions.len == outs.len and sessions.len <= cfg_lanes.max_lanes and spare.len + 1 >= sessions.len);
     const cfg = model.cfg;
     const dim = cfg.dim;
-    const n_img = sess.n_img;
-    std.debug.assert(x_lat.len == cfg.channels * n_img and out.len == x_lat.len);
+    const s0 = sessions[0];
+    const n_img = s0.n_img;
+    std.debug.assert(x_lat.len == cfg.channels * n_img);
+    for (sessions, outs) |sess, out| std.debug.assert(out.len == x_lat.len and sess.lat_h == s0.lat_h and sess.lat_w == s0.lat_w);
 
+    // Every session holds the same schedule.
     var owned: ?[]f32 = null;
     defer if (owned) |b| gpa.free(b);
-    const step = sess.cached(sigma) orelse blk: {
-        owned = try gpa.alloc(f32, sess.step_len + dim);
-        try stepTable(model, io, gpa, sigma, owned.?[0..sess.step_len], owned.?[sess.step_len..]);
-        break :blk Step{ .table = owned.?[0..sess.step_len], .final = owned.?[sess.step_len..] };
+    const step = s0.cached(sigma) orelse blk: {
+        owned = try gpa.alloc(f32, s0.step_len + dim);
+        try stepTable(model, io, gpa, sigma, owned.?[0..s0.step_len], owned.?[s0.step_len..]);
+        break :blk Step{ .table = owned.?[0..s0.step_len], .final = owned.?[s0.step_len..] };
     };
     {
         const tok = try fibo2.tokens(gpa, cfg.channels, x_lat, n_img);
@@ -330,20 +376,28 @@ pub fn forward(
     }
     try be.tensorUpload(ws.mv_d, std.mem.sliceAsBytes(step.table));
 
+    var ds: [cfg_lanes.max_lanes]Dev = undefined;
+    for (sessions, ds[0..sessions.len]) |sess, *d| d.* = .{ .model = model, .be = be, .sess = sess, .ws = ws, .bundles = undefined };
+    var ls: cfg_lanes.Lanes(Dev, Workspace) = .{ .ds = ds[0..sessions.len], .ws = ws, .spare = spare };
+    defer ls.select(0);
+
     try be.beginBatch();
     errdefer if (be.batching()) be.abortBatch();
-    try dev.body(Dev{ .model = model, .be = be, .sess = sess, .ws = ws, .bundles = undefined }, model, cancel);
+    try dev.body(&ls, model, cancel);
     try be.endBatch();
-    if (ws.act != .f32 and !try be.allFinite(ws.x_d, sess.seq * dim)) return error.NonFiniteActivation;
 
     const img_rows = try gpa.alloc(f32, n_img * dim);
     defer gpa.free(img_rows);
-    const ew = ws.act.bytes();
-    try be.downloadF32(ws.x_d.slice(sess.n_gist * dim * ew, n_img * dim * ew), img_rows);
     const tok = try gpa.alloc(f32, n_img * cfg.channels);
     defer gpa.free(tok);
-    try model.finalLayer(io, gpa, tok, img_rows, step.final, n_img);
-    fibo2.untokens(cfg.channels, out, tok, n_img);
+    const ew = ws.act.bytes();
+    for (sessions, outs, 0..) |sess, out, i| {
+        ls.select(i);
+        if (ws.act != .f32 and !try be.allFinite(ws.x_d, sess.seq * dim)) return error.NonFiniteActivation;
+        try be.downloadF32(ws.x_d.slice(sess.n_gist * dim * ew, n_img * dim * ew), img_rows);
+        try model.finalLayer(io, gpa, tok, img_rows, step.final, n_img);
+        fibo2.untokens(cfg.channels, out, tok, n_img);
+    }
 }
 
 /// `fibo2_dev`'s ops on this backend.
@@ -388,6 +442,12 @@ const Dev = struct {
     /// `x_embedder`, materialized f32 at load, so it takes the f32 arm.
     pub fn embed(d: Dev, dst: Buf) !void {
         try lin_cuda.linear(d.be, d.sess.plan, dst, d.ws.imgin_d, d.sess.n_img, d.model.x_embedder.w, d.model.x_embedder.b);
+    }
+
+    /// `n` elements of `src` into `dst`, both at the stream dtype.
+    pub fn copy(d: Dev, dst: Buf, src: Buf, n: usize) !void {
+        std.debug.assert(dst.dt == src.dt);
+        try d.be.tensorCopy(dst, 0, src, 0, n * src.dt.bytes());
     }
 
     pub fn loadGist(d: Dev, dst: Buf) !void {

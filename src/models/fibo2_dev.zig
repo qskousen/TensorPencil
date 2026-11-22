@@ -9,6 +9,12 @@
 //! Rows are addressed through `d.rows(buf, row0, n, width)`, a view, so no op takes an
 //! offset of its own.
 //!
+//! `body` runs over one or more lanes (`cfg_lanes.Lanes`), one per conditioning: each
+//! trunk block runs for every lane before the next, and only `x_d` is per lane
+//! (`Workspace.lane_fields`). The refiner reads only the latent, the sigma and the image
+//! rope rows, which sit on a plane of their own whatever the gist count, so it runs once,
+//! on lane 0, and every other lane copies the refined image rows to its own gist offset.
+//!
 //! Modulation comes from two tables (`Tbl`): `.step`, this sigma's, laid out
 //! `[refiner blocks | trunk blocks][4 * dim]`; and `.zero`, t = 0's for the trunk blocks,
 //! which the gist rows take. Each block entry is `[scale_msa | gate_msa | scale_mlp |
@@ -17,6 +23,7 @@
 
 const std = @import("std");
 const fibo2 = @import("fibo2.zig");
+const cfg_lanes = @import("cfg_lanes.zig");
 
 /// Exact power-of-two prescale on V across attention's f16 operands: Q and K are
 /// normed, V is not.
@@ -30,6 +37,19 @@ pub fn streamDtFor(want: Act) Act {
 }
 
 pub const Tbl = enum { step, zero };
+
+/// Weight bytes the largest trunk block reads, the window a lockstep forward keeps
+/// (`cfg_lanes.weightBytes`). The refiner runs once, and the cross keys and values are
+/// the prefix's.
+pub fn blockWeightBytes(model: *const fibo2.DiT) u64 {
+    var most: u64 = 0;
+    for (model.layers) |*blk| {
+        var n = cfg_lanes.weightBytes(&fibo2.blockLins(blk));
+        if (blk.cross) |c| n += cfg_lanes.weightBytes(&[_]fibo2.Weight{ c.attn.q, c.attn.out });
+        most = @max(most, n);
+    }
+    return most;
+}
 
 /// The per-conditioning buffers `prefix` runs in, all f32: `g` holds the gist queries on
 /// entry and the gist rows on return; the rest is scratch of `max(n_gist, text)` rows,
@@ -90,35 +110,51 @@ fn xattn(d: anytype, cfg: fibo2.Config, a: *const fibo2.XAttn, p: anytype, x: an
     try d.linear(p.dlt, p.o, rows, a.out);
 }
 
-pub fn body(d: anytype, model: *const fibo2.DiT, cancel: ?*std.atomic.Value(bool)) !void {
+pub fn body(ls: anytype, model: *const fibo2.DiT, cancel: ?*std.atomic.Value(bool)) !void {
     const cfg = model.cfg;
-    const ws = d.ws;
     const dim = cfg.dim;
-    const ng = d.nGist();
-    const ni = d.nImg();
-    const seq = ng + ni;
-    const img = try d.rows(ws.x_d, ng, ni, dim);
+    const ni = ls.ds[0].nImg();
 
+    ls.select(0);
+    const d = ls.ds[0];
+    const img = try d.rows(d.ws.x_d, d.nGist(), ni, dim);
     try d.embed(img);
     d.trace("x_embed", 0, img, ni * dim);
     for (model.noise_refiner, 0..) |*blk, i| {
         if (cancel) |c| if (c.load(.acquire)) return error.Canceled;
         try d.blockBegin(.refiner, i);
-        try block(d, cfg, blk, img, ni, 0, ng, i * 4 * dim, 0, null);
+        try block(d, cfg, blk, img, ni, 0, d.nGist(), i * 4 * dim, 0, null);
         d.trace("refiner", i, img, ni * dim);
     }
+    // `img` is a view of lane 0's buffer, which a lane swap leaves in place.
+    for (ls.ds[1..], 1..) |dl, i| {
+        ls.select(i);
+        try dl.copy(try dl.rows(dl.ws.x_d, dl.nGist(), ni, dim), img, ni * dim);
+    }
 
-    try d.loadGist(try d.rows(ws.x_d, 0, ng, dim));
+    try ls.each(loadGist, .{});
     var inj: usize = 0;
     for (model.layers, 0..) |*blk, i| {
         if (cancel) |c| if (c.load(.acquire)) return error.Canceled;
+        // Weight prefetch, once for every lane.
         try d.blockBegin(.trunk, i);
-        const step_off = (model.noise_refiner.len + i) * 4 * dim;
         const cross: ?usize = if (blk.cross != null) inj else null;
         if (blk.cross != null) inj += 1;
-        try block(d, cfg, blk, ws.x_d, seq, ng, 0, step_off, i * 4 * dim, cross);
-        d.trace("layer", i, ws.x_d, seq * dim);
+        try ls.each(trunkBlock, .{ model, blk, i, cross });
     }
+}
+
+fn loadGist(d: anytype) !void {
+    try d.loadGist(try d.rows(d.ws.x_d, 0, d.nGist(), d.model.cfg.dim));
+}
+
+fn trunkBlock(d: anytype, model: *const fibo2.DiT, blk: *const fibo2.Block, i: usize, cross: ?usize) !void {
+    const dim = model.cfg.dim;
+    const ng = d.nGist();
+    const seq = ng + d.nImg();
+    const step_off = (model.noise_refiner.len + i) * 4 * dim;
+    try block(d, model.cfg, blk, d.ws.x_d, seq, ng, 0, step_off, i * 4 * dim, cross);
+    d.trace("layer", i, d.ws.x_d, seq * dim);
 }
 
 /// One block over `x` `[rows][dim]`: rows `[0, split)` modulate from `.zero` at

@@ -1,7 +1,9 @@
 //! The Mage-Flow (double-stream MMDiT) device forward, written once for every GPU
 //! backend over an adapter (`mageflow_cuda.Dev`, `mageflow_gpu.Dev`). `body` runs between
 //! the adapter's upload of the step's modulation table and tokens and its download of the
-//! canvas rows.
+//! canvas rows, over one or more lanes (`cfg_lanes.Lanes`): each block runs for every lane
+//! before the next, and only both residual streams and the output rows are per lane
+//! (`Workspace.lane_fields`). A lane's text length is its own `sess.seq_txt`.
 //!
 //! Text and image keep their own modulation, norms and MLPs and meet only inside the
 //! attention, as `[text | image]`. How a backend lays the two streams out is its own: the
@@ -12,6 +14,7 @@
 
 const std = @import("std");
 const mageflow = @import("mageflow.zig");
+const cfg_lanes = @import("cfg_lanes.zig");
 
 const F = mageflow.features;
 const mlp_dim = mageflow.mlp_dim;
@@ -31,20 +34,44 @@ pub fn streamDtFor(want: Act) Act {
 
 const Act = @import("tp_gpu").context.Dt;
 
+/// Weight bytes the largest block reads, the window a lockstep forward keeps
+/// (`cfg_lanes.weightBytes`).
+pub fn blockWeightBytes(model: *const mageflow.DiT) u64 {
+    var most: u64 = 0;
+    for (model.blocks) |*blk| {
+        var ws: [12]@import("tp_ops").matmul.Weight = undefined;
+        inline for (.{
+            blk.attn.q,     blk.attn.k,      blk.attn.v,     blk.attn.o,
+            blk.attn.txt_q, blk.attn.txt_k,  blk.attn.txt_v, blk.attn.txt_o,
+            blk.img_mlp.in, blk.img_mlp.out, blk.txt_mlp.in, blk.txt_mlp.out,
+        }, 0..) |lw, k| ws[k] = lw.w;
+        most = @max(most, cfg_lanes.weightBytes(&ws));
+    }
+    return most;
+}
+
 /// Which stream a GEMM serves; only a profiler cares.
 pub const Stream = enum { txt, img };
 
-pub fn body(d: anytype, model: *const mageflow.DiT, cancel: ?*std.atomic.Value(bool)) !void {
-    try d.embed();
+pub fn body(ls: anytype, model: *const mageflow.DiT, cancel: ?*std.atomic.Value(bool)) !void {
+    try ls.each(embed, .{});
     for (model.blocks, 0..) |*blk, i| {
         if (cancel) |c| if (c.load(.acquire)) return error.Canceled;
-        try d.blockBegin(i);
-        try block(d, blk, i);
-        d.traceBlock(i);
+        // Weight prefetch, once for every lane.
+        try ls.ds[0].blockBegin(i);
+        try ls.each(block, .{ blk, i });
     }
     // The final layer on the canvas rows alone: it is row-wise, so this is what
     // ComfyUI's "whole stream, then slice" computes.
-    try d.final(model.blocks.len * 12 * F);
+    try ls.each(final, .{model.blocks.len * 12 * F});
+}
+
+fn embed(d: anytype) !void {
+    try d.embed();
+}
+
+fn final(d: anytype, fin: usize) !void {
+    try d.final(fin);
 }
 
 fn block(d: anytype, blk: *const mageflow.Block, i: usize) !void {
@@ -85,4 +112,5 @@ fn block(d: anytype, blk: *const mageflow.Block, i: usize) !void {
     try d.linear(.img, ws.dimg_d, ws.mi_d, s.n_tok, blk.img_mlp.out);
     try d.gatedAdd(s.txt_x, ws.dtxt_d, s.seq_txt, txt_m + 5 * F);
     try d.gatedAdd(s.img_x, ws.dimg_d, s.n_tok, img_m + 5 * F);
+    d.traceBlock(i);
 }

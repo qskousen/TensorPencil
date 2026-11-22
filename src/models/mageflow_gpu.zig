@@ -38,6 +38,7 @@
 const std = @import("std");
 const mageflow = @import("mageflow.zig");
 const mageflow_dev = @import("mageflow_dev.zig");
+const cfg_lanes = @import("cfg_lanes.zig");
 const lin = @import("lin.zig");
 const lin_gpu = @import("lin_gpu.zig");
 const attn_gpu = @import("attn_gpu.zig");
@@ -319,16 +320,20 @@ pub const Workspace = struct {
     attn: attn_gpu.Scratch,
 
     const fields = [_][]const u8{
-        "xt_d",  "xi_d",   "ntxt_d", "nimg_d",  "qt_d",  "kt_d",  "vt_d",
-        "qi_d",  "ki_d",   "vi_d",   "q_d",     "k_d",   "v_d",   "attn_d",
-        "dtxt_d", "dimg_d", "mt_d",  "mi_d",    "mod_d", "imgin_d", "out_d",
+        "xt_d",   "xi_d",   "ntxt_d", "nimg_d", "qt_d",  "kt_d",    "vt_d",
+        "qi_d",   "ki_d",   "vi_d",   "q_d",    "k_d",   "v_d",     "attn_d",
+        "dtxt_d", "dimg_d", "mt_d",   "mi_d",   "mod_d", "imgin_d", "out_d",
     };
 
-    pub fn init(ctx: *gpu.Context, model: *const DiT, seq_txt: usize, n_tok: usize, act: gpu.Dt) !Workspace {
+    /// What a forward carries from one block to the next (`cfg_lanes`): both residual
+    /// streams, and the canvas rows the final linear writes.
+    pub const lane_fields = .{ "xt_d", "xi_d", "out_d" };
+
+    fn sizes(model: *const DiT, seq_txt: usize, n_tok: usize) [fields.len]usize {
         const tp = std.mem.alignForward(usize, seq_txt, 128);
         const ip = std.mem.alignForward(usize, n_tok, 128);
         const seq_pad = std.mem.alignForward(usize, seq_txt + n_tok, 128);
-        const sizes = [fields.len]usize{
+        return .{
             tp * F * 4,
             ip * F * 4,
             tp * F * 4,
@@ -351,16 +356,39 @@ pub const Workspace = struct {
             n_tok * channels * 4,
             n_tok * channels * 4,
         };
-        var self: Workspace = undefined;
-        var made: usize = 0;
-        errdefer inline for (fields, 0..) |name, i| {
-            if (i < made) ctx.tensorDestroy(&@field(self, name));
-        };
-        inline for (fields, sizes) |name, size| {
-            @field(self, name) = try ctx.tensorCreate(size);
-            made += 1;
-        }
+    }
+
+    pub fn init(ctx: *gpu.Context, model: *const DiT, seq_txt: usize, n_tok: usize, act: gpu.Dt) !Workspace {
+        var self = try create(ctx, model, seq_txt, n_tok, act, fields);
+        errdefer self.deinit(ctx);
         self.attn = try attn_gpu.Scratch.init(ctx, seq_txt + n_tok, heads, heads, hd, s_bytes_cap);
+        return self;
+    }
+
+    /// A workspace holding only `lane_fields`: a second session's lane for
+    /// `forwardLanes`.
+    pub fn initLane(ctx: *gpu.Context, model: *const DiT, seq_txt: usize, n_tok: usize, act: gpu.Dt) !Workspace {
+        return create(ctx, model, seq_txt, n_tok, act, lane_fields);
+    }
+
+    /// Device bytes `initLane` takes.
+    pub fn laneBytes(model: *const DiT, seq_txt: usize, n_tok: usize) u64 {
+        return cfg_lanes.laneBytes(Workspace, fields, sizes(model, seq_txt, n_tok));
+    }
+
+    /// A workspace with the buffers in `which` created, every other one and the
+    /// attention scratch empty.
+    fn create(ctx: *gpu.Context, model: *const DiT, seq_txt: usize, n_tok: usize, act: gpu.Dt, comptime which: anytype) !Workspace {
+        const z = sizes(model, seq_txt, n_tok);
+        var self: Workspace = undefined;
+        inline for (fields) |name| @field(self, name) = .none;
+        self.attn = .none;
+        errdefer self.deinit(ctx);
+        inline for (fields, z) |name, size| {
+            inline for (which) |f| {
+                if (comptime std.mem.eql(u8, name, f)) @field(self, name) = try ctx.tensorCreate(size);
+            }
+        }
         // The attention block stays f32 (`mageflow_dev.streamDtFor`).
         inline for (.{ "xt_d", "xi_d", "ntxt_d", "nimg_d", "dtxt_d", "dimg_d", "mt_d", "mi_d" }) |name| @field(self, name).dt = act;
         return self;
@@ -405,37 +433,71 @@ pub fn forward(
     sigma: f32,
     cancel: ?*std.atomic.Value(bool),
 ) !void {
-    std.debug.assert(x_lat.len == channels * sess.lat_h * sess.lat_w);
-    std.debug.assert(out.len == x_lat.len);
+    return forwardLanes(model, ctx, &.{sess}, ws, &.{}, io, gpa, &.{out}, x_lat, sigma, cancel);
+}
 
+/// `forward` for each of `sessions` over the same latent and sigma, block by block in
+/// lockstep (`cfg_lanes`); `spare[i]` is an `initLane` workspace for `sessions[i + 1]`.
+/// Each `outs[i]` is what `forward` with `sessions[i]` alone writes, bit for bit. The
+/// sessions must present the same image tokens; only the text half may differ.
+pub fn forwardLanes(
+    model: *const DiT,
+    ctx: *gpu.Context,
+    sessions: []const *Session,
+    ws: *Workspace,
+    spare: []Workspace,
+    io: std.Io,
+    gpa: std.mem.Allocator,
+    outs: []const []f32,
+    x_lat: []const f32,
+    sigma: f32,
+    cancel: ?*std.atomic.Value(bool),
+) !void {
+    std.debug.assert(sessions.len == outs.len and sessions.len <= cfg_lanes.max_lanes and spare.len + 1 >= sessions.len);
+    const s0 = sessions[0];
+    std.debug.assert(x_lat.len == channels * s0.lat_h * s0.lat_w);
+    for (sessions, outs) |sess, out| {
+        std.debug.assert(out.len == x_lat.len);
+        std.debug.assert(sess.lat_h == s0.lat_h and sess.lat_w == s0.lat_w and sess.n_tok == s0.n_tok);
+    }
+
+    // Every session holds the same schedule and the same reference tokens.
     var owned: ?[]f32 = null;
     defer if (owned) |b| gpa.free(b);
-    const mods = sess.modsFor(sigma) orelse blk: {
+    const mods = s0.modsFor(sigma) orelse blk: {
         owned = try model.modulationTable(io, gpa, sigma);
         break :blk owned.?;
     };
-    mageflow.interleaveChannels(sess.tokens[0 .. sess.n_img * channels], x_lat, sess.n_img);
+    mageflow.interleaveChannels(s0.tokens[0 .. s0.n_img * channels], x_lat, s0.n_img);
     if (profile) p_last = std.Io.Clock.real.now(io);
     try ctx.tensorUpload(ws.mod_d, std.mem.sliceAsBytes(mods));
-    try ctx.tensorUpload(ws.imgin_d, std.mem.sliceAsBytes(sess.tokens));
+    try ctx.tensorUpload(ws.imgin_d, std.mem.sliceAsBytes(s0.tokens));
     lap(io, &prof.xfer_ns);
+
+    var ds: [cfg_lanes.max_lanes]Dev = undefined;
+    for (sessions, ds[0..sessions.len]) |sess, *d| d.* = .{ .model = model, .ctx = ctx, .io = io, .sess = sess, .ws = ws };
+    var ls: cfg_lanes.Lanes(Dev, Workspace) = .{ .ds = ds[0..sessions.len], .ws = ws, .spare = spare };
+    defer ls.select(0);
 
     // One submission for the whole forward. Without this every op is its own
     // submit-and-wait, which at ~570 ops a forward is pure queue latency.
     const batched = !profile and !force_unbatched;
     if (batched) try ctx.beginBatch();
     errdefer if (ctx.batching) ctx.abortBatch();
-    try mageflow_dev.body(Dev{ .model = model, .ctx = ctx, .io = io, .sess = sess, .ws = ws }, model, cancel);
+    try mageflow_dev.body(&ls, model, cancel);
     if (batched) try ctx.endBatch();
-    // A 16-bit stream that overflowed can leave the output finite (`allFinite`).
-    if (ws.xt_d.dt != .f32 and !(try ctx.allFinite(ws.xt_d, sess.seq_txt * F) and try ctx.allFinite(ws.xi_d, sess.n_tok * F))) return error.NonFiniteActivation;
 
-    const final = try gpa.alloc(f32, sess.n_img * channels);
+    const final = try gpa.alloc(f32, s0.n_img * channels);
     defer gpa.free(final);
-    try ctx.tensorDownload(ws.out_d, std.mem.sliceAsBytes(final));
-    lap(io, &prof.xfer_ns);
-    mageflow.deinterleaveChannels(out, final, sess.n_img);
-    lap(io, &prof.cpu_ns);
+    for (sessions, outs, 0..) |sess, out, i| {
+        ls.select(i);
+        // A 16-bit stream that overflowed can leave the output finite (`allFinite`).
+        if (ws.xt_d.dt != .f32 and !(try ctx.allFinite(ws.xt_d, sess.seq_txt * F) and try ctx.allFinite(ws.xi_d, sess.n_tok * F))) return error.NonFiniteActivation;
+        try ctx.tensorDownload(ws.out_d, std.mem.sliceAsBytes(final));
+        lap(io, &prof.xfer_ns);
+        mageflow.deinterleaveChannels(out, final, sess.n_img);
+        lap(io, &prof.cpu_ns);
+    }
 }
 
 /// `mageflow_dev`'s ops on this backend: a buffer per stream, the joint q/k/v assembled
@@ -582,7 +644,6 @@ fn copyInto(ctx: *gpu.Context, src: Buf, src_off: usize, dst: Buf, dst_off: usiz
         .u3 = @intCast(src_off),
     }, n, 1, 1);
 }
-
 
 fn gatedAdd(ctx: *gpu.Context, x: Buf, delta: Buf, mod: Buf, rows: usize, gate_off: u32) !void {
     std.debug.assert(x.dt == delta.dt);

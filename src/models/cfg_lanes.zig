@@ -53,6 +53,26 @@ pub fn Lanes(comptime D: type, comptime Ws: type) type {
     };
 }
 
+/// The bytes of `Ws.lane_fields` among `names`, whose buffers take `bytes`: what a
+/// family's `initLane` allocates.
+pub fn laneBytes(comptime Ws: type, comptime names: anytype, bytes: [names.len]usize) u64 {
+    var total: u64 = 0;
+    inline for (names, bytes) |name, n| {
+        inline for (Ws.lane_fields) |f| {
+            if (comptime std.mem.eql(u8, name, f)) total += n;
+        }
+    }
+    return total;
+}
+
+/// Device bytes of `weights` (`matmul.Weight`s): what one block of a lockstep forward
+/// reads, the window it needs beside its pins (`weight_pin.pinMeasured`).
+pub fn weightBytes(weights: anytype) u64 {
+    var n: u64 = 0;
+    for (weights) |w| n += w.bytes.len + if (w.row_scale) |r| r.len * 4 else 0;
+    return n;
+}
+
 /// Exchange `Ws.lane_fields` between `a` and `b`.
 pub fn swap(comptime Ws: type, a: *Ws, b: *Ws) void {
     inline for (Ws.lane_fields) |name| std.mem.swap(@FieldType(Ws, name), &@field(a, name), &@field(b, name));
@@ -100,6 +120,20 @@ test "lockstep lanes keep their own carried state and match running each lane al
     errdefer std.debug.print("alone {any}, lockstep {any}\n", .{ alone, got });
     try std.testing.expectEqualSlices(i64, &alone, &got);
     try std.testing.expectEqual(alone[1], spare[0].acc);
+}
+
+test "lane bytes count only the lane fields" {
+    const Ws = struct {
+        pub const lane_fields = .{ "a", "c" };
+    };
+    try std.testing.expectEqual(@as(u64, 5), laneBytes(Ws, .{ "a", "b", "c" }, .{ 1, 2, 4 }));
+}
+
+test "a block's weight bytes count the codes and the row scales" {
+    const W = struct { bytes: []const u8, row_scale: ?[]const f32 = null };
+    const codes: [12]u8 = @splat(0);
+    const scales = [_]f32{ 1, 2, 3 };
+    try std.testing.expectEqual(@as(u64, 12 + 12 + 3 * 4), weightBytes(&[_]W{ .{ .bytes = &codes }, .{ .bytes = &codes, .row_scale = &scales } }));
 }
 
 test "lockstep pays only while a forward streams more than the spare lanes take" {

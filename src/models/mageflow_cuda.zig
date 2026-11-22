@@ -28,6 +28,7 @@
 const std = @import("std");
 const mageflow = @import("mageflow.zig");
 const mageflow_dev = @import("mageflow_dev.zig");
+const cfg_lanes = @import("cfg_lanes.zig");
 const lin_cuda = @import("lin_cuda.zig");
 const cuda = @import("tp_gpu").cuda;
 const ops = @import("tp_ops");
@@ -203,36 +204,40 @@ pub const Session = struct {
 };
 
 pub const Workspace = struct {
-    x_d: Buf,
-    ntxt_d: Buf,
-    nimg_d: Buf,
-    q_d: Buf,
-    k_d: Buf,
-    v_d: Buf,
-    attn_d: Buf,
-    qt_d: Buf,
-    kt_d: Buf,
-    vt_d: Buf,
-    dtxt_d: Buf,
-    dimg_d: Buf,
-    mt_d: Buf,
-    mi_d: Buf,
-    mod_d: Buf,
-    imgin_d: Buf,
-    out_d: Buf,
+    x_d: Buf = .{},
+    ntxt_d: Buf = .{},
+    nimg_d: Buf = .{},
+    q_d: Buf = .{},
+    k_d: Buf = .{},
+    v_d: Buf = .{},
+    attn_d: Buf = .{},
+    qt_d: Buf = .{},
+    kt_d: Buf = .{},
+    vt_d: Buf = .{},
+    dtxt_d: Buf = .{},
+    dimg_d: Buf = .{},
+    mt_d: Buf = .{},
+    mi_d: Buf = .{},
+    mod_d: Buf = .{},
+    imgin_d: Buf = .{},
+    out_d: Buf = .{},
 
     const fields = [_][]const u8{
-        "x_d",    "ntxt_d", "nimg_d", "q_d",  "k_d",  "v_d",     "attn_d",  "qt_d", "kt_d",
-        "vt_d",   "dtxt_d", "dimg_d", "mt_d", "mi_d", "mod_d",   "imgin_d", "out_d",
+        "x_d",  "ntxt_d", "nimg_d", "q_d",  "k_d",  "v_d",   "attn_d",  "qt_d",  "kt_d",
+        "vt_d", "dtxt_d", "dimg_d", "mt_d", "mi_d", "mod_d", "imgin_d", "out_d",
     };
 
-    pub fn init(be: *Backend, model: *const DiT, seq_txt: usize, n_tok: usize, act: cuda.backend.Dt) !Workspace {
+    /// What a forward carries from one block to the next (`cfg_lanes`): the joint
+    /// residual, both streams, and the canvas rows the final linear writes.
+    pub const lane_fields = .{ "x_d", "out_d" };
+
+    fn sizes(model: *const DiT, seq_txt: usize, n_tok: usize) [fields.len]usize {
         const tp = padRows(seq_txt);
         const ip = padRows(n_tok);
         // The image half's GEMMs write at row `seq_txt` and store whole tiles, so
         // the joint buffers hold `seq_txt + align(n_tok, 128)` rows.
         const joint = seq_txt + ip;
-        const sizes = [fields.len]usize{
+        return .{
             joint * F * 4,
             tp * F * 4,
             ip * F * 4,
@@ -251,14 +256,32 @@ pub const Workspace = struct {
             n_tok * channels * 4,
             n_tok * channels * 4,
         };
-        var self: Workspace = undefined;
-        var made: usize = 0;
-        errdefer inline for (fields, 0..) |name, i| {
-            if (i < made) be.tensorDestroy(&@field(self, name));
-        };
-        inline for (fields, sizes) |name, size| {
-            @field(self, name) = try be.tensorCreate(size);
-            made += 1;
+    }
+
+    pub fn init(be: *Backend, model: *const DiT, seq_txt: usize, n_tok: usize, act: cuda.backend.Dt) !Workspace {
+        return create(be, model, seq_txt, n_tok, act, fields);
+    }
+
+    /// A workspace holding only `lane_fields`: a second session's lane for
+    /// `forwardLanes`.
+    pub fn initLane(be: *Backend, model: *const DiT, seq_txt: usize, n_tok: usize, act: cuda.backend.Dt) !Workspace {
+        return create(be, model, seq_txt, n_tok, act, lane_fields);
+    }
+
+    /// Device bytes `initLane` takes.
+    pub fn laneBytes(model: *const DiT, seq_txt: usize, n_tok: usize) u64 {
+        return cfg_lanes.laneBytes(Workspace, fields, sizes(model, seq_txt, n_tok));
+    }
+
+    /// A workspace with the buffers in `which` created and every other one empty.
+    fn create(be: *Backend, model: *const DiT, seq_txt: usize, n_tok: usize, act: cuda.backend.Dt, comptime which: anytype) !Workspace {
+        const z = sizes(model, seq_txt, n_tok);
+        var self: Workspace = .{};
+        errdefer self.deinit(be);
+        inline for (fields, z) |name, size| {
+            inline for (which) |f| {
+                if (comptime std.mem.eql(u8, name, f)) @field(self, name) = try be.tensorCreate(size);
+            }
         }
         // The attention block (q/k/v, their text copies, `attn_d`) stays f32
         // (`mageflow_dev.streamDtFor`).
@@ -328,31 +351,65 @@ pub fn forward(
     sigma: f32,
     cancel: ?*std.atomic.Value(bool),
 ) !void {
-    std.debug.assert(x_lat.len == channels * sess.lat_h * sess.lat_w);
-    std.debug.assert(out.len == x_lat.len);
+    return forwardLanes(model, be, &.{sess}, ws, &.{}, io, gpa, &.{out}, x_lat, sigma, cancel);
+}
 
+/// `forward` for each of `sessions` over the same latent and sigma, block by block in
+/// lockstep (`cfg_lanes`); `spare[i]` is an `initLane` workspace for `sessions[i + 1]`.
+/// Each `outs[i]` is what `forward` with `sessions[i]` alone writes, bit for bit. The
+/// sessions must present the same image tokens; only the text half may differ.
+pub fn forwardLanes(
+    model: *const DiT,
+    be: *Backend,
+    sessions: []const *Session,
+    ws: *Workspace,
+    spare: []Workspace,
+    io: std.Io,
+    gpa: std.mem.Allocator,
+    outs: []const []f32,
+    x_lat: []const f32,
+    sigma: f32,
+    cancel: ?*std.atomic.Value(bool),
+) !void {
+    std.debug.assert(sessions.len == outs.len and sessions.len <= cfg_lanes.max_lanes and spare.len + 1 >= sessions.len);
+    const s0 = sessions[0];
+    std.debug.assert(x_lat.len == channels * s0.lat_h * s0.lat_w);
+    for (sessions, outs) |sess, out| {
+        std.debug.assert(out.len == x_lat.len);
+        std.debug.assert(sess.lat_h == s0.lat_h and sess.lat_w == s0.lat_w and sess.n_tok == s0.n_tok);
+    }
+
+    // Every session holds the same schedule and the same reference tokens.
     var owned: ?[]f32 = null;
     defer if (owned) |b| gpa.free(b);
-    const mods = sess.modsFor(sigma) orelse blk: {
+    const mods = s0.modsFor(sigma) orelse blk: {
         owned = try model.modulationTable(io, gpa, sigma);
         break :blk owned.?;
     };
     // Only the canvas rows move per step; the references were written at init.
-    mageflow.interleaveChannels(sess.tokens[0 .. sess.n_img * channels], x_lat, sess.n_img);
+    mageflow.interleaveChannels(s0.tokens[0 .. s0.n_img * channels], x_lat, s0.n_img);
     try be.tensorUpload(ws.mod_d, std.mem.sliceAsBytes(mods));
-    try be.tensorUpload(ws.imgin_d, std.mem.sliceAsBytes(sess.tokens));
+    try be.tensorUpload(ws.imgin_d, std.mem.sliceAsBytes(s0.tokens));
+
+    var ds: [cfg_lanes.max_lanes]Dev = undefined;
+    for (sessions, ds[0..sessions.len]) |sess, *d| d.* = .{ .model = model, .be = be, .sess = sess, .ws = ws };
+    var ls: cfg_lanes.Lanes(Dev, Workspace) = .{ .ds = ds[0..sessions.len], .ws = ws, .spare = spare };
+    defer ls.select(0);
 
     try be.beginBatch();
     errdefer if (be.batching()) be.abortBatch();
-    try mageflow_dev.body(Dev{ .model = model, .be = be, .sess = sess, .ws = ws }, model, cancel);
+    try mageflow_dev.body(&ls, model, cancel);
     try be.endBatch();
-    // A 16-bit stream that overflowed can leave the output finite (`allFinite`).
-    if (ws.x_d.dt != .f32 and !try be.allFinite(ws.x_d, sess.seq * F)) return error.NonFiniteActivation;
 
-    const final = try gpa.alloc(f32, sess.n_img * channels);
+    const final = try gpa.alloc(f32, s0.n_img * channels);
     defer gpa.free(final);
-    try be.tensorDownload(ws.out_d.slice(0, final.len * 4), std.mem.sliceAsBytes(final));
-    mageflow.deinterleaveChannels(out, final, sess.n_img);
+    for (sessions, outs, 0..) |sess, out, i| {
+        ls.select(i);
+        // A 16-bit stream that overflowed can leave the output finite (`allFinite`).
+        if (ws.x_d.dt != .f32 and !try be.allFinite(ws.x_d, sess.seq * F)) return error.NonFiniteActivation;
+        try be.tensorDownload(ws.out_d.slice(0, final.len * 4), std.mem.sliceAsBytes(final));
+        mageflow.deinterleaveChannels(out, final, sess.n_img);
+    }
 }
 
 /// `mageflow_dev`'s ops on this backend: ONE joint stream, the conditioning at row 0 and

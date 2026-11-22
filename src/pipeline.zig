@@ -294,7 +294,8 @@ pub const LoraSpec = struct {
 /// How a cfg render runs its cond and uncond forwards: one after the other, or block by
 /// block in lockstep so a streamed weight is fetched once per step (`cfg_lanes`). Both
 /// give the same bits; `auto` takes lockstep when the pin plan streams more than the
-/// second lane costs. SD, krea2, Z-Image and Anima have a lockstep forward.
+/// second lane costs. SD, krea2, Z-Image, Anima, Mage-Flow and Fibo 2 have a lockstep
+/// forward.
 pub const CfgLockstep = enum { auto, on, off };
 
 pub const Options = struct {
@@ -2709,6 +2710,9 @@ pub const Denoiser = struct {
     fb_vk: ?fibo2_gpu.Session = null,
     fb_vk_neg: ?fibo2_gpu.Session = null,
     fb_vk_ws: ?fibo2_gpu.Workspace = null,
+    /// The negative session's lane when the two run in lockstep (`cfg_lanes`).
+    fb_cu_lane: ?fibo2_cuda.Workspace = null,
+    fb_vk_lane: ?fibo2_gpu.Workspace = null,
     /// Padded caption length, i.e. how many rows of the joint sequence the text half
     /// occupies. The image half starts here.
     zi_cap_padded: usize = 0,
@@ -2731,6 +2735,12 @@ pub const Denoiser = struct {
     mf_vk: ?mageflow_gpu.Session = null,
     mf_vk_neg: ?mageflow_gpu.Session = null,
     mf_vk_ws: ?mageflow_gpu.Workspace = null,
+    /// The negative session's lane when the two run in lockstep (`cfg_lanes`).
+    mf_cu_lane: ?mageflow_cuda.Workspace = null,
+    mf_vk_lane: ?mageflow_gpu.Workspace = null,
+    /// The weight bytes one block of a lockstep forward reads (`lockstepBlock`); 0 for a
+    /// family that does not report it, which keeps only the usual few weights' window.
+    lane_block: u64 = 0,
     qi_cu: ?qwen_image21_cuda.Session = null,
     qi_cu_neg: ?qwen_image21_cuda.Session = null,
     qi_cu_ws: ?qwen_image21_cuda.Workspace = null,
@@ -2811,6 +2821,8 @@ pub const Denoiser = struct {
         if (self.fb_vk) |*x| x.deinit(gpa, self.sess.gpu_ctx.?);
         if (self.fb_vk_neg) |*x| x.deinit(gpa, self.sess.gpu_ctx.?);
         if (self.fb_vk_ws) |*w| w.deinit(self.sess.gpu_ctx.?);
+        if (self.fb_cu_lane) |*w| w.deinit(self.sess.cu_be.?);
+        if (self.fb_vk_lane) |*w| w.deinit(self.sess.gpu_ctx.?);
         if (self.zi_vk) |*x| x.deinit(gpa, self.sess.gpu_ctx.?);
         if (self.zi_vk_neg) |*x| x.deinit(gpa, self.sess.gpu_ctx.?);
         if (self.zi_vk_ws) |*w| w.deinit(self.sess.gpu_ctx.?);
@@ -2824,6 +2836,8 @@ pub const Denoiser = struct {
         if (self.mf_vk) |*x| x.deinit(gpa, self.sess.gpu_ctx.?);
         if (self.mf_vk_neg) |*x| x.deinit(gpa, self.sess.gpu_ctx.?);
         if (self.mf_vk_ws) |*w| w.deinit(self.sess.gpu_ctx.?);
+        if (self.mf_cu_lane) |*w| w.deinit(self.sess.cu_be.?);
+        if (self.mf_vk_lane) |*w| w.deinit(self.sess.gpu_ctx.?);
         if (self.qi_cu) |*x| x.deinit(gpa, self.sess.cu_be.?);
         if (self.qi_cu_neg) |*x| x.deinit(gpa, self.sess.cu_be.?);
         if (self.qi_cu_ws) |*w| w.deinit(self.sess.cu_be.?);
@@ -3053,6 +3067,14 @@ pub const Denoiser = struct {
         std.debug.assert(v_out.len == mageflow.channels * self.lat_h * self.lat_w);
         std.debug.assert(latent.len == v_out.len);
 
+        if (self.mf_cu_lane) |*lane| {
+            try mageflow_cuda.forwardLanes(dit, s.cu_be.?, &.{ &self.mf_cu.?, &self.mf_cu_neg.? }, &self.mf_cu_ws.?, lane[0..1], s.io, gpa, &.{ v_out, self.v_neg.? }, latent, sigma, cancel);
+            return sampler.applyCfg(v_out, self.v_neg.?, self.cfg);
+        }
+        if (self.mf_vk_lane) |*lane| {
+            try mageflow_gpu.forwardLanes(dit, s.gpu_ctx.?, &.{ &self.mf_vk.?, &self.mf_vk_neg.? }, &self.mf_vk_ws.?, lane[0..1], s.io, gpa, &.{ v_out, self.v_neg.? }, latent, sigma, cancel);
+            return sampler.applyCfg(v_out, self.v_neg.?, self.cfg);
+        }
         if (self.mf_cu) |*cu| {
             const b = s.cu_be.?;
             try mageflow_cuda.forward(dit, b, cu, &self.mf_cu_ws.?, s.io, gpa, v_out, latent, sigma, cancel);
@@ -3181,6 +3203,14 @@ pub const Denoiser = struct {
         const dit = &s.models.fibo2.dit;
         std.debug.assert(v_out.len == dit.cfg.channels * self.lat_h * self.lat_w);
         std.debug.assert(latent.len == v_out.len);
+        if (self.fb_cu_lane) |*lane| {
+            try fibo2_cuda.forwardLanes(dit, s.cu_be.?, &.{ &self.fb_cu.?, &self.fb_cu_neg.? }, &self.fb_cu_ws.?, lane[0..1], s.io, gpa, &.{ v_out, self.v_neg.? }, latent, sigma, cancel);
+            return sampler.applyCfg(v_out, self.v_neg.?, self.cfg);
+        }
+        if (self.fb_vk_lane) |*lane| {
+            try fibo2_gpu.forwardLanes(dit, s.gpu_ctx.?, &.{ &self.fb_vk.?, &self.fb_vk_neg.? }, &self.fb_vk_ws.?, lane[0..1], s.io, gpa, &.{ v_out, self.v_neg.? }, latent, sigma, cancel);
+            return sampler.applyCfg(v_out, self.v_neg.?, self.cfg);
+        }
         if (self.fb_cu) |*cu| {
             const b = s.cu_be.?;
             try fibo2_cuda.forward(dit, b, cu, &self.fb_cu_ws.?, s.io, gpa, v_out, latent, sigma, cancel);
@@ -3497,7 +3527,14 @@ pub const Denoiser = struct {
     /// Whether this denoiser runs its cond and uncond forwards in lockstep.
     pub fn lockstep(self: *const Denoiser) bool {
         return self.sd_eps_neg != null or self.cu_lane != null or self.vk_lane != null or
-            self.zi_cu_lane != null or self.zi_vk_lane != null or self.an_cu_lane != null or self.an_vk_lane != null;
+            self.zi_cu_lane != null or self.zi_vk_lane != null or self.an_cu_lane != null or self.an_vk_lane != null or
+            self.mf_cu_lane != null or self.mf_vk_lane != null or self.fb_cu_lane != null or self.fb_vk_lane != null;
+    }
+
+    /// The window the pins leave a lockstep forward (`weight_pin.pinMeasured`), null when
+    /// the two forwards run one after the other.
+    pub fn lockstepBlock(self: *const Denoiser) ?u64 {
+        return if (self.lockstep()) self.lane_block else null;
     }
 
     /// Both branches' UNet forwards in lockstep, on the device that built the lane.
@@ -8763,7 +8800,7 @@ pub const Session = struct {
                 self.setMemTag(.latent);
                 defer self.setMemTag(.dit);
                 d.sd_cu_ws = try sd_unet_cuda.Workspace.init(gpa, b, &m.unet, lat_h, lat_w, seq_cap_sd);
-                if (use_cfg and self.cfgLockstep(sd_unet_cuda.Workspace.laneBytes(b, &m.unet, lat_h, lat_w, seq_cap_sd))) {
+                if (use_cfg and self.cfgLockstep(sd_unet_cuda.Workspace.laneBytes(b, &m.unet, lat_h, lat_w, seq_cap_sd), 0)) {
                     d.sd_cu_lane = try sd_unet_cuda.Workspace.initLane(gpa, b, &m.unet, lat_h, lat_w, seq_cap_sd);
                     d.sd_eps_neg = try gpa.alloc(f32, n);
                 }
@@ -8771,7 +8808,7 @@ pub const Session = struct {
                 self.setMemTag(.latent);
                 defer self.setMemTag(.dit);
                 d.sd_vk_ws = try sd_unet_gpu.Workspace.init(gpa, gc, &m.unet, lat_h, lat_w, seq_cap_sd);
-                if (use_cfg and self.cfgLockstep(sd_unet_gpu.Workspace.laneBytes(gc, &m.unet, lat_h, lat_w, seq_cap_sd))) {
+                if (use_cfg and self.cfgLockstep(sd_unet_gpu.Workspace.laneBytes(gc, &m.unet, lat_h, lat_w, seq_cap_sd), 0)) {
                     d.sd_vk_lane = try sd_unet_gpu.Workspace.initLane(gpa, gc, &m.unet, lat_h, lat_w, seq_cap_sd);
                     d.sd_eps_neg = try gpa.alloc(f32, n);
                 }
@@ -8806,7 +8843,13 @@ pub const Session = struct {
                     // Sized for the LONGER of the two text halves, since one
                     // workspace serves both branches.
                     const seq_txt_cap = @max(cond_pos.seq, if (cond_neg) |cn| cn.seq else 0);
-                    d.mf_cu_ws = try mageflow_cuda.Workspace.init(b, &m.dit, seq_txt_cap, n_tok, self.actFor(.denoiser));
+                    const act = self.actFor(.denoiser);
+                    d.mf_cu_ws = try mageflow_cuda.Workspace.init(b, &m.dit, seq_txt_cap, n_tok, act);
+                    const block = mageflow_dev.blockWeightBytes(&m.dit);
+                    if (use_cfg and self.cfgLockstep(mageflow_cuda.Workspace.laneBytes(&m.dit, seq_txt_cap, n_tok), block)) {
+                        d.mf_cu_lane = try mageflow_cuda.Workspace.initLane(b, &m.dit, seq_txt_cap, n_tok, act);
+                        d.lane_block = block;
+                    }
                 } else {
                     std.log.warn("Mage-Flow: this checkpoint's weight dtype has no CUDA GEMM path; " ++
                         "the trunk runs on the CPU. Expect CPU sampling speed.", .{});
@@ -8822,7 +8865,13 @@ pub const Session = struct {
                         d.mf_vk_neg = try mageflow_gpu.Session.init(gpa, self.io, gc, &m.dit, lat_h, lat_w, cn.data, cn.seq, d.mf_refs, sigmas);
                     }
                     const seq_txt_cap = @max(cond_pos.seq, if (cond_neg) |cn| cn.seq else 0);
-                    d.mf_vk_ws = try mageflow_gpu.Workspace.init(gc, &m.dit, seq_txt_cap, n_tok, self.actFor(.denoiser));
+                    const act = self.actFor(.denoiser);
+                    d.mf_vk_ws = try mageflow_gpu.Workspace.init(gc, &m.dit, seq_txt_cap, n_tok, act);
+                    const block = mageflow_dev.blockWeightBytes(&m.dit);
+                    if (use_cfg and self.cfgLockstep(mageflow_gpu.Workspace.laneBytes(&m.dit, seq_txt_cap, n_tok), block)) {
+                        d.mf_vk_lane = try mageflow_gpu.Workspace.initLane(gc, &m.dit, seq_txt_cap, n_tok, act);
+                        d.lane_block = block;
+                    }
                 }
             }
             return d;
@@ -8939,7 +8988,13 @@ pub const Session = struct {
                     defer self.setMemTag(.dit);
                     d.fb_cu = try fibo2_cuda.Session.init(gpa, self.io, b, &m.dit, lat_h, lat_w, cond_pos.data, cond_pos.seq, sigmas, null);
                     if (neg) |cn| d.fb_cu_neg = try fibo2_cuda.Session.init(gpa, self.io, b, &m.dit, lat_h, lat_w, cn.data, cn.seq, sigmas, null);
-                    d.fb_cu_ws = try fibo2_cuda.Workspace.init(b, &m.dit, lat_h * lat_w, self.actFor(.denoiser));
+                    const act = self.actFor(.denoiser);
+                    d.fb_cu_ws = try fibo2_cuda.Workspace.init(b, &m.dit, lat_h * lat_w, act);
+                    const block = fibo2_dev.blockWeightBytes(&m.dit);
+                    if (neg != null and self.cfgLockstep(fibo2_cuda.Workspace.laneBytes(&m.dit, lat_h * lat_w), block)) {
+                        d.fb_cu_lane = try fibo2_cuda.Workspace.initLane(b, &m.dit, lat_h * lat_w, act);
+                        d.lane_block = block;
+                    }
                     return d;
                 }
                 std.log.warn("Fibo 2.0: this checkpoint's weight dtype has no CUDA GEMM path; the trunk runs on the CPU.", .{});
@@ -8949,7 +9004,13 @@ pub const Session = struct {
                     defer self.setMemTag(.dit);
                     d.fb_vk = try fibo2_gpu.Session.init(gpa, self.io, gc, &m.dit, lat_h, lat_w, cond_pos.data, cond_pos.seq, sigmas, null);
                     if (neg) |cn| d.fb_vk_neg = try fibo2_gpu.Session.init(gpa, self.io, gc, &m.dit, lat_h, lat_w, cn.data, cn.seq, sigmas, null);
-                    d.fb_vk_ws = try fibo2_gpu.Workspace.init(gc, &m.dit, lat_h * lat_w, text_cap, self.actFor(.denoiser));
+                    const act = self.actFor(.denoiser);
+                    d.fb_vk_ws = try fibo2_gpu.Workspace.init(gc, &m.dit, lat_h * lat_w, text_cap, act);
+                    const block = fibo2_dev.blockWeightBytes(&m.dit);
+                    if (neg != null and self.cfgLockstep(fibo2_gpu.Workspace.laneBytes(&m.dit, lat_h * lat_w, act), block)) {
+                        d.fb_vk_lane = try fibo2_gpu.Workspace.initLane(gc, &m.dit, lat_h * lat_w, act);
+                        d.lane_block = block;
+                    }
                     return d;
                 }
                 std.log.warn("Fibo 2.0: this checkpoint's weight dtype has no Vulkan path (or the device has no tensor cores); the trunk runs on the CPU.", .{});
@@ -8986,7 +9047,7 @@ pub const Session = struct {
                         d.zi_vk_neg = try zimage_gpu.Session.init(gpa, self.io, gc, &m.dit, lat_h, lat_w, cn, d.zi_cap_padded, sigmas);
                     }
                     d.zi_vk_ws = try zimage_gpu.Workspace.init(gc, &m.dit, lat_h, lat_w, d.zi_cap_padded, act);
-                    if (use_cfg and self.cfgLockstep(zimage_gpu.Workspace.laneBytes(&m.dit, lat_h, lat_w, d.zi_cap_padded, act)))
+                    if (use_cfg and self.cfgLockstep(zimage_gpu.Workspace.laneBytes(&m.dit, lat_h, lat_w, d.zi_cap_padded, act), 0))
                         d.zi_vk_lane = try zimage_gpu.Workspace.initLane(gc, &m.dit, lat_h, lat_w, d.zi_cap_padded, act);
                 } else {
                     std.log.warn("Z-Image: this device has no tensor-core pipeline for the DiT's " ++
@@ -9001,7 +9062,7 @@ pub const Session = struct {
                         d.zi_cu_neg = try zimage_cuda.Session.init(gpa, self.io, b, &m.dit, lat_h, lat_w, cn, d.zi_cap_padded, sigmas);
                     }
                     d.zi_cu_ws = try zimage_cuda.Workspace.init(b, &m.dit, lat_h, lat_w, d.zi_cap_padded, act);
-                    if (use_cfg and self.cfgLockstep(zimage_cuda.Workspace.laneBytes(&m.dit, lat_h, lat_w, d.zi_cap_padded)))
+                    if (use_cfg and self.cfgLockstep(zimage_cuda.Workspace.laneBytes(&m.dit, lat_h, lat_w, d.zi_cap_padded), 0))
                         d.zi_cu_lane = try zimage_cuda.Workspace.initLane(b, &m.dit, lat_h, lat_w, d.zi_cap_padded, act);
                 } else {
                     std.log.warn("Z-Image: this checkpoint's weight dtype has no CUDA GEMM path; " ++
@@ -9053,7 +9114,7 @@ pub const Session = struct {
                     }
                     const act = self.actFor(.denoiser);
                     d.an_cu_ws = try anima_cuda.Workspace.init(b, dit, lat_h, lat_w, act);
-                    if (use_cfg and self.cfgLockstep(anima_cuda.Workspace.laneBytes(dit, lat_h, lat_w)))
+                    if (use_cfg and self.cfgLockstep(anima_cuda.Workspace.laneBytes(dit, lat_h, lat_w), 0))
                         d.an_cu_lane = try anima_cuda.Workspace.initLane(b, dit, lat_h, lat_w, act);
                 } else {
                     warnAnimaCpu();
@@ -9068,7 +9129,7 @@ pub const Session = struct {
                     const act = self.actFor(.denoiser);
                     const tc = d.an_vk.?.tc;
                     d.an_vk_ws = try anima_gpu.Workspace.init(gc, dit, lat_h, lat_w, tc, act);
-                    if (use_cfg and self.cfgLockstep(anima_gpu.Workspace.laneBytes(dit, lat_h, lat_w, tc)))
+                    if (use_cfg and self.cfgLockstep(anima_gpu.Workspace.laneBytes(dit, lat_h, lat_w, tc), 0))
                         d.an_vk_lane = try anima_gpu.Workspace.initLane(gc, dit, lat_h, lat_w, tc, act);
                 } else {
                     warnAnimaCpu();
@@ -9122,7 +9183,7 @@ pub const Session = struct {
             if (use_cfg) d.cu_neg = try dit_cuda.Session.init(gpa, self.io, b, dit, lat_h, lat_w, cond_neg.?.data, cond_neg.?.seq);
             const act = self.actFor(.denoiser);
             d.cu_ws = try dit_cuda.Workspace.init(b, lat_h, lat_w, seq_cap, act);
-            if (use_cfg and self.cfgLockstep(dit_cuda.Workspace.laneBytes(lat_h, lat_w, seq_cap, act)))
+            if (use_cfg and self.cfgLockstep(dit_cuda.Workspace.laneBytes(lat_h, lat_w, seq_cap, act), 0))
                 d.cu_lane = try dit_cuda.Workspace.initLane(b, lat_h, lat_w, seq_cap, act);
         } else if (self.gpu_ctx) |gc| {
             if (dit_gpu.supported(gc, dit)) {
@@ -9130,7 +9191,7 @@ pub const Session = struct {
                 if (use_cfg) d.vk_neg = try dit_gpu.Session.init(gpa, self.io, gc, dit, lat_h, lat_w, cond_neg.?.data, cond_neg.?.seq, sigmas);
                 const act = self.actFor(.denoiser);
                 d.vk_ws = try dit_gpu.Workspace.init(gc, lat_h, lat_w, seq_cap, act);
-                if (use_cfg and self.cfgLockstep(dit_gpu.Workspace.laneBytes(gc, lat_h, lat_w, seq_cap)))
+                if (use_cfg and self.cfgLockstep(dit_gpu.Workspace.laneBytes(gc, lat_h, lat_w, seq_cap), 0))
                     d.vk_lane = try dit_gpu.Workspace.initLane(gc, lat_h, lat_w, seq_cap, act);
             }
         }
@@ -9211,18 +9272,19 @@ pub const Session = struct {
 
     /// Whether a cfg render on the device runs its two forwards in lockstep
     /// (`cfg_lanes`): under `.auto`, when the pin plan streams more of the denoiser each
-    /// forward than the second lane's `lane_bytes`, which come out of the pins. Never
+    /// forward than the second lane's `lane_bytes` and the `block` of weights the window
+    /// must then hold (`Denoiser.lane_block`), both of which come out of the pins. Never
     /// under `min`, which keeps no streaming window for the second lane to hit.
-    fn cfgLockstep(self: *const Session, lane_bytes: u64) bool {
+    fn cfgLockstep(self: *const Session, lane_bytes: u64, block: u64) bool {
         const on = switch (self.cfg_lockstep) {
             .on => true,
             .off => false,
             .auto => switch (self.pinCache() orelse return false) {
-                inline else => |b| !b.min_weights and cfg_lanes.worthIt(self.planned_stream, lane_bytes),
+                inline else => |b| !b.min_weights and cfg_lanes.worthIt(self.planned_stream, lane_bytes + block),
             },
         };
-        if (on) std.log.info("[diff-vram] cfg: cond and uncond run each block back to back: {d}MB of the denoiser streams per forward, the second lane takes {d}MB ({t})", .{
-            self.planned_stream >> 20, lane_bytes >> 20, self.cfg_lockstep,
+        if (on) std.log.info("[diff-vram] cfg: cond and uncond run each block back to back: {d}MB of the denoiser streams per forward, the second lane takes {d}MB and its window {d}MB ({t})", .{
+            self.planned_stream >> 20, lane_bytes >> 20, block >> 20, self.cfg_lockstep,
         });
         return on;
     }
@@ -9390,19 +9452,19 @@ pub const Session = struct {
 
     /// Pin what the budget holds once the working set is measured, after the peer has
     /// had its chance to raise the budget; `armDenoiserResidency` could only guess it.
-    /// `lockstep` lets the cap fall to leave a window a lockstep block's streamed
+    /// `lockstep_block` lets the cap fall to leave a window a lockstep block's streamed
     /// weights fit in (`weight_pin.pinMeasured`).
-    fn replanDenoiserPin(self: *Session, working_set: u64, lockstep: bool) void {
+    fn replanDenoiserPin(self: *Session, working_set: u64, lockstep_block: ?u64) void {
         switch (self.pinCache() orelse return) {
-            inline else => |b| self.replanOn(b, working_set, lockstep),
+            inline else => |b| self.replanOn(b, working_set, lockstep_block),
         }
     }
 
-    fn replanOn(self: *Session, b: anytype, working_set: u64, lockstep: bool) void {
+    fn replanOn(self: *Session, b: anytype, working_set: u64, lockstep_block: ?u64) void {
         if (b.pinnedWeightBytes() >= self.denoiserPayloadLen()) return;
         const before = b.pin_budget;
         const pinned = b.pinnedWeightBytes();
-        const cap = b.pinMeasured(working_set, reserve_margin, lockstep) orelse return;
+        const cap = b.pinMeasured(working_set, reserve_margin, lockstep_block) orelse return;
         std.log.info("[diff-vram] after step 2: working set {d}MB, {d}MB re-uploaded in the step: pin cap {d} -> {d}MB, {d}MB of pins demoted", .{
             working_set >> 20, self.streamedDenoiserBytes() >> 20, before >> 20, cap >> 20, (pinned -| b.pinnedWeightBytes()) >> 20,
         });
@@ -9596,7 +9658,7 @@ pub const Session = struct {
                     return err;
                 };
                 try self.checkFinite(.denoiser, v, i);
-                if (i == 1) self.replanDenoiserPin(self.workingSetPeak(), den.lockstep());
+                if (i == 1) self.replanDenoiserPin(self.workingSetPeak(), den.lockstepBlock());
                 // Euler for flow matching: the trajectory derivative IS the velocity.
                 const dt = sigmas[i + 1] - sigmas[i];
                 for (x, v) |*xi, vi| xi.* += dt * vi;
@@ -9774,6 +9836,10 @@ pub const Session = struct {
         /// clip step is one forward.
         pub fn lockstep(_: *const ClipDenoiser) bool {
             return false;
+        }
+
+        pub fn lockstepBlock(_: *const ClipDenoiser) ?u64 {
+            return null;
         }
 
         /// One denoiser step over the packed latent.
@@ -12391,7 +12457,7 @@ pub const Session = struct {
                 });
                 if (i == 1) {
                     self.topUpDenoiserResidency(opts.reclaim, self.workingSetPeak());
-                    self.replanDenoiserPin(self.workingSetPeak(), den.lockstep());
+                    self.replanDenoiserPin(self.workingSetPeak(), den.lockstepBlock());
                 }
                 if (opts.on_step) |p| {
                     // Live-preview decode allocations (taew weights + scratch) are

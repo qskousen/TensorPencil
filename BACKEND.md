@@ -445,7 +445,8 @@ only inside the attention. The silent conventions live in the module headers:
 Gates: `mageflow-cuda-test` / `mageflow-vk-test` and `mage-vae-cuda-test` /
 `mage-vae-vk-test` (`--layers`, `--lat`, `--cap`, `--refs`, `--sigma`; `--bench N` times
 the decode at both widths). ComfyUI fixtures: `tools/gen_mageflow_*.py`,
-`gen_mage_vae_fixtures.py`.
+`gen_mage_vae_fixtures.py`. `cfg-lockstep-test <ckpt> --text-encoder P --vae P --backend B
+[--vram-budget G]` (lockstep against two forwards, bit for bit).
 
 ### 2L. MOSS-Image (single-stream DiT over Flux 2's latent, Qwen3.5-9B encoder)
 
@@ -535,7 +536,9 @@ and `fibo2_text.zig`'s headers. ComfyUI is the reference (`tools/render_fibo2_re
 
 Gates: `fibo2-cuda-test` / `fibo2-vk-test` (`--layers`, `--lat`, `--text` (300 takes the
 gist count past 256), `--sigma`), `te-test --fibo2`, the toy forward fixture, the prompt
-corpus and the gated real-encoder test.
+corpus and the gated real-encoder test. `cfg-lockstep-test <ckpt> --text-encoder P --vae P
+--backend B [--vram-budget G] --negative T` (lockstep against two forwards, bit for bit; a
+negative past ~320 tokens takes its gist count past the positive's 256).
 
 ### 2O. Fibo 1.5 (Flux-style MMDiT, SmolLM3-3B, Wan 2.2 TI2V VAE)
 
@@ -1176,7 +1179,7 @@ whole layers to the CPU instead. Per-step weight streaming is diffusion-only.
 |---|---|---|---|---|---|
 | pin-all weight residency | — | ✅ | ✅ | ✅ | all |
 | diffusion: pin what the budget holds, stream the rest, demote pins on a budget refusal (`gpu/weight_pin.zig`) | — | ✅ | ✅ | ✅ | every image family |
-| diffusion cfg: cond and uncond block by block in lockstep, so a streamed weight uploads once a step; taken when the pin plan streams more than the second lane costs, never under `min`; the step-2 replan then may lower the pin cap to leave a window one block's streamed weights fit in (`models/cfg_lanes.zig`, `--cfg-lockstep`) | — | ✅ | ✅ | ✅ | SD1.5 / SDXL, krea2, Z-Image (its noise refiner runs once for both lanes), Anima; every other family runs two forwards |
+| diffusion cfg: cond and uncond block by block in lockstep, so a streamed weight uploads once a step; taken when the pin plan streams more than the second lane costs, never under `min`; the step-2 replan then may lower the pin cap to leave a window one block's streamed weights fit in, sized from the block's weight bytes where the family reports them (Mage-Flow, Fibo 2) (`models/cfg_lanes.zig`, `--cfg-lockstep`) | — | ✅ | ✅ | ✅ | SD1.5 / SDXL, krea2, Z-Image (its noise refiner runs once for both lanes), Anima, Mage-Flow, Fibo 2 (its noise refiner runs once for both lanes); every other family runs two forwards |
 | `--cpu-layers` static split | ❌ | ❌ | ✅ | ✅ | qwen3/qwen35 |
 | `--offload-grow` dynamic offload | ❌ | ❌ | ✅ | ✅ | qwen3/qwen35 |
 | GUI-driven split (`autoOffload`/`settleTo`/`imageReclaim`) | — | ✅ | ✅ | ✅ | gemma3/gemma4/k2 |

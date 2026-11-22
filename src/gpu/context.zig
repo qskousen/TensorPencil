@@ -7815,8 +7815,8 @@ pub const Context = struct {
     }
 
     /// `weight_pin.pinMeasured`, demoting the pins above a lowered cap.
-    pub fn pinMeasured(self: *Context, working_set: u64, margin: u64, lower: bool) ?u64 {
-        const cap = weight_pin.pinMeasured(self, working_set, margin, lower) orelse return null;
+    pub fn pinMeasured(self: *Context, working_set: u64, margin: u64, lockstep_block: ?u64) ?u64 {
+        const cap = weight_pin.pinMeasured(self, working_set, margin, lockstep_block) orelse return null;
         while (self.pinned_bytes > cap and self.evictOneWeight(true)) {}
         return cap;
     }
@@ -8384,7 +8384,7 @@ test "vulkan pinMeasured pins the room a guessed reserve left to streaming" {
     const guessed = try ps.run(ctx, n);
 
     const margin = size;
-    const cap = ctx.pinMeasured(working_set, margin, false) orelse return error.TestUnexpectedResult;
+    const cap = ctx.pinMeasured(working_set, margin, null) orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(16 * size - weight_pin.stream_window_weights * size, cap);
     for (0..2) |_| _ = try ps.run(ctx, n);
     const measured = try ps.run(ctx, n);
@@ -8395,7 +8395,7 @@ test "vulkan pinMeasured pins the room a guessed reserve left to streaming" {
     try std.testing.expectEqual(@as(u64, n * size - 4 * size), guessed);
     try std.testing.expectEqual(@as(u64, n * size - cap), measured);
     try std.testing.expect(ctx.device_used <= ctx.budget_override);
-    try std.testing.expectEqual(@as(?u64, null), ctx.pinMeasured(working_set, margin, false));
+    try std.testing.expectEqual(@as(?u64, null), ctx.pinMeasured(working_set, margin, null));
 }
 
 // Gated on a Vulkan device: an allocation the budget refuses with every cached weight
