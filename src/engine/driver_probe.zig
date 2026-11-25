@@ -20,7 +20,7 @@
 //!
 //! A message runs until its `turn_end`; an image until its `img` reports a
 //! terminal status, after which its pixels are fetched once and the binary
-//! frame's header is printed. Exits non-zero on an error event, a failed image,
+//! frame's header is printed with a hash of the payload. Exits non-zero on an error event, a failed image,
 //! or the timeout.
 const std = @import("std");
 const Io = std.Io;
@@ -196,8 +196,8 @@ pub fn main(init: std.process.Init) !void {
                     }
                 },
                 .bin => |b| {
-                    try out.print("{{\"bin\":{{\"kind\":\"{t}\",\"id\":{d},\"rev\":{d},\"w\":{d},\"h\":{d},\"len\":{d}}}}}\n", .{
-                        b.hdr.kind, b.hdr.id, b.hdr.rev, b.hdr.w, b.hdr.h, b.payload.len,
+                    try out.print("{{\"bin\":{{\"kind\":\"{t}\",\"id\":{d},\"rev\":{d},\"w\":{d},\"h\":{d},\"len\":{d},\"hash\":\"{x:0>16}\"}}}}\n", .{
+                        b.hdr.kind, b.hdr.id, b.hdr.rev, b.hdr.w, b.hdr.h, b.payload.len, std.hash.Wyhash.hash(0, b.payload),
                     });
                     if (b.hdr.kind == .image_rgba and b.hdr.id == image_id) want_pixels = false;
                 },

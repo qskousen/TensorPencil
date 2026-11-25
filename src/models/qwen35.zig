@@ -38,6 +38,7 @@ const quant_weight = @import("quant_weight.zig");
 const kv_cache_mod = @import("tp_core").kv_cache;
 const bnd = @import("tp_runtime").boundary;
 const prof = @import("tp_core").prof;
+const ssm_ops = @import("ssm.zig");
 
 const Gguf = gguf_mod.Gguf;
 const WeightStore = weights_mod.WeightStore;
@@ -714,18 +715,8 @@ fn linLayerForward(
         const qkv_t = s.lin_qkv[t * channels ..][0..channels];
         const conv_t = s.lin_conv;
 
-        // Depthwise causal conv over [state | current], SiLU; the state
-        // rolls forward one column. w[0] hits the oldest tap.
         const _tc = prof.tic();
-        for (0..channels) |c| {
-            const st = conv_state[c * (taps - 1) ..][0 .. taps - 1];
-            const w = layer.conv_w[c * taps ..][0..taps];
-            var acc: f32 = w[taps - 1] * qkv_t[c];
-            for (0..taps - 1) |k| acc += w[k] * st[k];
-            for (0..taps - 2) |k| st[k] = st[k + 1];
-            st[taps - 2] = qkv_t[c];
-            conv_t[c] = acc / (1.0 + @exp(-acc)); // SiLU
-        }
+        ssm_ops.convStep(conv_state, layer.conv_w, null, qkv_t, conv_t, channels, taps);
         prof.toc(.conv, _tc);
 
         // Split and L2-normalize q/k per head (clamped, ggml_l2_norm).
@@ -806,9 +797,7 @@ fn l2NormRows(x: []f32, dim: usize, eps: f32) void {
     }
 }
 
-fn softplus(v: f32) f32 {
-    return if (v > 20.0) v else @log(1.0 + @exp(v));
-}
+const softplus = ssm_ops.softplus;
 
 /// Per-forward activation buffers for `seq` tokens.
 pub const Scratch = struct {

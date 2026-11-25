@@ -206,7 +206,7 @@ pub const Caps = struct {
     /// The k-split GEMV fills a quarter-row of threads a chunk, which a 100-row router
     /// leaves idle (44 us at one row), and the f32 GEMM tiles waste it (1 ms at 19).
     pub fn f32Rows(_: Caps, w: Weight, m: usize) bool {
-        return w.rows <= 256 and w.cols % 4 == 0 and m <= 512;
+        return dual_lin.f32RowsTakes(w, m);
     }
     /// What the kernel behind route `r` cannot take about `w`, or null.
     pub fn refuse(_: Caps, _: []const Weight, rot: bool, w: Weight, r: Route) ?Why {

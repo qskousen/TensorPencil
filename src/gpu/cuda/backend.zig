@@ -2981,10 +2981,19 @@ pub const Backend = struct {
     /// a whole number of blocks; the k-quant kernels stage per-sub-block
     /// scales in an 8 KiB shared table, capping cols at 32768.
     pub fn opGemvQuant(self: *Backend, dt: dtypes.DType, y: DeviceBuffer, x: DeviceBuffer, w_bytes: []const u8, scale: f32, rows: usize, cols: usize) Error!void {
+        return self.opGemvQuantRows(dt, y, x, w_bytes, scale, 0, rows, cols);
+    }
+
+    /// `opGemvQuant` over the weight's rows [row0, row0 + rows) only, reading the cached
+    /// whole weight: each row's sum is the one the whole launch makes. `y` gets `rows`.
+    pub fn opGemvQuantRows(self: *Backend, dt: dtypes.DType, y: DeviceBuffer, x: DeviceBuffer, w_bytes: []const u8, scale: f32, row0: usize, rows: usize, cols: usize) Error!void {
         self.ptic();
         defer self.ptoc(.matmul);
         std.debug.assert(cols % dt.blockElems() == 0);
-        const w_db = try self.cachedWeight(w_bytes);
+        // Weight noise hashes the row index, which an offset view would shift.
+        std.debug.assert(row0 == 0 or !self.weight_noise.on());
+        const whole = try self.cachedWeight(w_bytes);
+        const w_db = if (row0 == 0) whole else whole.viewBytes(row0 * dt.storageBytes(cols));
         // The formats with no hand-written PTX take the dual row kernel, the same
         // body the Vulkan arm runs (kernels/dual/quant.zig). It stages no scales in
         // shared, so the `cols` cap below is not its to obey.
@@ -6745,9 +6754,12 @@ pub const Backend = struct {
     }
 
     pub fn groupRmsNorm(self: *Backend, x: DeviceBuffer, out: DeviceBuffer, weight: DeviceBuffer, rows: usize, dim: usize, groups: usize, eps: f32) Error!void {
+        std.debug.assert(groups > 0 and dim % groups == 0);
+        // One group is a plain norm, which `qkNorm` gives a whole block a row when the rows
+        // are few and wide (a decode's hidden norm); one subgroup there is latency-bound.
+        if (groups == 1 and x.dt == out.dt) return self.qkNorm(x, out, weight, rows, dim, eps);
         self.ptic();
         defer self.ptoc(.elt);
-        std.debug.assert(groups > 0 and dim % groups == 0);
         const group = dim / groups;
         try self.dualRows("group_rmsnorm", x, out, weight, null, .{ @intCast(rows * groups), @intCast(group), @intCast(groups), 0, 0, 0, 0 }, .{ eps, 0 }, rows * groups);
     }
@@ -6858,6 +6870,88 @@ pub const Backend = struct {
         defer self.ptoc(.elt);
         const total = tokens * width;
         try self.dualElems("moe_combine", dst, src, slot_rows, scales, .{ @intCast(total), @intCast(width), @intCast(used), 0, 0, 0, 0 }, .{ 0, 0 }, total);
+    }
+
+    /// Route `seq` rows of `logits` (`n_experts` wide) to their `used` best experts by
+    /// sigmoid gate plus `bias`, on the device: ids as u32 words at `out[ids_off + t *
+    /// used ..]`, weights at `out[w_off + t * used ..]`, normalized to their sum when
+    /// `normalize`, times `scale`. The selection is `moe.route`'s.
+    pub fn opMoeRoute(self: *Backend, logits: DeviceBuffer, bias: DeviceBuffer, out: DeviceBuffer, seq: usize, n_experts: usize, used: usize, normalize: bool, scale: f32, ids_off: usize, w_off: usize) Error!void {
+        self.ptic();
+        defer self.ptoc(.elt);
+        try self.dualRows("moe_route", logits, bias, out, null, .{ @intCast(seq), @intCast(n_experts), @intCast(used), 0, @intCast(ids_off), @intCast(w_off), @intFromBool(normalize) }, .{ scale, 0 }, seq);
+    }
+
+    /// `rows` rows of f32 `x`, `cols` wide, as the q8_1 segments the `_sdot` GEMVs read
+    /// (`quant.quantizeQ81`): `cols / 32 * 10` words a row in `out`.
+    pub fn opQuantizeQ81Rows(self: *Backend, x: DeviceBuffer, out: DeviceBuffer, rows: usize, cols: usize) Error!void {
+        self.ptic();
+        defer self.ptoc(.elt);
+        std.debug.assert(cols % 32 == 0 and out.size >= rows * (cols / 32) * 40);
+        const blocks = rows * (cols / 32);
+        try self.dualElems("quantize_q8_1", x, out, null, null, .{ @intCast(blocks), @intCast(cols / 32), 0, 0, 0, 0, 0 }, .{ 0, 0 }, blocks);
+    }
+
+    /// Routed experts, one activation row per slot: `y[y_off + s * rows + row] = scale *
+    /// dot(W_e[row], x[s / x_div])` for each slot s < `slots`, e the u32 at word s of `y`
+    /// (where `opMoeRoute` wrote it, ids_off 0), `w_bytes` every expert's weights back to
+    /// back, x the q8_1 rows `opQuantizeQ81Rows` staged when `q8`, else f32 rows.
+    pub fn opGemvExperts(self: *Backend, dt: dtypes.DType, y: DeviceBuffer, y_off: usize, x: DeviceBuffer, q8: bool, w_bytes: []const u8, scale: f32, rows: usize, cols: usize, slots: usize, x_div: usize) Error!void {
+        self.ptic();
+        defer self.ptoc(.matmul);
+        std.debug.assert(cols % dt.blockElems() == 0 and slots >= 1 and x_div >= 1);
+        const w_db = try self.cachedWeight(w_bytes);
+        const tbl = try self.iqTable(dt);
+        const per = dual_table.rowGroups(rows);
+        switch (dt) {
+            inline else => |t| if (comptime !t.isBlockQuant()) return error.UnsupportedDtype else {
+                const u: [7]u32 = .{ @intCast(rows), @intCast(cols), @intCast(y_off), @intCast(slots), @intCast(per), @intCast(x_div), 0 };
+                if (q8)
+                    try self.dualLaunch("gemvx_dual_" ++ @tagName(t) ++ "_sdot", w_db, x, y, tbl, u, .{ scale, 0 }, slots * per)
+                else
+                    try self.dualLaunch("gemvx_dual_" ++ @tagName(t), w_db, x, y, tbl, u, .{ scale, 0 }, slots * per);
+            },
+        }
+    }
+
+    /// `y[t * rows + row] = scale * dot(W[row], x[t])` for `m` rows of x, W f32 row-major,
+    /// one subgroup a weight row (`dual_lin.f32RowsTakes`).
+    pub fn opGemvRowsF32(self: *Backend, y: DeviceBuffer, x: DeviceBuffer, w_bytes: []const u8, rows: usize, cols: usize, m: usize, scale: f32) Error!void {
+        self.ptic();
+        defer self.ptoc(.matmul);
+        std.debug.assert(cols % 4 == 0 and w_bytes.len == rows * cols * 4);
+        const w_db = try self.cachedWeight(w_bytes);
+        try self.dualRows("gemv_rows_f32", w_db, x, y, null, .{ @intCast(rows), @intCast(cols), 0, @intCast(m), @intCast(rows), 0, 0 }, .{ scale, 0 }, rows);
+    }
+
+    /// a = tanh(a).
+    pub fn opTanh(self: *Backend, a: DeviceBuffer, total: usize) Error!void {
+        self.ptic();
+        defer self.ptoc(.elt);
+        try self.dualElems("tanh", a, null, null, null, .{ @intCast(total), 0, 0, 0, 0, 0, 0 }, .{ 0, 0 }, total);
+    }
+
+    /// a = relu(a)^2.
+    pub fn opRelu2(self: *Backend, a: DeviceBuffer, total: usize) Error!void {
+        self.ptic();
+        defer self.ptoc(.elt);
+        try self.dualElems("relu2", a, null, null, null, .{ @intCast(total), 0, 0, 0, 0, 0, 0 }, .{ 0, 0 }, total);
+    }
+
+    /// One token of Mamba2's conv (`dual/elt.zig` mamba2ConvStep): `proj`'s x B C from
+    /// word `x_off`, `wb` = [w [ch][taps] | bias [ch]], `state` rolled in place.
+    pub fn opMamba2ConvStep(self: *Backend, state: DeviceBuffer, proj: DeviceBuffer, x_off: usize, wb: DeviceBuffer, out: DeviceBuffer, channels: usize, taps: usize) Error!void {
+        self.ptic();
+        defer self.ptoc(.elt);
+        try self.dualElems("mamba2_conv_step", state, proj, wb, out, .{ @intCast(channels), @intCast(taps), @intCast(x_off), 0, 0, 0, 0 }, .{ 0, 0 }, channels);
+    }
+
+    /// One token of the Mamba2 update (`dual/rows.zig` mamba2Step): `conv`'s x becomes y,
+    /// `params` = [dt_bias | a | D].
+    pub fn opMamba2Step(self: *Backend, state: DeviceBuffer, conv: DeviceBuffer, proj: DeviceBuffer, dt_off: usize, params: DeviceBuffer, inner: usize, head_dim: usize, n_state: usize, heads_per_group: usize) Error!void {
+        self.ptic();
+        defer self.ptoc(.elt);
+        try self.dualRows("mamba2_step", state, conv, proj, params, .{ @intCast(inner), @intCast(head_dim), @intCast(n_state), @intCast(heads_per_group), @intCast(dt_off), 0, 0 }, .{ 0, 0 }, inner);
     }
 
     pub fn opSilu(self: *Backend, a: DeviceBuffer, total: usize) Error!void {

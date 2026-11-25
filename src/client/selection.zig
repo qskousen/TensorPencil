@@ -73,7 +73,9 @@ pub const Slot = enum {
             .text_encoder_2 => model_spec.traits(fam).dual_conditioner,
             // A pixel-space family has no VAE, so neither the override nor the
             // approx decoder that stands in for one means anything.
-            .vae, .taesd => !model_spec.traits(fam).no_decoder,
+            .vae => !model_spec.traits(fam).no_decoder,
+            // The approx decoder previews a latent, which an autoregressive render has none of.
+            .taesd => !model_spec.traits(fam).no_decoder and !fam.isAutoregressive(),
             else => true,
         };
     }

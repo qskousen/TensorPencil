@@ -756,6 +756,12 @@ pub fn probe(a: std.mem.Allocator, gpa: std.mem.Allocator, io: std.Io, path: []c
 
     if (pipeline.detectFamily(store)) |fam| {
         e.ckpt = .{ .family = fam, .contents = model_spec.scan(store, fam) };
+        // A language model by architecture that renders images (Nemotron-Labs-Image)
+        // is that checkpoint, not a greyed chat model the chat engine cannot run.
+        if (e.llm) |l| if (!l.supported) {
+            e.llm = null;
+            unsupported_arch = null;
+        };
     } else |_| {}
 
     inline for (@typeInfo(Family).@"enum".field_values) |value| {

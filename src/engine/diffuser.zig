@@ -1800,6 +1800,9 @@ pub const Diffuser = struct {
         // .suspended) and exits; the UI frees the weights, and the next dispatch
         // resumes bit-identically via opts.resume_from.
         self.fillMeta(gi, sess.?, sess.?.resolvedShift(opts));
+        // An autoregressive render counts code rows, not steps, and has no snapshot
+        // to suspend: an unload while paused ends it as canceled.
+        if (sess.?.family().isAutoregressive()) gi.total.store(@intCast(opts.height / sess.?.spatialDownscale()), .monotonic);
         var suspend_snap: ?pipeline.Snapshot = null;
         opts.suspend_out = &suspend_snap;
         var fell_back: [3]?pipeline.Act = undefined;

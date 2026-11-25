@@ -144,6 +144,8 @@ pub fn componentFits(view: tp.weights.TensorView, fam: Family, comp: Component) 
             // Not a side file: SenseNova's "conditioner" is the trunk's own
             // understanding half, in the checkpoint the denoiser came from.
             .sensenova => dims.len == 2 and dims[1] == models.sensenova.u15_8b.dim,
+            // The language model's first Mamba input projection; widths are the GGUF's.
+            .nemotron_image => dims.len == 2,
             // The probe is a DeltaNet `A_log`, `[v_heads]`; `storeFits` checks the width.
             .moss_image => dims.len == 1,
             .sd15, .sdxl => dims.len == 1 and dims[0] == models.clip_text.clip_l.hidden,
@@ -174,6 +176,8 @@ pub fn componentFits(view: tp.weights.TensorView, fam: Family, comp: Component) 
             .minimax_h3 => dims.len == 2 and dims[1] != models.minimax_h3_vae.Config.image_decoder_dim,
             .minimax_h3_image => dims.len == 2 and dims[1] == models.minimax_h3_vae.Config.image_decoder_dim,
             .sensenova => true,
+            // The codebook, `[codes][embed_dim]`.
+            .nemotron_image => dims.len == 2,
         },
         .decoder2, .denoiser => true,
     };
@@ -282,7 +286,7 @@ fn encoderConfig(fam: Family) ?tp.models.qwen3.Config {
         .minimax_h3, .minimax_h3_image => C.qwen3vl_32b_h3,
         // Not a Qwen3 encoder file: the depth check below is about a SIDE
         // encoder's layer count, and SenseNova has no side encoder to check.
-        .sd15, .sdxl, .sensenova, .moss_image => null,
+        .sd15, .sdxl, .sensenova, .moss_image, .nemotron_image => null,
     };
 }
 
@@ -518,7 +522,7 @@ fn loraSpec(fam: Family) ?LoraSpec {
             const t = m.minimax_h3.release_trunk;
             break :blk .{ .probe = "blocks.0.attn.qkv_proj", .in_dim = t.hidden, .out_dim = t.qkvDim(), .layers = @intCast(t.n_layers) };
         },
-        .sd15, .sdxl => null,
+        .sd15, .sdxl, .nemotron_image => null,
     };
 }
 
@@ -600,6 +604,19 @@ pub const Traits = struct {
 
 const all_backends = [_]Backend{ .cpu, .vulkan, .zig_cuda, .cuda };
 
+/// What a render's progress counts, for a caption: denoising steps, or the code rows
+/// an autoregressive family writes. `family` is the host's tag; an unknown one is steps.
+pub fn progressUnit(family: []const u8) []const u8 {
+    const f = std.meta.stringToEnum(Family, family) orelse return "step";
+    return if (f.isAutoregressive()) "row" else "step";
+}
+
+test "progress is in rows for an autoregressive family and steps otherwise" {
+    try std.testing.expectEqualStrings("row", progressUnit("nemotron_image"));
+    try std.testing.expectEqualStrings("step", progressUnit("krea2"));
+    try std.testing.expectEqualStrings("step", progressUnit(""));
+}
+
 pub fn traits(fam: Family) Traits {
     return switch (fam) {
         .krea2 => .{
@@ -669,6 +686,17 @@ pub fn traits(fam: Family) Traits {
         // The workflow the ComfyUI PR ships with: 1024x1024, 50 steps, cfg 4,
         // euler + `normal`, shift 3. The 8-step distilled LoRA is the fast path,
         // and it is a separate file rather than a checkpoint variant.
+        // Autoregressive: `steps` and `cfg` are never read (`Family.isAutoregressive`);
+        // ~1 megapixel is what it was trained for, and below it the size header drifts.
+        .nemotron_image => .{
+            .label = "Nemotron-Labs-Image (autoregressive, codebook tokens)",
+            .short = "Nemotron Image",
+            .backends = &.{ .cpu, .zig_cuda, .cuda },
+            .width = 1024,
+            .height = 1024,
+            .steps = 1,
+            .cfg = 1.0,
+        },
         .sensenova => .{
             .label = "SenseNova U1.5 (pixel-space MoT)",
             .short = "SenseNova",
@@ -921,7 +949,10 @@ test "traits: every family runs on the CPU, and the GPU list is per family" {
     // has kernels for: the GUI hides the rest, so a too-generous entry is a backend
     // it offers and the render then fails on. Add a row, do not edit the loop.
     const Narrowed = struct { fam: Family, devices: []const Backend };
-    const narrowed = [_]Narrowed{};
+    const narrowed = [_]Narrowed{
+        // No Vulkan forward for its language model yet.
+        .{ .fam = .nemotron_image, .devices = &.{ .zig_cuda, .cuda } },
+    };
     inline for (@typeInfo(Family).@"enum".field_values) |value| {
         const fam: Family = @fromBackingInt(value);
         const t = traits(fam);

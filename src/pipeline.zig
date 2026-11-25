@@ -65,6 +65,12 @@ const qwen3_gpu = @import("tp_models").models.qwen3_gpu;
 const krea2_text = @import("tp_models").models.krea2_text;
 const dit_mod = @import("tp_models").models.dit;
 const sensenova = @import("tp_models").models.sensenova;
+const nemotron_h = @import("tp_models").models.nemotron_h;
+const nemotron_h_cuda = @import("tp_models").models.nemotron_h_cuda;
+const nemotron_image = @import("tp_models").models.nemotron_image;
+const l24sq_vit = @import("tp_models").models.l24sq_vit;
+const l24sq_vit_cuda = @import("tp_models").models.l24sq_vit_cuda;
+const chat_template = @import("tp_models").llm.chat_template;
 const sensenova_cuda = @import("tp_models").models.sensenova_cuda;
 const lin_cuda = @import("tp_models").models.lin_cuda;
 const lin_gpu = @import("tp_models").models.lin_gpu;
@@ -334,6 +340,9 @@ pub const Options = struct {
     height: usize = 1024,
     steps: usize = 8,
     cfg: f32 = 1.0,
+    /// An autoregressive family's sampling temperature (`Family.isAutoregressive`);
+    /// the denoising families ignore it. 0 is greedy.
+    temperature: f32 = 0.9,
     /// How a cfg render runs its two forwards (`CfgLockstep`).
     cfg_lockstep: CfgLockstep = .auto,
     seed: u64 = 0,
@@ -938,6 +947,8 @@ pub fn defaultSchedulerFor(fam: Family) sampler.Scheduler {
         // diffusers' schedule, which ComfyUI does not reproduce (see `DiffusersFlow`).
         .qwen_image21, .fibo => .reference,
         .sd15, .sdxl => .normal,
+        // Not sampled on a schedule; an answer only because a UI asks every family.
+        .nemotron_image => .simple,
     };
 }
 
@@ -1862,7 +1873,7 @@ pub const CondNoise = struct {
     pub fn concatSupported(f: Family) bool {
         return switch (f) {
             .krea2, .sd15, .sdxl, .mageflow, .moss_image, .minimax_h3, .minimax_h3_image, .qwen_image21 => true,
-            .zimage, .anima, .sensenova, .fibo2, .fibo => false,
+            .zimage, .anima, .sensenova, .fibo2, .fibo, .nemotron_image => false,
         };
     }
 
@@ -2977,6 +2988,7 @@ pub const Denoiser = struct {
             .fibo => return self.predictFibo(gpa, v_out, latent, sigma, cancel),
             .minimax_h3_image => return self.predictH3Image(gpa, v_out, latent, sigma, cancel),
             .minimax_h3 => unreachable, // `denoiser` refuses H3; a clip runs `ClipDenoiser`.
+            .nemotron_image => unreachable, // `denoiser` refuses it; it does not denoise.
             .krea2 => {},
         }
         const dit = &s.models.krea2.dit;
@@ -3963,6 +3975,16 @@ pub fn componentSpec(fam: Family, comp: Component) error{NoSuchComponent}!Compon
             },
             .conditioner2, .decoder, .decoder2 => error.NoSuchComponent,
         },
+        // The language model reads the prompt itself, so like SenseNova the
+        // "conditioner" is the primary file again. The decoder is the L24SQ ViT's
+        // safetensors, whose encoder half it never loads.
+        .nemotron_image => switch (comp) {
+            .denoiser => .{ .prefixes = &.{""}, .probes = &.{"layers.0.ssm_in.weight"} },
+            // A tensor only a Nemotron-H has: every LLM has an embedding table.
+            .conditioner => .{ .prefixes = &.{""}, .probes = &.{"layers.0.ssm_in.weight"} },
+            .decoder => .{ .prefixes = &.{""}, .probes = &.{ "quantize.embedding.weight", "decoder.conv_out.weight" } },
+            .conditioner2, .decoder2 => error.NoSuchComponent,
+        },
     };
 }
 
@@ -4119,7 +4141,7 @@ fn encoderConfigFor(fam: Family) ?qwen3.Config {
         .qwen_image21 => qwen3.Config.vl_8b,
         .zimage => qwen3.Config.qwen3_4b,
         .anima => qwen3.Config.qwen3_0_6b,
-        .sd15, .sdxl, .sensenova, .minimax_h3, .minimax_h3_image, .moss_image => null,
+        .sd15, .sdxl, .sensenova, .minimax_h3, .minimax_h3_image, .moss_image, .nemotron_image => null,
     };
 }
 
@@ -4205,6 +4227,12 @@ pub const Family = enum {
     /// state of SmolLM3-3B over the raw prompt. Sampled on diffusers' schedule (ComfyUI
     /// has no model for it). See `models/fibo.zig`.
     fibo,
+    /// Nemotron-Labs-Image, the first family that does not denoise: a Nemotron-H
+    /// language model (the GGUF) writes the image as rows of codebook tokens and the
+    /// L24SQ ViT (the side file, in the VAE slot) decodes them. No steps, CFG, sampler
+    /// or latent; its render is `Session.generateNemotronImage`, not the stage loop.
+    /// See `models/nemotron_image.zig`.
+    nemotron_image,
 
     /// Whether this family runs the `sd_unet` / `sd_vae` / CLIP stack, i.e. whether
     /// `Session.sd()` returns a model set. SD1.5 and SDXL differ only in configuration
@@ -4219,7 +4247,14 @@ pub const Family = enum {
     pub fn supportsLora(self: Family) bool {
         return switch (self) {
             .minimax_h3, .minimax_h3_image, .sensenova, .krea2, .zimage, .anima, .mageflow, .moss_image, .qwen_image21, .fibo2, .fibo, .sd15, .sdxl => true,
+            .nemotron_image => false,
         };
+    }
+
+    /// Whether the render is written token by token rather than denoised: no steps,
+    /// CFG, sampler, schedule, latent or LoRA, and a temperature instead.
+    pub fn isAutoregressive(self: Family) bool {
+        return self == .nemotron_image;
     }
 
     /// The patch-2 denoisers (krea2, Z-Image, Anima, H3) fold 2x2 latent cells into
@@ -4233,7 +4268,7 @@ pub const Family = enum {
             // rounds to `tokenPx` instead. Mage-Flow is patch 1: a token IS a
             // latent cell, so there is nothing to pack and no parity to keep.
             // MOSS-Image is patch 1 on the same latent.
-            .sd15, .sdxl, .sensenova, .mageflow, .moss_image, .fibo2, .fibo => false,
+            .sd15, .sdxl, .sensenova, .mageflow, .moss_image, .fibo2, .fibo, .nemotron_image => false,
         };
     }
 
@@ -4241,7 +4276,7 @@ pub const Family = enum {
     /// store changes the conditioning too.
     pub fn conditionsFromDenoiser(self: Family) bool {
         return switch (self) {
-            .sensenova => true,
+            .sensenova, .nemotron_image => true,
             .krea2, .zimage, .anima, .sd15, .sdxl, .mageflow, .minimax_h3, .minimax_h3_image, .moss_image, .qwen_image21, .fibo2, .fibo => false,
         };
     }
@@ -4251,7 +4286,7 @@ pub const Family = enum {
     pub fn isVideo(self: Family) bool {
         return switch (self) {
             .minimax_h3 => true,
-            .krea2, .zimage, .anima, .sd15, .sdxl, .sensenova, .mageflow, .minimax_h3_image, .moss_image, .qwen_image21, .fibo2, .fibo => false,
+            .krea2, .zimage, .anima, .sd15, .sdxl, .sensenova, .mageflow, .minimax_h3_image, .moss_image, .qwen_image21, .fibo2, .fibo, .nemotron_image => false,
         };
     }
 
@@ -4260,7 +4295,7 @@ pub const Family = enum {
     pub fn hasAudio(self: Family) bool {
         return switch (self) {
             .minimax_h3 => true,
-            .krea2, .zimage, .anima, .sd15, .sdxl, .sensenova, .mageflow, .minimax_h3_image, .moss_image, .qwen_image21, .fibo2, .fibo => false,
+            .krea2, .zimage, .anima, .sd15, .sdxl, .sensenova, .mageflow, .minimax_h3_image, .moss_image, .qwen_image21, .fibo2, .fibo, .nemotron_image => false,
         };
     }
 };
@@ -4514,9 +4549,6 @@ pub const ZImageModels = struct {
     vae_view: ?*weights_mod.Prefixed,
 };
 
-/// The loaded model set, tagged by family. A named type rather than an anonymous
-/// union in the field: an inline `union(Family)` there makes the compiler derive its
-/// name from the first field's type and then report a dependency loop.
 /// Anima: a denoiser checkpoint that normally BUNDLES its VAE under
 /// `first_stage_model.*` (byte-for-byte the stock Qwen-Image VAE) plus a side-file
 /// Qwen3-0.6B encoder.
@@ -4593,6 +4625,69 @@ pub const SenseNovaModels = struct {
     dit: sensenova.Model,
 };
 
+/// Nemotron-Labs-Image: the GGUF language model with its tokenizer and template, and
+/// the decoder from the side file. The device LM is built on the first render and kept.
+pub const NemotronImageModels = struct {
+    dit_st: Container,
+    lm: nemotron_h.Model,
+    tok: tokenizer_mod.Tokenizer,
+    tmpl: chat_template.ChatTemplate,
+    vocab: nemotron_image.Vocab,
+    vae_st: ?Container,
+    vae_view: ?*weights_mod.Prefixed,
+    decoder: l24sq_vit.Model,
+    /// The device LM, kept between renders with its weights resident.
+    cuda_lm: ?nemotron_h_cuda.CudaLM = null,
+    decode_need: l24sq_vit_cuda.Need = .{},
+};
+
+/// Live previews of a Nemotron render on CUDA: the finished rows decoded as a shorter
+/// image, the rows still to come left black. Spaced so previews take at most a tenth of
+/// the render: after one that took t, including putting back what the LM lent it, the
+/// next waits for 9t of writing.
+const NemotronPreview = struct {
+    session: *Session,
+    be: *cuda.Backend,
+    width: usize,
+    height: usize,
+    canvas: []u8 = &.{},
+    next_ns: i96 = 0,
+    off: bool = false,
+
+    fn deinit(self: *NemotronPreview) void {
+        self.session.gpa.free(self.canvas);
+    }
+
+    /// The preview after `done` rows, or null when none is due or previews are off.
+    fn take(self: *NemotronPreview, opts: *const Options, done: usize, codes: []const u32) ?Preview {
+        if (self.off) return null;
+        const method: u8 = if (opts.preview_live) |lp| lp.method.load(.acquire) else @intFromBool(opts.preview);
+        if (method == 0) return null;
+        const io = self.session.io;
+        const t0 = std.Io.Clock.awake.now(io).nanoseconds;
+        if (t0 < self.next_ns) return null;
+        self.draw(done, codes) catch |err| {
+            std.log.warn("nemotron_image: previews off for this render: {t}", .{err});
+            self.off = true;
+            return null;
+        };
+        const t1 = std.Io.Clock.awake.now(io).nanoseconds;
+        self.next_ns = t1 + 9 * (t1 - t0);
+        return .{ .rgb = self.canvas, .width = self.width, .height = self.height };
+    }
+
+    fn draw(self: *NemotronPreview, done: usize, codes: []const u32) !void {
+        const s = self.session;
+        if (self.canvas.len == 0) {
+            self.canvas = try s.gpa.alloc(u8, 3 * self.width * self.height);
+            @memset(self.canvas, 0);
+        }
+        const gw = self.width / nemotron_image.patch;
+        _ = try s.decodeBesideLm(self.be, codes, done, gw, self.canvas[0 .. 3 * done * nemotron_image.patch * self.width]);
+        try s.models.nemotron_image.cuda_lm.?.restore();
+    }
+};
+
 /// The loaded model set, tagged by family. A named type rather than an anonymous
 /// union in the field: an inline `union(Family)` there makes the compiler derive its
 /// name from the first field's type and then report a dependency loop.
@@ -4610,6 +4705,7 @@ pub const Models = union(Family) {
     qwen_image21: QwenImage21Models,
     fibo2: Fibo2Models,
     fibo: FiboModels,
+    nemotron_image: NemotronImageModels,
 };
 
 /// Which family a denoiser checkpoint belongs to, from its tensor names alone.
@@ -4618,6 +4714,7 @@ pub const Models = union(Family) {
 /// asking the caller, puts a mistypeable flag in front of a measurement whose whole
 /// point is that the inputs are what they claim to be.
 pub fn detectFamily(store: weights_mod.WeightStore) !Family {
+    if (nemotron_image.isImageCheckpoint(store)) return .nemotron_image;
     // SDXL must be tested before SD1.5, and by a tensor SD1.5 does not have. Both
     // are LDM UNets with the same `input_blocks.0.0` stem, so the stem cannot tell them
     // apart; `label_emb` (the micro-conditioning projection) exists only in SDXL. Reading
@@ -4753,7 +4850,7 @@ fn sdConfigs(fam: Family) struct { unet: sd_unet.Config, vae: sd_vae.Config, cli
     return switch (fam) {
         .sd15 => .{ .unet = sd_unet.sd15, .vae = sd_vae.sd15, .clip = clip_text.clip_l },
         .sdxl => .{ .unet = sd_unet.sdxl, .vae = sd_vae.sdxl, .clip = clip_text.clip_l },
-        .krea2, .zimage, .anima, .minimax_h3, .minimax_h3_image, .sensenova, .mageflow, .moss_image, .qwen_image21, .fibo2, .fibo => unreachable,
+        .krea2, .zimage, .anima, .minimax_h3, .minimax_h3_image, .sensenova, .mageflow, .moss_image, .qwen_image21, .fibo2, .fibo, .nemotron_image => unreachable,
     };
 }
 
@@ -4896,6 +4993,8 @@ pub fn familySigmaTable(fam: Family, ladder: []const f32, shift: f32) sampler.Si
         // diffusers' exponential time shift, which is `ModelSamplingFlux`'s, mu from size.
         .fibo => .{ .flux = shift },
         .sd15, .sdxl => .{ .discrete = ladder },
+        // Not sampled on a schedule; an answer only because a UI asks every family.
+        .nemotron_image => .{ .flux = shift },
     };
 }
 
@@ -4946,6 +5045,7 @@ pub fn stepLevels(gpa: std.mem.Allocator, fam: Family, width: usize, height: usi
         .sensenova => sensenova.spatial_scale,
         .mageflow, .moss_image, .qwen_image21, .fibo2 => mage_vae.spatial_scale,
         .fibo => fibo.spatial_scale,
+        .nemotron_image => nemotron_image.patch,
     };
     const lat_h = height / ds;
     const lat_w = width / ds;
@@ -4985,6 +5085,8 @@ test "missesDistilledGrid: H3-Image wants a scheduler that lands on its PDD grid
 
 pub fn defaultShift(fam: Family) f32 {
     return switch (fam) {
+        // No schedule, so no shift; 0 keeps it out of the PNG's parameters.
+        .nemotron_image => 0,
         .krea2 => sampler.default_shift,
         .zimage => sampler.schedule_mod.z_image_shift,
         // Numerically the same 3.0 as Z-Image's, over a bit-identical table, but
@@ -5046,6 +5148,8 @@ pub fn supportsPromptWeights(fam: Family) bool {
         .sensenova => false,
         // A Qwen3.5 hidden state, so the same reason as krea2's.
         .moss_image => false,
+        // The language model reads the prompt as text; there is no conditioning to weight.
+        .nemotron_image => false,
         .sd15, .sdxl => clip_text.TextEncoder.supports_prompt_weights,
     };
 }
@@ -5336,6 +5440,11 @@ pub const Session = struct {
             .sensenova => |*m| m.dit.device_lins,
             .sd15, .sdxl => |*m| m.unet.device_lins,
             .minimax_h3, .minimax_h3_image => |*m| m.dit.device_lins,
+            // The routed experts, nearly all of its bytes.
+            .nemotron_image => |*m| for (m.lm.layers) |l| switch (l) {
+                .moe => |e| return @tagName(e.up[0].dtype),
+                else => {},
+            } else return "",
         };
         if (lins.len == 0) return "";
         var best = lins[0].dtype;
@@ -5414,10 +5523,12 @@ pub const Session = struct {
                 .moss_image => |*m| m.enc.integerKind(),
                 .sd15, .sdxl => |*m| models_lin.integerKind(m.clip.device_lins) orelse if (m.clip_g) |*g| models_lin.integerKind(g.device_lins) else null,
                 .sensenova => |*m| models_lin.integerKind(m.dit.prefix_lins),
+                .nemotron_image => null,
             },
             .denoiser => switch (self.models) {
                 inline .krea2, .zimage, .anima, .mageflow, .moss_image, .sensenova, .minimax_h3, .minimax_h3_image, .qwen_image21, .fibo2, .fibo => |*m| models_lin.integerKind(m.dit.device_lins),
                 .sd15, .sdxl => |*m| models_lin.integerKind(m.unet.device_lins),
+                .nemotron_image => null,
             },
             .vae => null,
         };
@@ -5444,6 +5555,8 @@ pub const Session = struct {
     pub fn effectiveAct(self: *const Session, comp: precision.Component, want: Act) Act {
         switch (comp) {
             .denoiser => switch (self.models) {
+                // The language model's forward is f32 on every backend.
+                .nemotron_image => {},
                 .sd15, .sdxl => |*m| {
                     if (self.cu_be) |b| return sd_unet_cuda.streamDtFor(b, &m.unet, want);
                     // `sdVk`, which a const Session cannot cache.
@@ -5524,7 +5637,7 @@ pub const Session = struct {
                     if (self.gpu_ctx) |gc| if (sensenova_gpu.supported(gc, &m.dit)) return sensenova_dev.streamDtFor(want);
                     if (want != .f32 and self.encoderIntWeights()) return want;
                 },
-                .moss_image => {},
+                .moss_image, .nemotron_image => {},
             },
         }
         return .f32;
@@ -5652,7 +5765,7 @@ pub const Session = struct {
 
     pub fn sd(self: *Session) ?*SdModels {
         return switch (self.models) {
-            .krea2, .zimage, .anima, .minimax_h3, .minimax_h3_image, .sensenova, .mageflow, .moss_image, .qwen_image21, .fibo2, .fibo => null,
+            .krea2, .zimage, .anima, .minimax_h3, .minimax_h3_image, .sensenova, .mageflow, .moss_image, .qwen_image21, .fibo2, .fibo, .nemotron_image => null,
             .sd15 => |*m| m,
             .sdxl => |*m| m,
         };
@@ -5673,6 +5786,7 @@ pub const Session = struct {
             .qwen_image21 => |*m| m.dit_st.store(),
             .fibo2 => |*m| m.dit_st.store(),
             .fibo => |*m| m.dit_st.store(),
+            .nemotron_image => |*m| m.dit_st.store(),
             .sd15, .sdxl => |*m| m.unet_st.store(),
         };
     }
@@ -5772,6 +5886,7 @@ pub const Session = struct {
             .qwen_image21 => |*m| m.dit.lora = null,
             .fibo2 => |*m| m.dit.lora = null,
             .fibo => |*m| m.dit.lora = null,
+            .nemotron_image => {},
             .sd15, .sdxl => |*m| {
                 m.unet.lora = null;
                 m.clip.lora = null;
@@ -5930,6 +6045,7 @@ pub const Session = struct {
         switch (self.models) {
             // H3 resolves a hit list onto each `Lin` during its own walk.
             .minimax_h3, .minimax_h3_image => |*m| return m.dit.attachLora(self.gpa, stack),
+            .nemotron_image => return error.LoraUnsupported,
             .sensenova => |*m| {
                 m.dit.lora = stack;
                 // Both copies: the turbo LoRAs patch only `_mot_gen`, but a file
@@ -6777,7 +6893,7 @@ pub const Session = struct {
                 self.models = switch (fam) {
                     .sd15 => .{ .sd15 = m },
                     .sdxl => .{ .sdxl = m },
-                    .krea2, .zimage, .anima, .minimax_h3, .minimax_h3_image, .sensenova, .mageflow, .moss_image, .qwen_image21, .fibo2, .fibo => unreachable,
+                    .krea2, .zimage, .anima, .minimax_h3, .minimax_h3_image, .sensenova, .mageflow, .moss_image, .qwen_image21, .fibo2, .fibo, .nemotron_image => unreachable,
                 };
             },
             // One file, one model: the prompt is encoded by the trunk's own
@@ -6800,6 +6916,50 @@ pub const Session = struct {
                 t1 = std.Io.Clock.real.now(io).nanoseconds;
                 t2 = t1;
                 self.models = .{ .sensenova = m };
+            },
+            .nemotron_image => {
+                if (opts.backend == .vulkan) {
+                    try note(progress, "Nemotron-Labs-Image has no Vulkan forward yet; render it on CUDA or the CPU\n", .{});
+                    return error.UnsupportedBackend;
+                }
+                var m: NemotronImageModels = .{
+                    .dit_st = den_st,
+                    .lm = undefined,
+                    .tok = undefined,
+                    .tmpl = undefined,
+                    .vocab = undefined,
+                    .vae_st = null,
+                    .vae_view = null,
+                    .decoder = undefined,
+                };
+                const den = try self.resolve(gpa, fam, .denoiser, m.dit_st.store(), null, false, opts.dit_path);
+                if (den.view) |v| {
+                    v.deinit(gpa);
+                    gpa.destroy(v);
+                }
+                const g = switch (m.dit_st) {
+                    .gguf => |*g| g,
+                    else => return error.UnknownArchitecture,
+                };
+                m.lm = try nemotron_h.Model.load(gpa, g);
+                errdefer m.lm.deinit();
+                m.tok = try tokenizer_mod.Tokenizer.initFromGguf(gpa, g);
+                errdefer m.tok.deinit();
+                m.tmpl = (try chat_template.ChatTemplate.fromGguf(gpa, g)) orelse return error.MissingChatTemplate;
+                errdefer m.tmpl.deinit();
+                t1 = std.Io.Clock.real.now(io).nanoseconds;
+
+                try note(progress, "loading image decoder...\n", .{});
+                const vae_path = if (opts.explicit_vae) opts.vae_path else defaultComponentPath(fam, .decoder);
+                m.vae_st = try openIfGiven(gpa, io, vae_path, opts.explicit_vae);
+                errdefer if (m.vae_st) |*st| st.deinit();
+                const vae_r = try self.resolve(gpa, fam, .decoder, m.dit_st.store(), storeOf(&m.vae_st), opts.explicit_vae, vae_path);
+                m.vae_view = vae_r.view;
+                m.decoder = try l24sq_vit.Model.load(gpa, vae_r.store);
+                errdefer m.decoder.deinit();
+                m.vocab = try nemotron_image.Vocab.fromTokenizer(&m.tok, m.decoder.cfg.codebook);
+                t2 = std.Io.Clock.real.now(io).nanoseconds;
+                self.models = .{ .nemotron_image = m };
             },
         }
 
@@ -6910,6 +7070,7 @@ pub const Session = struct {
             .anima => |*m| swapDit(&m.dit, try anima.DiT.load(self.gpa, store, try anima.detectConfig(store))),
             .minimax_h3, .minimax_h3_image => |*m| swapDit(&m.dit, try minimax_h3.DiT.load(self.gpa, store)),
             .sensenova => |*m| swapDit(&m.dit, try sensenova.Model.load(self.gpa, store, sensenova.u15_8b)),
+            .nemotron_image => return error.AutoregressiveFamily,
             .mageflow => |*m| swapDit(&m.dit, try mageflow.DiT.load(self.gpa, store)),
             .moss_image => |*m| swapDit(&m.dit, try moss_image.DiT.load(self.gpa, store)),
             .fibo2 => |*m| swapDit(&m.dit, try fibo2.DiT.load(self.gpa, store)),
@@ -7065,6 +7226,7 @@ pub const Session = struct {
         // those host pointers.
         self.dropLoras();
         self.side_encodes.clear(gpa);
+        if (self.models == .nemotron_image) if (self.models.nemotron_image.cuda_lm) |*lm| lm.deinit();
         // Tear the compute backend down FIRST, before unmapping the checkpoint
         // safetensors below. The CUDA backend's prefetch thread streams weights
         // straight from those mmaps and DRAINS its queued requests as it joins
@@ -7080,6 +7242,18 @@ pub const Session = struct {
         }
         if (self.cu_be) |b| b.deinit();
         switch (self.models) {
+            .nemotron_image => |*m| {
+                m.decoder.deinit();
+                if (m.vae_view) |v| {
+                    v.deinit(gpa);
+                    gpa.destroy(v);
+                }
+                if (m.vae_st) |*st| st.deinit();
+                m.tmpl.deinit();
+                m.tok.deinit();
+                m.lm.deinit();
+                m.dit_st.deinit();
+            },
             .krea2 => |*m| {
                 m.vae.deinit();
                 m.dit.deinit();
@@ -7323,6 +7497,7 @@ pub const Session = struct {
     /// and is 4.0 at 1024x1024. Nothing else reads it.
     pub fn scaleInitialNoise(self: *const Session, x: []f32, sigma0: f32, shape: LatentShape) void {
         switch (self.models) {
+            .nemotron_image => {},
             // All three flow-matching families: a multiply by `sigma0`, which for
             // each of them is exactly 1.0 at the top of the schedule (Z-Image's and
             // Anima's `time_snr_shift(3, 1)` is 3/3), so it is a bit-identical no-op.
@@ -7353,6 +7528,8 @@ pub const Session = struct {
         return switch (self.models) {
             .krea2, .zimage, .anima, .minimax_h3, .minimax_h3_image, .sensenova, .mageflow, .moss_image, .qwen_image21, .fibo2, .fibo => .flow,
             .sd15, .sdxl => .eps,
+            // Never sampled; an answer only so this is total.
+            .nemotron_image => .flow,
         };
     }
 
@@ -7396,6 +7573,8 @@ pub const Session = struct {
             .fibo2 => |*m| m.dit.cfg.channels,
             .fibo => |*m| m.dit.cfg.channels,
             .sd15, .sdxl => |*m| m.unet.cfg.channels,
+            // No latent: the render is codebook tokens, decoded straight to pixels.
+            .nemotron_image => 0,
         };
     }
 
@@ -7859,6 +8038,7 @@ pub const Session = struct {
                 .w = m.clip.cfg.hidden,
                 .w2 = (m.clip_g orelse return null).cfg.hidden,
             },
+            .nemotron_image => null,
             // Not hidden states: `[layer][k|v][seq][kv_dim]`, depth outermost. K and
             // V share a layer, hence `t_period = 2`.
             .sensenova => |*m| .{
@@ -7893,6 +8073,8 @@ pub const Session = struct {
             .mageflow, .moss_image, .fibo2 => mage_vae.spatial_scale,
             .qwen_image21 => |*m| m.vae.scale(),
             .fibo => |*m| m.vae.scale(),
+            // One codebook code per 16x16 patch.
+            .nemotron_image => nemotron_image.patch,
         };
     }
 
@@ -7963,6 +8145,7 @@ pub const Session = struct {
             // Not an approximation: the canvas IS the image, so the preview is the
             // decode.
             .sensenova => sensenova.canvasToRgb(rgb_out, z, h * w),
+            .nemotron_image => {},
             .mageflow, .moss_image, .fibo2 => mage_vae.latentPreviewInto(rgb_out, z, h, w),
             .fibo => fibo.latentPreviewInto(rgb_out, z, h, w),
             .qwen_image21 => qwen_image21.latentPreviewInto(rgb_out, z, h, w),
@@ -8063,6 +8246,8 @@ pub const Session = struct {
             );
         }
         switch (self.models) {
+            // Its whole render is `generateNemotronImage`; it has no stages.
+            .nemotron_image => return error.AutoregressiveFamily,
             // H3's presentation is NOT chat-templated and takes no special
             // tokens: the ids are the raw prompt text. (fl2va / ref2va splice
             // vision blocks and `<Picture i>:` labels in, which needs the ViT and
@@ -8731,6 +8916,7 @@ pub const Session = struct {
         mf_refs: []const mageflow.Ref,
         level: ?f32,
     ) !Denoiser {
+        if (self.family().isAutoregressive()) return error.AutoregressiveFamily;
         lin_cuda.dual_lin.trunk_int8 = self.intGemmFor(.denoiser);
         lin_cuda.dual_lin.trunk_fp8 = self.fp8_gemm;
         lin_cuda.dual_lin.trunk_fp4 = self.fp4_gemm;
@@ -11633,6 +11819,7 @@ pub const Session = struct {
         o: DecodeOptions,
         progress: ?*std.Io.Writer,
     ) !Image {
+        if (self.family().isAutoregressive()) return error.AutoregressiveFamily;
         const gpa = self.gpa;
         const io = self.io;
         // The decode grows the backend's shared scratch to its own size. Held, it sits
@@ -12127,6 +12314,8 @@ pub const Session = struct {
     /// that component one dtype wider (remembered for the session); otherwise it is
     /// `error.NonFiniteActivation`, with `last_failure` saying which, at what and when.
     pub fn generate(self: *Session, opts: Options, progress: ?*std.Io.Writer) !Image {
+        self.beginRender(opts);
+        if (self.family() == .nemotron_image) return self.generateNemotronImage(opts, progress);
         self.setDials(opts.te_act, opts.dit_act, opts.vae_act);
         self.cfg_lockstep = opts.cfg_lockstep;
         while (true) {
@@ -12143,6 +12332,126 @@ pub const Session = struct {
                 continue;
             };
         }
+    }
+
+    /// The CUDA decode with the LM still resident: the LM lends as many expert banks as
+    /// the decoder needs, and one more for each attempt that runs out of VRAM anyway.
+    fn decodeBesideLm(self: *Session, be: *cuda.Backend, codes: []const u32, gh: usize, gw: usize, rgb: []u8) !struct { banks: usize, peak: u64, estimate: u64 } {
+        const m = &self.models.nemotron_image;
+        const lm = &m.cuda_lm.?;
+        const n = gh * gw;
+        const est = m.decode_need.estimate(&m.decoder, n);
+        var need = est;
+        var banks: usize = 0;
+        while (true) {
+            const freed = lm.makeRoom(need);
+            if (need != est and freed == 0) return error.DeviceOutOfMemory;
+            banks += freed;
+            const used0 = be.deviceUsed();
+            be.resetUsedPeak();
+            if (l24sq_vit_cuda.decode(&m.decoder, be, self.io, self.gpa, codes, gh, gw, rgb)) {
+                const peak = be.usedPeak() -| used0;
+                m.decode_need.record(n, peak);
+                return .{ .banks = banks, .peak = peak, .estimate = est };
+            } else |err| {
+                if (!recoverableDecodeErr(err) or err == error.GpuDecodeNonFinite) return err;
+                std.log.warn("[vram] nemotron_image: the decode ran out of VRAM ({t}); lending it more expert banks", .{err});
+                need = (be.freeMiB() << 20) + (1 << 30);
+            }
+        }
+    }
+
+    /// What every image does before its first device op. A session is reused across GUI
+    /// worker threads (one per queued image) and a CUDA context is current per thread,
+    /// and the GUI sets the VRAM budget per image from what the resident LLM holds.
+    fn beginRender(self: *Session, opts: Options) void {
+        if (self.cu_be) |b| {
+            b.bindThread();
+            b.budget_override = opts.vram_budget;
+            b.min_weights = opts.vram_min_weights;
+        }
+        if (self.gpu_ctx) |ctx| {
+            ctx.budget_override = opts.vram_budget;
+            ctx.min_weights = opts.vram_min_weights;
+        }
+    }
+
+    /// Nemotron-Labs-Image's whole render: the language model writes the image's code
+    /// rows under `nemotron_image`'s grammar, then the decoder turns them into pixels.
+    /// Progress counts rows. A pause parks between tokens, and an unload while paused
+    /// cancels, since the recurrent state is not snapshotted. The device LM lives in the
+    /// session with its weights resident between renders; the decode borrows room from it.
+    fn generateNemotronImage(self: *Session, opts: Options, progress: ?*std.Io.Writer) !Image {
+        const gpa = self.gpa;
+        const io = self.io;
+        const m = &self.models.nemotron_image;
+        try nemotron_image.checkSize(opts.width, opts.height);
+        var prompt_ids: std.ArrayList(u32) = .empty;
+        defer prompt_ids.deinit(gpa);
+        try nemotron_image.buildPrompt(gpa, &m.tmpl, &m.tok, opts.width, opts.height, opts.prompt, &prompt_ids);
+        const gh = opts.height / nemotron_image.patch;
+        const gw = opts.width / nemotron_image.patch;
+        const nopts_base: nemotron_image.Options = .{ .width = opts.width, .height = opts.height, .temperature = opts.temperature, .seed = opts.seed };
+        const ctx = try nemotron_image.contextNeed(prompt_ids.items.len, nopts_base);
+
+        const Hooks = struct {
+            opts: *const Options,
+            io: std.Io,
+            preview: ?*NemotronPreview,
+            fn poll(c: *anyopaque) ?anyerror {
+                const h: *@This() = @ptrCast(@alignCast(c));
+                if (h.opts.cancel) |f| if (f.load(.acquire)) return error.Canceled;
+                if (h.opts.pause) |g| switch (g.checkpoint(h.io, h.opts.cancel)) {
+                    .proceed => {},
+                    .canceled, .unload => return error.Canceled,
+                };
+                return null;
+            }
+            fn row(c: *anyopaque, done: usize, total: usize, codes: []const u32) void {
+                const h: *@This() = @ptrCast(@alignCast(c));
+                const p = h.opts.on_step orelse return;
+                const pv = if (h.preview) |np| np.take(h.opts, done, codes) else null;
+                p.step(p.ctx, done, total, pv);
+            }
+        };
+        var preview: ?NemotronPreview = if (self.cu_be) |be| .{ .session = self, .be = be, .width = opts.width, .height = opts.height } else null;
+        defer if (preview) |*p| p.deinit();
+        var hooks: Hooks = .{ .opts = &opts, .io = io, .preview = if (preview) |*p| p else null };
+        var nopts = nopts_base;
+        nopts.stop = .{ .ctx = &hooks, .poll = Hooks.poll };
+        const rows: nemotron_image.Progress = .{ .ctx = &hooks, .row = Hooks.row };
+
+        try note(progress, "writing {d} rows of codes...\n", .{gh});
+        var r = if (self.cu_be) |be| blk: {
+            if (m.cuda_lm) |*lm| try lm.ensureCapacity(ctx) else m.cuda_lm = try nemotron_h_cuda.CudaLM.init(gpa, io, be, &m.lm, .fixed(ctx));
+            const lm = &m.cuda_lm.?;
+            try lm.resetCache();
+            const uploaded = try lm.warmWeights();
+            if (uploaded > 0) std.log.info("[vram] nemotron_image: uploaded {d} MiB of LM weights", .{uploaded >> 20});
+            break :blk try nemotron_image.generate(lm, io, gpa, &m.tok, m.vocab, prompt_ids.items, nopts, rows);
+        } else blk: {
+            var lm = try nemotron_h.CpuModel.init(gpa, io, &m.lm, .fixed(ctx));
+            defer lm.deinit();
+            break :blk try nemotron_image.generate(&lm, io, gpa, &m.tok, m.vocab, prompt_ids.items, nopts, rows);
+        };
+        defer r.deinit(gpa);
+
+        try note(progress, "decoding...\n", .{});
+        const rgb = try gpa.alloc(u8, 3 * opts.width * opts.height);
+        errdefer gpa.free(rgb);
+        if (self.cu_be) |be| {
+            const d = try self.decodeBesideLm(be, r.codes, gh, gw, rgb);
+            std.log.info("[vram] nemotron_image: decoded beside the LM, {d} expert banks lent; the decode peaked at {d} MiB, estimated {d} MiB", .{ d.banks, d.peak >> 20, d.estimate >> 20 });
+        } else
+            try m.decoder.decode(io, gpa, r.codes, gh, gw, rgb);
+        return .{
+            .rgb = rgb,
+            .width = opts.width,
+            .height = opts.height,
+            .weight_dtype = self.weightDtype(),
+            .family = .nemotron_image,
+            .sources = self.sources,
+        };
     }
 
     fn generateOnce(self: *Session, opts: Options, progress: ?*std.Io.Writer) !Image {
@@ -12200,16 +12509,6 @@ pub const Session = struct {
 
         const gpu_ctx = self.gpu_ctx;
         const cu_be = self.cu_be;
-        // A persistent session is reused across successive GUI worker threads
-        // (one per queued image); CUDA's current context is per-thread, so bind
-        // this session's context to the calling thread before any device op.
-        if (cu_be) |b| b.bindThread();
-        // Re-apply the (possibly changed) shared VRAM budget each image: the GUI
-        // sets it from what the resident LLM currently holds, which varies.
-        if (gpu_ctx) |ctx| ctx.budget_override = opts.vram_budget;
-        if (cu_be) |b| b.budget_override = opts.vram_budget;
-        if (gpu_ctx) |ctx| ctx.min_weights = opts.vram_min_weights;
-        if (cu_be) |b| b.min_weights = opts.vram_min_weights;
         // Don't pin the transient text encoder (Stage 1): its weights are only
         // needed for this image's encode, so they should cycle out. Pinning is
         // armed for the DiT below (after encode), so the DiT stays resident
@@ -12812,6 +13111,7 @@ test "the live preview follows the family's own latent format" {
             .fibo => fibo.channels,
             .qwen_image21 => qwen_image21.latent_channels,
             .sd15, .sdxl => sd_vae.latent_channels,
+            .nemotron_image => 0,
         };
         // Exactly the family's channel count, a read one plane past the end is an
         // out-of-bounds panic, which is what the bug was.

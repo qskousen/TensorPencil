@@ -4,8 +4,8 @@
 //! `--states` (the status bar under three loads), `--settings`, `--studio` (with
 //! `--lora`, over a selection that has LoRAs, `--folded`, which leaves its
 //! sections closed to show their folded summaries, `--expand`, the composer
-//! in Expand mode with text in it, and `--off-grid`, H3-Image on a scheduler that
-//! misses its distilled sigmas), `--hosts` (one status bar
+//! in Expand mode with text in it, `--off-grid`, H3-Image on a scheduler that
+//! misses its distilled sigmas, and `--autoregressive`, Nemotron-Labs-Image), `--hosts` (one status bar
 //! per host, through the real `status_bar.render`, so two bars sharing a history
 //! ring, widget id or handle shows), `--library` or `--reopened` (a run whose
 //! files have gone: ghost slots, no toast, no retry), `--system-offer` (the chat
@@ -795,6 +795,8 @@ fn cannedCatalog(gpa: std.mem.Allocator) !catalog.Catalog {
     // SenseNova LoRAs, one for each kind of trigger line (none needed, caption
     // words with CJK among them, a trainer-title guess Civitai has answered for,
     // nothing known), plus one left on offer in the add dropdown.
+    var nemotron_decoder: catalog.Entry = .{ .path = "/models/vae/nemotron_labs_image_tokenizer.safetensors", .size = 1, .mtime_ns = 1 };
+    nemotron_decoder.side.set(.nemotron_image, .decoder);
     var turbo: catalog.Entry = .{ .path = "/models/loras/sensenovaU158BMot_8StepTurboLora.safetensors", .size = 1, .mtime_ns = 1 };
     turbo.lora = .{ .info = .{ .targets = 294, .rank = 128, .depth = 42 }, .triggers = .{ .source = .metadata } };
     turbo.lora.?.fams[@backingInt(catalog.Family.sensenova)] = true;
@@ -819,6 +821,8 @@ fn cannedCatalog(gpa: std.mem.Allocator) !catalog.Catalog {
         .{ .path = "/models/diffusion_models/krea2/krea2CenterSemiraw_v10Int8.safetensors", .size = 1, .mtime_ns = 1, .ckpt = .{ .family = .krea2, .contents = .{ .denoiser = true } } },
         .{ .path = "/models/checkpoints/sdxl/dreamshaperXL.safetensors", .size = 1, .mtime_ns = 1, .ckpt = .{ .family = .sdxl, .contents = .{ .denoiser = true, .conditioner = true, .conditioner2 = true, .decoder = true } } },
         .{ .path = "/models/diffusion_models/sensenova/sensenovaU158BMot_sft.safetensors", .size = 1, .mtime_ns = 1, .ckpt = .{ .family = .sensenova, .contents = .{ .denoiser = true, .conditioner = true } } },
+        .{ .path = "/models/diffusion_models/nemotron/Nemotron-Labs-Image-30B-A3B-q4_k.gguf", .size = 1, .mtime_ns = 1, .ckpt = .{ .family = .nemotron_image, .contents = .{ .denoiser = true, .conditioner = true } } },
+        nemotron_decoder,
         te,
         vae,
         taew,
@@ -1319,6 +1323,7 @@ pub fn main(init: std.process.Init) !void {
     var lora_mode = false;
     var folded = false;
     var off_grid = false;
+    var autoregressive = false;
     var hosts_mode = false;
     var no_chat = false;
     var dims: [2]?u32 = .{ null, null };
@@ -1363,6 +1368,8 @@ pub fn main(init: std.process.Init) !void {
             folded = true;
         } else if (std.mem.eql(u8, arg, "--off-grid")) {
             off_grid = true;
+        } else if (std.mem.eql(u8, arg, "--autoregressive")) {
+            autoregressive = true;
         } else if (std.mem.eql(u8, arg, "--library")) {
             g_rail_tab = .library;
             try cannedLibrary(std.heap.smp_allocator);
@@ -1433,6 +1440,13 @@ pub fn main(init: std.process.Init) !void {
         if (off_grid) {
             image_view.forced_family = .minimax_h3_image;
             probe_cfg.scheduler = .normal;
+        }
+        // Nemotron-Labs-Image: no sampler, steps, guidance, negative or LoRA rows,
+        // a temperature instead, and its decoder in the VAE slot.
+        if (autoregressive) {
+            selection.selectCheckpoint(&probe_cfg, &probe_mirror.catalog, "/models/diffusion_models/nemotron/Nemotron-Labs-Image-30B-A3B-q4_k.gguf");
+            probe_cfg.vae.set("/models/vae/nemotron_labs_image_tokenizer.safetensors");
+            image_view.forced_family = .nemotron_image;
         }
         if (folded) {
             probe_cfg.studio_open_size = false;

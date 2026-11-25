@@ -145,6 +145,9 @@ pub const RenderParams = struct {
     act_op: models.dit.ActSteer.Op = .add,
     act_curve: CurveBuf = .{},
     act_keep_norm: bool = true,
+    /// An autoregressive family's sampling temperature (`Family.isAutoregressive`);
+    /// null = its own default. The denoising families ignore it.
+    temperature: ?f32 = null,
 
     /// Read the live recipe back out of `opts`, the single store for it.
     pub fn from(opts: *const pipeline.Options) RenderParams {
@@ -158,6 +161,7 @@ pub const RenderParams = struct {
             .cond_noise_shape = opts.cond_noise.shape,
             .cond_noise_keep_norm = opts.cond_noise.keep_norm,
             .cond_noise_negative = opts.cond_noise.neg_scale,
+            .temperature = opts.temperature,
         };
         p.cond_noise.set(opts.cond_noise.curve);
         p.act_scale = opts.act_steer.scale;
@@ -186,6 +190,7 @@ pub const RenderParams = struct {
     ) void {
         opts.sampler = self.sampler;
         opts.scheduler = self.scheduler;
+        if (self.temperature) |t| opts.temperature = t;
         opts.prompt_syntax = self.prompt_syntax;
         opts.emphasis = self.emphasis;
         opts.compat = self.compat;
@@ -765,4 +770,24 @@ test "a render with no recipe stays without one across the wire" {
     const back = (try decode(Request, a, full)).img_enqueue.params orelse return error.RecipeLost;
     try testing.expectEqual(core.sampler.Kind.dpmpp_2m_sde, back.sampler);
     try testing.expectEqualStrings("more tentacles", back.steers[0].slice());
+}
+
+test "a render's temperature crosses the wire into the options, and an absent one keeps the default" {
+    const gpa = testing.allocator;
+    const p: RenderParams = .{ .temperature = 0.6 };
+    const json = try encodeAlloc(gpa, p);
+    defer gpa.free(json);
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const back = try decode(RenderParams, arena.allocator(), json);
+    try testing.expectEqual(@as(?f32, 0.6), back.temperature);
+
+    var scratch: [max_steers]pipeline.CondNoise.Steer = undefined;
+    var opts: pipeline.Options = .{ .prompt = "" };
+    back.applyTo(&opts, &scratch);
+    try testing.expectEqual(@as(f32, 0.6), opts.temperature);
+    var plain: pipeline.Options = .{ .prompt = "" };
+    const default_params: RenderParams = .{};
+    default_params.applyTo(&plain, &scratch);
+    try testing.expectEqual((pipeline.Options{ .prompt = "" }).temperature, plain.temperature);
 }

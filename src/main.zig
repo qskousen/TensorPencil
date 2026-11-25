@@ -5,6 +5,7 @@ const Io = std.Io;
 
 const TensorPencil = @import("TensorPencil");
 const quant_attrib = @import("quant_attrib.zig");
+const nemotron_image_cmd = @import("nemotron_image_cmd.zig");
 const conv_cuda = TensorPencil.models.conv_cuda;
 
 /// `--act f32|f16|bf16` on a device check: the width its device forwards store
@@ -942,6 +943,8 @@ fn runCommand(arena: std.mem.Allocator, io: Io, args: []const [:0]const u8, gpa:
         try loraMergeCheck(arena, io, stdout, args[2..]);
     } else if (args.len >= 2 and std.mem.eql(u8, args[1], "dual-cuda-test")) {
         try dualCudaTest(arena, io, stdout);
+    } else if (args.len >= 2 and std.mem.eql(u8, args[1], "nemotron-image")) {
+        try nemotron_image_cmd.cli(std.heap.smp_allocator, io, stdout, args[2..]);
     } else if (args.len >= 2 and std.mem.eql(u8, args[1], "minimax-h3-image-cond")) {
         try minimaxH3ImageCond(std.heap.smp_allocator, io, stdout, args[2..]);
     } else if (args.len >= 5 and std.mem.eql(u8, args[1], "minimax-h3-vit-check")) {
@@ -3810,7 +3813,7 @@ fn sdCudaTest(gpa: std.mem.Allocator, io: Io, stdout: *Io.Writer, ckpt: []const 
             },
             // This command is the SD-family kernel gate; other architectures have
             // their own text towers and are not exercised here.
-            .krea2, .zimage, .anima, .minimax_h3, .minimax_h3_image, .sensenova, .mageflow, .moss_image, .qwen_image21, .fibo2, .fibo => &.{},
+            .krea2, .zimage, .anima, .minimax_h3, .minimax_h3_image, .sensenova, .mageflow, .moss_image, .qwen_image21, .fibo2, .fibo, .nemotron_image => &.{},
         };
         for (towers) |tw| {
             var tower_arena: std.heap.ArenaAllocator = .init(gpa);
@@ -10370,6 +10373,7 @@ fn benchMatmul(arena: std.mem.Allocator, io: Io, stdout: *Io.Writer) !void {
 
 test {
     _ = quant_attrib;
+    _ = nemotron_image_cmd;
 }
 
 test "library module is reachable" {

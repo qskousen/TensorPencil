@@ -6,6 +6,7 @@ const kvmod = @import("tp_core").kv_cache;
 const Tokenizer = @import("tp_core").tokenizer.Tokenizer;
 const ops = @import("tp_ops");
 const qwen3 = @import("qwen3.zig");
+const moe = @import("moe.zig");
 const bnd = @import("tp_runtime").boundary;
 
 const Weight = ops.matmul.Weight;
@@ -33,7 +34,11 @@ pub const Config = struct {
     n_value_experts_used: usize,
     vocab: usize,
 
-    pub const Gating = enum { softmax, sigmoid };
+    pub const Gating = moe.Gating;
+
+    pub fn routing(self: Config) moe.Routing {
+        return .{ .gating = self.gating, .normalize = self.normalize_weights, .scale = self.expert_scale };
+    }
 
     pub fn qDim(self: Config) usize {
         return self.n_heads * self.head_dim;
@@ -244,8 +249,8 @@ fn loadLayer(a: std.mem.Allocator, g: *const Gguf, cfg: Config, l: usize) !Layer
     const k = try loadWeight(g, try name(&buf, l, "self_attn.k_proj.weight"), cfg.kvDim(), cfg.hidden);
     const v = if (!mova) try loadWeight(g, try name(&buf, l, "self_attn.v_proj.weight"), cfg.kvDim(), cfg.hidden) else null;
     const values: ?Values = if (mova) .{
-        .weights = try loadExpertWeights(a, g, try name(&buf, l, "attn_v_exps.weight"), cfg.n_value_experts, cfg.kvDim(), cfg.hidden),
-        .router = try loadRouter(a, g, try name(&buf, l, "attn_v_gate.weight"), cfg.n_value_experts, cfg.hidden),
+        .weights = try moe.loadExperts(a, g, try name(&buf, l, "attn_v_exps.weight"), cfg.n_value_experts, cfg.kvDim(), cfg.hidden),
+        .router = try moe.loadRouter(a, g, try name(&buf, l, "attn_v_gate.weight"), cfg.n_value_experts, cfg.hidden),
         .bias = try loadF32(a, g, try name(&buf, l, "attn_v_gate.bias"), cfg.n_value_experts),
     } else null;
     const attn_gate = if (g.get(try name(&buf, l, "attn_gate.weight")) != null)
@@ -284,10 +289,10 @@ fn loadLayer(a: std.mem.Allocator, g: *const Gguf, cfg: Config, l: usize) !Layer
         .dense_up = null,
         .dense_down = null,
         .experts = .{
-            .gate = try loadExpertWeights(a, g, try name(&buf, l, "ffn_gate_exps.weight"), cfg.n_experts, cfg.expert_intermediate, cfg.hidden),
-            .up = try loadExpertWeights(a, g, try name(&buf, l, "ffn_up_exps.weight"), cfg.n_experts, cfg.expert_intermediate, cfg.hidden),
-            .down = try loadExpertWeights(a, g, try name(&buf, l, "ffn_down_exps.weight"), cfg.n_experts, cfg.hidden, cfg.expert_intermediate),
-            .router = try loadRouter(a, g, try name(&buf, l, "ffn_gate_inp.weight"), cfg.n_experts, cfg.hidden),
+            .gate = try moe.loadExperts(a, g, try name(&buf, l, "ffn_gate_exps.weight"), cfg.n_experts, cfg.expert_intermediate, cfg.hidden),
+            .up = try moe.loadExperts(a, g, try name(&buf, l, "ffn_up_exps.weight"), cfg.n_experts, cfg.expert_intermediate, cfg.hidden),
+            .down = try moe.loadExperts(a, g, try name(&buf, l, "ffn_down_exps.weight"), cfg.n_experts, cfg.hidden, cfg.expert_intermediate),
+            .router = try moe.loadRouter(a, g, try name(&buf, l, "ffn_gate_inp.weight"), cfg.n_experts, cfg.hidden),
             .bias = try loadF32(a, g, try name(&buf, l, "exp_probs_b.bias"), cfg.n_experts),
             .shared_gate = if (shared) try loadWeight(g, try name(&buf, l, "ffn_gate_shexp.weight"), cfg.shared_intermediate, cfg.hidden) else null,
             .shared_up = if (shared) try loadWeight(g, try name(&buf, l, "ffn_up_shexp.weight"), cfg.shared_intermediate, cfg.hidden) else null,
@@ -296,34 +301,11 @@ fn loadLayer(a: std.mem.Allocator, g: *const Gguf, cfg: Config, l: usize) !Layer
     };
 }
 
-/// Routers are tiny and their GEMM runs at every batch width; a quantized one
-/// would take the 8-token GEMV path, so keep them f32 whatever the file holds.
-fn loadRouter(a: std.mem.Allocator, g: *const Gguf, name: []const u8, rows: usize, cols: usize) !Weight {
-    const w = try loadWeight(g, name, rows, cols);
-    if (w.dtype == .f32) return w;
-    const view = g.get(name) orelse return error.MissingTensor;
-    const f = try view.toF32Alloc(a);
-    return Weight.init(std.mem.sliceAsBytes(f), .f32, rows, cols);
-}
-
 fn loadWeight(g: *const Gguf, name: []const u8, rows: usize, cols: usize) !Weight {
     const view = g.get(name) orelse return error.MissingTensor;
     const shape = view.info.shape.slice();
     if (shape.len != 2 or shape[0] != rows or shape[1] != cols) return error.ShapeMismatch;
     return Weight.init(view.bytes, view.info.dtype, rows, cols);
-}
-
-fn loadExpertWeights(a: std.mem.Allocator, g: *const Gguf, name: []const u8, count: usize, rows: usize, cols: usize) ![]Weight {
-    const view = g.get(name) orelse return error.MissingTensor;
-    const shape = view.info.shape.slice();
-    if (shape.len != 3 or shape[0] != count or shape[1] != rows or shape[2] != cols) return error.ShapeMismatch;
-    const bytes_per = view.info.dtype.storageBytes(rows * cols);
-    if (view.bytes.len != count * bytes_per) return error.ShapeMismatch;
-    const out = try a.alloc(Weight, count);
-    for (out, 0..) |*w, i| {
-        w.* = Weight.init(view.bytes[i * bytes_per ..][0..bytes_per], view.info.dtype, rows, cols);
-    }
-    return out;
 }
 
 fn loadF32(a: std.mem.Allocator, g: *const Gguf, name: []const u8, len: usize) ![]const f32 {
@@ -343,27 +325,16 @@ pub const Scratch = struct {
     route_logits: []f32,
     selected: []usize,
     selected_weights: []f32,
-    token_ids: []usize,
-    token_weights: []f32,
-    expert_in: []f32,
-    expert_a: []f32,
-    expert_b: []f32,
-    expert_out: []f32,
-    expert_counts: []usize,
-    expert_starts: []usize,
-    /// One row per (token, selected expert) slot, packed by expert (`packSlots`).
-    slot_row: []usize,
-    slot_in: []f32,
-    slot_a: []f32,
-    slot_b: []f32,
-    slot_out: []f32,
-    jobs: []ops.matmul.BatchGemv,
+    /// The dense MLP and the shared expert.
+    ffn_a: []f32,
+    ffn_b: []f32,
+    ffn_out: []f32,
+    moe: moe.Scratch,
 
     pub fn init(gpa: std.mem.Allocator, cfg: Config, seq: usize) !Scratch {
         const max_experts: usize = @max(cfg.n_experts, cfg.n_value_experts);
         const max_used: usize = @max(cfg.n_experts_used, cfg.n_value_experts_used);
-        const max_inner: usize = @max(@max(cfg.intermediate, cfg.expert_intermediate), @max(cfg.shared_intermediate, cfg.kvDim()));
-        const max_out: usize = @max(cfg.hidden, cfg.kvDim());
+        const dense_inner: usize = @max(cfg.intermediate, cfg.shared_intermediate);
         return .{
             .normed = try gpa.alloc(f32, seq * cfg.hidden),
             .tmp = try gpa.alloc(f32, seq * cfg.hidden),
@@ -375,26 +346,24 @@ pub const Scratch = struct {
             .route_logits = try gpa.alloc(f32, seq * max_experts),
             .selected = try gpa.alloc(usize, seq * max_used),
             .selected_weights = try gpa.alloc(f32, seq * max_used),
-            .token_ids = try gpa.alloc(usize, seq),
-            .token_weights = try gpa.alloc(f32, seq),
-            .expert_in = try gpa.alloc(f32, seq * cfg.hidden),
-            .expert_a = try gpa.alloc(f32, @max(seq * max_inner, max_used * @max(cfg.expert_intermediate, cfg.kvDim()))),
-            .expert_b = try gpa.alloc(f32, @max(seq * max_inner, max_used * @max(cfg.expert_intermediate, cfg.kvDim()))),
-            .expert_out = try gpa.alloc(f32, @max(seq * max_out, max_used * max_out)),
-            .expert_counts = try gpa.alloc(usize, max_experts),
-            .expert_starts = try gpa.alloc(usize, max_experts),
-            .slot_row = try gpa.alloc(usize, seq * max_used),
-            .slot_in = try gpa.alloc(f32, seq * max_used * cfg.hidden),
-            .slot_a = try gpa.alloc(f32, seq * max_used * @max(cfg.expert_intermediate, cfg.kvDim())),
-            .slot_b = try gpa.alloc(f32, seq * max_used * cfg.expert_intermediate),
-            .slot_out = try gpa.alloc(f32, seq * max_used * cfg.hidden),
-            .jobs = try gpa.alloc(ops.matmul.BatchGemv, 2 * max_experts),
+            .ffn_a = try gpa.alloc(f32, seq * dense_inner),
+            .ffn_b = try gpa.alloc(f32, seq * dense_inner),
+            .ffn_out = try gpa.alloc(f32, seq * cfg.hidden),
+            .moe = try moe.Scratch.init(gpa, .{
+                .seq = seq,
+                .used = max_used,
+                .experts = max_experts,
+                .hidden = cfg.hidden,
+                .inner = @max(cfg.expert_intermediate, cfg.kvDim()),
+                .out = @max(cfg.hidden, cfg.kvDim()),
+            }),
         };
     }
 
     pub fn deinit(self: *Scratch, gpa: std.mem.Allocator) void {
-        inline for (.{ "normed", "tmp", "q", "k", "v", "attn", "attn_gate", "route_logits", "selected", "selected_weights", "token_ids", "token_weights", "expert_in", "expert_a", "expert_b", "expert_out", "expert_counts", "expert_starts", "slot_row", "slot_in", "slot_a", "slot_b", "slot_out", "jobs" }) |field|
+        inline for (.{ "normed", "tmp", "q", "k", "v", "attn", "attn_gate", "route_logits", "selected", "selected_weights", "ffn_a", "ffn_b", "ffn_out" }) |field|
             gpa.free(@field(self, field));
+        self.moe.deinit(gpa);
         self.* = undefined;
     }
 };
@@ -463,8 +432,8 @@ fn layerForward(
     if (layer.experts) |experts| {
         try routedFfn(io, gpa, cfg, experts, normed, seq, tmp, s);
     } else {
-        const gate = s.expert_a[0 .. seq * cfg.intermediate];
-        const up = s.expert_b[0 .. seq * cfg.intermediate];
+        const gate = s.ffn_a[0 .. seq * cfg.intermediate];
+        const up = s.ffn_b[0 .. seq * cfg.intermediate];
         try ops.matmul.matmul(io, gpa, gate, normed, seq, layer.dense_gate.?, null);
         try ops.matmul.matmul(io, gpa, up, normed, seq, layer.dense_up.?, null);
         ops.act.siluMul(gate, up);
@@ -473,8 +442,7 @@ fn layerForward(
     for (x, tmp) |*dst, add| dst.* += add;
 }
 
-/// Gate `logits` (per row of `n_experts`) in place and pick each row's `n_used` best by
-/// score plus `bias`, weighted as the config says.
+/// `moe.route` under this config's gating.
 pub fn route(
     cfg: Config,
     logits: []f32,
@@ -485,49 +453,15 @@ pub fn route(
     selected: []usize,
     weights: []f32,
 ) void {
-    for (0..seq) |t| {
-        const row = logits[t * n_experts ..][0..n_experts];
-        switch (cfg.gating) {
-            .sigmoid => ops.act.sigmoid(row),
-            .softmax => {
-                var mx = -std.math.inf(f32);
-                for (row) |v| mx = @max(mx, v);
-                var sum: f32 = 0;
-                for (row) |*v| {
-                    v.* = @exp(v.* - mx);
-                    sum += v.*;
-                }
-                for (row) |*v| v.* /= sum;
-            },
-        }
-        const si = selected[t * n_used ..][0..n_used];
-        const sw = weights[t * n_used ..][0..n_used];
-        @memset(sw, -std.math.inf(f32));
-        for (row, 0..) |p, e| {
-            const score = p + bias[e];
-            var at: usize = 0;
-            while (at < n_used and score <= sw[at]) : (at += 1) {}
-            if (at == n_used) continue;
-            var j = n_used - 1;
-            while (j > at) : (j -= 1) {
-                sw[j] = sw[j - 1];
-                si[j] = si[j - 1];
-            }
-            sw[at] = score;
-            si[at] = e;
-        }
-        var sum: f32 = 0;
-        for (si, sw) |e, *w| {
-            w.* = row[e];
-            sum += w.*;
-        }
-        if (cfg.normalize_weights) {
-            for (sw) |*w| w.* /= @max(sum, 6.103515625e-5);
-        }
-        if (cfg.expert_scale != 1) {
-            for (sw) |*w| w.* *= cfg.expert_scale;
-        }
-    }
+    moe.route(cfg.routing(), logits, bias, seq, n_experts, n_used, selected, weights);
+}
+
+fn valuesBank(values: Values) moe.Bank {
+    return .{ .act = .silu, .up = values.weights };
+}
+
+fn expertsBank(experts: Experts) moe.Bank {
+    return .{ .act = .swiglu, .gate = experts.gate, .up = experts.up, .down = experts.down };
 }
 
 pub fn routedValues(io: std.Io, gpa: std.mem.Allocator, cfg: Config, values: Values, x: []const f32, seq: usize, out: []f32, s: *Scratch) !void {
@@ -540,23 +474,7 @@ pub fn routedValues(io: std.Io, gpa: std.mem.Allocator, cfg: Config, values: Val
 }
 
 pub fn routedValuesSelected(io: std.Io, gpa: std.mem.Allocator, cfg: Config, values: Values, x: []const f32, seq: usize, out: []f32, s: *Scratch, selected: []const usize, weights: []const f32) !void {
-    if (routedValuesSlots(io, gpa, cfg, values, x, seq, out, s, selected, weights)) |_| return else |err| switch (err) {
-        error.QuantBackendUnavailable => {},
-        else => return err,
-    }
-    try routedValuesPerExpert(io, gpa, cfg, values, x, seq, out, s, selected, weights);
-}
-
-fn routedValuesPerExpert(io: std.Io, gpa: std.mem.Allocator, cfg: Config, values: Values, x: []const f32, seq: usize, out: []f32, s: *Scratch, selected: []const usize, weights: []const f32) !void {
-    @memset(out, 0);
-    for (values.weights, 0..) |w, e| {
-        const n = gatherExpert(cfg.hidden, x, seq, selected, weights, cfg.n_value_experts_used, e, s);
-        if (n == 0) continue;
-        const y = s.expert_a[0 .. n * cfg.kvDim()];
-        try expertMatmul(io, gpa, y, s.expert_in[0 .. n * cfg.hidden], n, w);
-        ops.act.silu(y);
-        scatterExpert(out, cfg.kvDim(), y, n, s.token_ids, s.token_weights);
-    }
+    try moe.forward(io, gpa, valuesBank(values), x, seq, cfg.n_value_experts_used, selected, weights, out, &s.moe);
 }
 
 pub fn routedFfnSparse(io: std.Io, gpa: std.mem.Allocator, cfg: Config, experts: Experts, x: []const f32, seq: usize, out: []f32, s: *Scratch) !void {
@@ -569,34 +487,8 @@ pub fn routedFfnSparse(io: std.Io, gpa: std.mem.Allocator, cfg: Config, experts:
 }
 
 pub fn routedFfnSparseSelected(io: std.Io, gpa: std.mem.Allocator, cfg: Config, experts: Experts, x: []const f32, seq: usize, out: []f32, s: *Scratch, selected: []const usize, weights: []const f32) !void {
-    if (routedFfnSlots(io, gpa, cfg, experts, x, seq, out, s, selected, weights)) |_| return else |err| switch (err) {
-        error.QuantBackendUnavailable => {},
-        else => return err,
-    }
-    try routedFfnPerExpert(io, gpa, cfg, experts, x, seq, out, s, selected, weights);
+    try moe.forward(io, gpa, expertsBank(experts), x, seq, cfg.n_experts_used, selected, weights, out, &s.moe);
 }
-
-fn routedFfnPerExpert(io: std.Io, gpa: std.mem.Allocator, cfg: Config, experts: Experts, x: []const f32, seq: usize, out: []f32, s: *Scratch, selected: []const usize, weights: []const f32) !void {
-    @memset(out, 0);
-    for (experts.gate, experts.up, experts.down, 0..) |gate_w, up_w, down_w, e| {
-        const n = gatherExpert(cfg.hidden, x, seq, selected, weights, cfg.n_experts_used, e, s);
-        if (n == 0) continue;
-        const gate = s.expert_a[0 .. n * cfg.expert_intermediate];
-        const up = s.expert_b[0 .. n * cfg.expert_intermediate];
-        try expertMatmul(io, gpa, gate, s.expert_in[0 .. n * cfg.hidden], n, gate_w);
-        try expertMatmul(io, gpa, up, s.expert_in[0 .. n * cfg.hidden], n, up_w);
-        ops.act.siluMul(gate, up);
-        const y = s.expert_out[0 .. n * cfg.hidden];
-        try expertMatmul(io, gpa, y, gate, n, down_w);
-        scatterExpert(out, cfg.hidden, y, n, s.token_ids, s.token_weights);
-    }
-}
-
-/// One token: the selected experts' GEMVs as two threaded passes (gate+up, then
-/// down) instead of one fork/join per matrix. Block-quant experts only; anything
-/// else reports QuantBackendUnavailable and takes the general path.
-
-
 
 /// Which way a host layer's routed blocks take a batch: on the CPU, or uploaded to the
 /// device. Calibrated once before the first batch that has to choose, then fixed, so every
@@ -661,151 +553,17 @@ test "a host layer's batch takes the cheaper way" {
     try std.testing.expect(!hc.onCpu(201));
 }
 
-/// The routed blocks with the batch's slots packed by expert: each expert with fewer than
-/// `small_m_max` rows is one job of one threaded GEMV pass per linear (`quantGemvBatch`,
-/// every weight row read once for its rows), where a loop over experts paid a fork and
-/// join per matrix; one with more takes the GEMM. The slots then combine in each token's
-/// selection order, so a single row is exactly the decode step. QuantBackendUnavailable
-/// (ggml absent, `exact_activations`) comes before `out` is written.
-fn routedFfnSlots(io: std.Io, gpa: std.mem.Allocator, cfg: Config, experts: Experts, x: []const f32, seq: usize, out: []f32, s: *Scratch, selected: []const usize, weights: []const f32) !void {
-    const inter = cfg.expert_intermediate;
-    const hidden = cfg.hidden;
-    const dt = experts.gate[0].dtype;
-    if (!dt.isBlockQuant() or experts.up[0].dtype != dt or experts.down[0].dtype != dt) return error.QuantBackendUnavailable;
-    const pk = packSlots(s, x, hidden, selected[0 .. seq * cfg.n_experts_used], cfg.n_experts_used, cfg.n_experts);
-    var n: usize = 0;
-    for (pk.counts, pk.starts, 0..) |m, r, e| if (m > 0 and m < ops.matmul.small_m_max) {
-        s.jobs[2 * n] = .{ .y = s.slot_a[r * inter ..][0 .. m * inter], .x = s.slot_in[r * hidden ..][0 .. m * hidden], .w = experts.gate[e].bytes, .m = m };
-        s.jobs[2 * n + 1] = .{ .y = s.slot_b[r * inter ..][0 .. m * inter], .x = s.slot_in[r * hidden ..][0 .. m * hidden], .w = experts.up[e].bytes, .m = m };
-        n += 1;
-    };
-    if (n > 0) try ops.matmul.quantGemvBatch(io, dt, s.jobs[0 .. 2 * n], inter, hidden);
-    for (pk.counts, pk.starts, 0..) |m, r, e| if (m >= ops.matmul.small_m_max) {
-        const xin = s.slot_in[r * hidden ..][0 .. m * hidden];
-        try expertMatmul(io, gpa, s.slot_a[r * inter ..][0 .. m * inter], xin, m, experts.gate[e]);
-        try expertMatmul(io, gpa, s.slot_b[r * inter ..][0 .. m * inter], xin, m, experts.up[e]);
-    };
-    ops.act.siluMul(s.slot_a[0 .. pk.rows * inter], s.slot_b[0 .. pk.rows * inter]);
-    n = 0;
-    for (pk.counts, pk.starts, 0..) |m, r, e| if (m > 0 and m < ops.matmul.small_m_max) {
-        s.jobs[n] = .{ .y = s.slot_out[r * hidden ..][0 .. m * hidden], .x = s.slot_a[r * inter ..][0 .. m * inter], .w = experts.down[e].bytes, .m = m };
-        n += 1;
-    };
-    if (n > 0) try ops.matmul.quantGemvBatch(io, dt, s.jobs[0..n], hidden, inter);
-    for (pk.counts, pk.starts, 0..) |m, r, e| if (m >= ops.matmul.small_m_max) {
-        try expertMatmul(io, gpa, s.slot_out[r * hidden ..][0 .. m * hidden], s.slot_a[r * inter ..][0 .. m * inter], m, experts.down[e]);
-    };
-    combineSlots(out, s.slot_out, s.slot_row, seq, cfg.n_experts_used, hidden, weights);
-}
-
-fn routedValuesSlots(io: std.Io, gpa: std.mem.Allocator, cfg: Config, values: Values, x: []const f32, seq: usize, out: []f32, s: *Scratch, selected: []const usize, weights: []const f32) !void {
-    const kv = cfg.kvDim();
-    const hidden = cfg.hidden;
-    const dt = values.weights[0].dtype;
-    if (!dt.isBlockQuant()) return error.QuantBackendUnavailable;
-    const pk = packSlots(s, x, hidden, selected[0 .. seq * cfg.n_value_experts_used], cfg.n_value_experts_used, cfg.n_value_experts);
-    var n: usize = 0;
-    for (pk.counts, pk.starts, 0..) |m, r, e| if (m > 0 and m < ops.matmul.small_m_max) {
-        s.jobs[n] = .{ .y = s.slot_a[r * kv ..][0 .. m * kv], .x = s.slot_in[r * hidden ..][0 .. m * hidden], .w = values.weights[e].bytes, .m = m };
-        n += 1;
-    };
-    if (n > 0) try ops.matmul.quantGemvBatch(io, dt, s.jobs[0..n], kv, hidden);
-    for (pk.counts, pk.starts, 0..) |m, r, e| if (m >= ops.matmul.small_m_max) {
-        try expertMatmul(io, gpa, s.slot_a[r * kv ..][0 .. m * kv], s.slot_in[r * hidden ..][0 .. m * hidden], m, values.weights[e]);
-    };
-    ops.act.silu(s.slot_a[0 .. pk.rows * kv]);
-    combineSlots(out, s.slot_a, s.slot_row, seq, cfg.n_value_experts_used, kv, weights);
-}
-
-const Packed = struct { rows: usize, counts: []const usize, starts: []const usize };
-
-/// Pack the slots by expert, token order within one: `slot_row[slot]` is the slot's row,
-/// and row r of `slot_in` the input of the token it routes.
-fn packSlots(s: *Scratch, x: []const f32, hidden: usize, selected: []const usize, used: usize, n_experts: usize) Packed {
-    const counts = s.expert_counts[0..n_experts];
-    const starts = s.expert_starts[0..n_experts];
-    @memset(counts, 0);
-    for (selected) |e| counts[e] += 1;
-    var acc: usize = 0;
-    for (counts, starts) |c, *st| {
-        st.* = acc;
-        acc += c;
-    }
-    @memset(counts, 0);
-    for (selected, 0..) |e, at| {
-        const r = starts[e] + counts[e];
-        counts[e] += 1;
-        s.slot_row[at] = r;
-        @memcpy(s.slot_in[r * hidden ..][0..hidden], x[at / used * hidden ..][0..hidden]);
-    }
-    return .{ .rows = selected.len, .counts = counts, .starts = starts };
-}
-
-/// out[t] = sum over k of weights[t * used + k] * rows[slot_row[t * used + k]], in k order.
-fn combineSlots(out: []f32, rows: []const f32, slot_row: []const usize, seq: usize, used: usize, width: usize, weights: []const f32) void {
-    @memset(out[0 .. seq * width], 0);
-    for (0..seq) |t| {
-        const dst = out[t * width ..][0..width];
-        for (0..used) |k| {
-            const scale = weights[t * used + k];
-            for (dst, rows[slot_row[t * used + k] * width ..][0..width]) |*d, v| d.* += v * scale;
-        }
-    }
-}
-
-fn expertMatmul(io: std.Io, gpa: std.mem.Allocator, y: []f32, x: []const f32, rows: usize, w: ops.matmul.Weight) !void {
-    if (!w.dtype.isBlockQuant() or rows < ops.matmul.small_m_max) {
-        return ops.matmul.matmul(io, gpa, y, x, rows, w, null);
-    }
-    const chunk = ops.matmul.small_m_max - 1;
-    var off: usize = 0;
-    while (off < rows) : (off += chunk) {
-        const n = @min(chunk, rows - off);
-        try ops.matmul.matmul(
-            io,
-            gpa,
-            y[off * w.rows ..][0 .. n * w.rows],
-            x[off * w.cols ..][0 .. n * w.cols],
-            n,
-            w,
-            null,
-        );
-    }
-}
-
 pub fn routedFfn(io: std.Io, gpa: std.mem.Allocator, cfg: Config, experts: Experts, x: []const f32, seq: usize, out: []f32, s: *Scratch) !void {
     try routedFfnSparse(io, gpa, cfg, experts, x, seq, out, s);
     if (experts.shared_gate) |gate_w| {
-        const gate = s.expert_a[0 .. seq * cfg.shared_intermediate];
-        const up = s.expert_b[0 .. seq * cfg.shared_intermediate];
+        const gate = s.ffn_a[0 .. seq * cfg.shared_intermediate];
+        const up = s.ffn_b[0 .. seq * cfg.shared_intermediate];
         try ops.matmul.matmul(io, gpa, gate, x, seq, gate_w, null);
         try ops.matmul.matmul(io, gpa, up, x, seq, experts.shared_up.?, null);
         ops.act.siluMul(gate, up);
-        const shared = s.expert_out[0 .. seq * cfg.hidden];
+        const shared = s.ffn_out[0 .. seq * cfg.hidden];
         try ops.matmul.matmul(io, gpa, shared, gate, seq, experts.shared_down.?, null);
         for (out, shared) |*dst, add| dst.* += add;
-    }
-}
-
-fn gatherExpert(hidden: usize, x: []const f32, seq: usize, selected: []const usize, weights: []const f32, used: usize, expert: usize, s: *Scratch) usize {
-    var n: usize = 0;
-    for (0..seq) |t| for (0..used) |k| {
-        const at = t * used + k;
-        if (selected[at] != expert) continue;
-        s.token_ids[n] = t;
-        s.token_weights[n] = weights[at];
-        @memcpy(s.expert_in[n * hidden ..][0..hidden], x[t * hidden ..][0..hidden]);
-        n += 1;
-    };
-    return n;
-}
-
-fn scatterExpert(out: []f32, width: usize, values: []const f32, n: usize, ids: []const usize, weights: []const f32) void {
-    for (0..n) |i| {
-        const dst = out[ids[i] * width ..][0..width];
-        const src = values[i * width ..][0..width];
-        const scale = weights[i];
-        for (dst, src) |*d, v| d.* += v * scale;
     }
 }
 

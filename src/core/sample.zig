@@ -418,6 +418,72 @@ pub fn argmax(logits: []const f32) u32 {
 
 // --- tests -----------------------------------------------------------------
 
+/// One draw from softmax(logits / temperature) over every entry, with no candidate cap
+/// (`Sampler` keeps at most `max_candidates`). For a vocabulary whose tail carries real
+/// mass, such as an image codebook. temperature <= 0 is the argmax. Overwrites `logits`
+/// with the unnormalized weights, so each exp is taken once.
+pub fn sampleFull(logits: []f32, temperature: f32, rand: std.Random) u32 {
+    if (temperature <= 0) return argmax(logits);
+    var mx = -std.math.inf(f32);
+    for (logits) |l| mx = @max(mx, l);
+    const inv = 1 / temperature;
+    var sum: f64 = 0;
+    for (logits) |*l| {
+        l.* = @exp((l.* - mx) * inv);
+        sum += l.*;
+    }
+    var target = rand.float(f64) * sum;
+    for (logits, 0..) |p, i| {
+        target -= p;
+        if (target < 0) return @intCast(i);
+    }
+    return @intCast(logits.len - 1);
+}
+
+test "sampleFull follows the whole softmax, tail included" {
+    var prng = std.Random.DefaultPrng.init(3);
+    // One strong token and 1000 weak ones whose summed mass is about half.
+    var logits: [1001]f32 = @splat(0);
+    logits[0] = @log(@as(f32, 1000));
+    var head: usize = 0;
+    const n = 20000;
+    for (0..n) |_| {
+        var work = logits;
+        head += @intFromBool(sampleFull(&work, 1, prng.random()) == 0);
+    }
+    const frac = @as(f64, @floatFromInt(head)) / n;
+    try std.testing.expect(frac > 0.47 and frac < 0.53);
+    try std.testing.expectEqual(@as(u32, 0), sampleFull(&logits, 0, prng.random()));
+}
+
+test "sampleFull draws what taking each exp twice drew" {
+    const twice = struct {
+        fn draw(logits: []const f32, temperature: f32, rand: std.Random) u32 {
+            var mx = -std.math.inf(f32);
+            for (logits) |l| mx = @max(mx, l);
+            const inv = 1 / temperature;
+            var sum: f64 = 0;
+            for (logits) |l| sum += @exp((l - mx) * inv);
+            var target = rand.float(f64) * sum;
+            for (logits, 0..) |l, i| {
+                target -= @exp((l - mx) * inv);
+                if (target < 0) return @intCast(i);
+            }
+            return argmax(logits);
+        }
+    }.draw;
+    var gen = std.Random.DefaultPrng.init(9);
+    var logits: [3000]f32 = undefined;
+    var work: [3000]f32 = undefined;
+    for (0..200) |round| {
+        for (&logits) |*l| l.* = gen.random().floatNorm(f32) * 4;
+        work = logits;
+        var a = std.Random.DefaultPrng.init(round);
+        var b = std.Random.DefaultPrng.init(round);
+        try std.testing.expectEqual(twice(&logits, 0.9, a.random()), sampleFull(&work, 0.9, b.random()));
+    }
+}
+
 test "argmax picks the maximum" {
     try std.testing.expectEqual(@as(u32, 2), argmax(&.{ -1.0, 0.5, 3.0, 2.9 }));
     try std.testing.expectEqual(@as(u32, 0), argmax(&.{5.0}));

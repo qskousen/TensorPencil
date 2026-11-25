@@ -450,6 +450,39 @@ pub inline fn gdnConvStep(e: Env) void {
     e.st(.d, ch, k.silu(acc));
 }
 
+/// tanh(a) in place, as 1 - 2/(e^{2a} + 1), which saturates cleanly at both ends. u0 = n.
+pub inline fn tanh(e: Env) void {
+    const i = k.elem(e) orelse return;
+    e.st(.a, i, 1.0 - 2.0 / (k.exp(2.0 * e.ld(.a, i)) + 1.0));
+}
+
+/// relu(a)^2 in place. u0 = n.
+pub inline fn relu2(e: Env) void {
+    const i = k.elem(e) orelse return;
+    const r = @max(0.0, e.ld(.a, i));
+    e.st(.a, i, r * r);
+}
+
+/// Mamba2's conv step, `ssm.convStep` with its bias: the depthwise causal conv over x, B
+/// and C, then SiLU; the (taps-1)-column state rolls forward. a = state [ch][taps-1] (in
+/// place), b = the in_proj row with x B C from word u2, c = [w [ch][taps] | bias [ch]],
+/// d = out [ch]. u0 = channels, u1 = taps.
+pub inline fn mamba2ConvStep(e: Env) void {
+    const ch = k.elem(e) orelse return;
+    const taps = e.u(1);
+    const stb = ch * (taps - 1);
+    const wb = ch * taps;
+    const xv = e.ld(.b, e.u(2) + ch);
+    var acc = e.ld(.c, wb + taps - 1) * xv;
+    var t: u32 = 0;
+    while (t < taps - 1) : (t += 1) acc += e.ld(.c, wb + t) * e.ld(.a, stb + t);
+    acc += e.ld(.c, e.u(0) * taps + ch);
+    t = 0;
+    while (t < taps - 2) : (t += 1) e.st(.a, stb + t, e.ld(.a, stb + t + 1));
+    e.st(.a, stb + taps - 2, xv);
+    e.st(.d, ch, k.silu(acc));
+}
+
 /// The 4-tap conv over a whole chunk, one thread per (token, channel), state
 /// read-only; taps summed in `gdnConvStep`'s order (w3*x first) so the two agree
 /// bit for bit. a = state [ch][3], b = x [n][ch], c = w [ch][4], d = out [n][ch].

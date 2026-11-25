@@ -16,6 +16,20 @@ pub fn paramsAlloc(gpa: std.mem.Allocator, info: *const wire.ImageInfo, w: usize
     // Lives as long as `opts` is read below: `applyTo` points into both.
     var steer_scratch: [wire.max_steers]tp.pipeline.CondNoise.Steer = @splat(.{});
     info.params.applyTo(&opts, &steer_scratch);
+    // An autoregressive render used no steps, sampler, schedule or CFG; its block says
+    // what it did use, the CLI's writer and this one being the same function.
+    if (std.meta.stringToEnum(tp.pipeline.Family, info.family)) |f| if (f.isAutoregressive())
+        return tp.models.nemotron_image.paramsText(gpa, .{
+            .prompt = info.prompt.reveal(),
+            .seed = info.req_seed,
+            .width = w,
+            .height = h,
+            .temperature = opts.temperature,
+            .model = info.model_stem,
+            .model_hash = info.model_hash,
+            .decoder = info.vae_stem,
+            .version = @import("serve").version,
+        });
     const base = try tp.pipeline.buildA1111Params(
         gpa,
         info.prompt.reveal(),
@@ -262,6 +276,27 @@ test "the parameters block names the request the way the engine's writer did" {
     try std.testing.expect(std.mem.find(u8, p, "Size: 1152x1728") != null);
     try std.testing.expect(std.mem.find(u8, p, "Model: cyberChimera_v10Int8") != null);
     try std.testing.expect(std.mem.find(u8, p, "Karras") != null);
+}
+
+test "an autoregressive render's block records its temperature and no steps" {
+    const info: wire.ImageInfo = .{
+        .prompt = .of("a red fox in snow"),
+        .req_steps = 1,
+        .req_cfg = 1,
+        .req_seed = 42,
+        .model_stem = "Nemotron-Labs-Image-30B-A3B-q4_k",
+        .vae_stem = "nemotron_labs_image_tokenizer",
+        .family = "nemotron_image",
+        .params = .{ .temperature = 0.7 },
+    };
+    const p = try paramsAlloc(std.testing.allocator, &info, 1024, 1024);
+    defer std.testing.allocator.free(p);
+    try std.testing.expect(std.mem.startsWith(u8, p, "a red fox in snow\n"));
+    try std.testing.expect(std.mem.find(u8, p, "Temperature: 0.7") != null);
+    try std.testing.expect(std.mem.find(u8, p, "Seed: 42") != null);
+    try std.testing.expect(std.mem.find(u8, p, "VAE: nemotron_labs_image_tokenizer") != null);
+    try std.testing.expect(std.mem.find(u8, p, "Steps:") == null);
+    try std.testing.expect(std.mem.find(u8, p, "CFG scale:") == null);
 }
 
 test "a saved PNG carries the parameters chunk and the pixels" {

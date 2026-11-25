@@ -1110,15 +1110,25 @@ const bodies = .{
     .{ "embed_gather_q1_0", quant.EmbedGather(.q1_0).run },
     .{ "embed_gather_q2_0_g64", quant.EmbedGather(.q2_0_g64).run },
     .{ "embed_gather_q2_0_g128", quant.EmbedGather(.q2_0_g128).run },
+    .{ "relu2", elt.relu2 },
+    .{ "mamba2_conv_step", elt.mamba2ConvStep },
+    .{ "mamba2_step", rows.mamba2Step },
+    .{ "tanh", elt.tanh },
 };
 
+fn hasBody(comptime name: []const u8) bool {
+    for (bodies) |b_| if (std.mem.eql(u8, b_[0], name)) return true;
+    return false;
+}
+
 comptime {
-    @setEvalBranchQuota(100_000);
+    @setEvalBranchQuota(1_000_000);
     if (bodies.len != table.entries.len) @compileError("dual.zig bodies and dual_table.zig entries differ in count");
     for (bodies, table.entries) |b_, t| {
         if (!std.mem.eql(u8, b_[0], t.name)) @compileError("dual.zig body order differs from dual_table.zig at " ++ b_[0]);
-        // On PTX an `_sdot` kernel is its `_q8` twin, which LLVM would merge into it.
-        if (is_ptx and std.mem.endsWith(u8, b_[0], "_sdot")) continue;
+        // On PTX an `_sdot` kernel is its `_q8` twin, which LLVM would merge into it. One
+        // with no twin (`gemvx_*_sdot`) is the only q8 form of its kernel and stays.
+        if (is_ptx and std.mem.endsWith(u8, b_[0], "_sdot") and hasBody(b_[0][0 .. b_[0].len - "_sdot".len] ++ "_q8")) continue;
         @export(&Entry(b_[1]).run, .{ .name = b_[0] });
     }
 }

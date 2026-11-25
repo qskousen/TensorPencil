@@ -513,8 +513,8 @@ pub const Caps = struct {
     pub fn i8Gemv(_: Caps) bool {
         return true;
     }
-    pub fn f32Rows(_: Caps, _: Weight, _: usize) bool {
-        return false;
+    pub fn f32Rows(_: Caps, w: Weight, m: usize) bool {
+        return dual_lin.f32RowsTakes(w, m);
     }
     /// What the kernel behind route `r` cannot take about `w`, or null.
     pub fn refuse(_: Caps, lins: []const Weight, rot: bool, w: Weight, r: Route) ?Why {
@@ -569,7 +569,11 @@ pub fn exec(be: *Backend, r: dual_lin.Route, o: Opts, y: Buf, x: Buf, m: usize, 
     var folded = true;
     switch (r) {
         // Routes for kernels this backend lacks; `Caps` never chooses them.
-        .gemm_fp8_f32, .gemv_f32, .gemv_f32n, .gemv_f32_rows, .gemv_dualn, .gemv_dualn_q8 => return error.UnsupportedDType,
+        .gemm_fp8_f32, .gemv_f32, .gemv_f32n, .gemv_dualn, .gemv_dualn_q8 => return error.UnsupportedDType,
+        .gemv_f32_rows => {
+            try be.opGemvRowsF32(y, x, w.bytes, w.rows, w.cols, m, w.scale);
+            folded = bias == null;
+        },
         .gemm_f32 => if (w.scale == 1)
             be.opMatmulF32Lt(y, x, m, w.bytes, w.rows, w.cols, bias) catch |err| switch (err) {
                 error.UnsupportedKernelArm => try be.opMatmul(y, 0, x, 0, m, w.bytes, false, w.rows, w.cols, w.scale, bias),
@@ -1311,7 +1315,11 @@ test "dense formats route by row count too" {
     try std.testing.expectEqual(@as(?Route, .gemv_bf16), llmRoute(fake(.bf16, 44, 4096), 1));
     // f16 takes its GEMM at any row count, the partial tile padded.
     try std.testing.expectEqual(@as(?Route, .gemm_f16), llmRoute(fake(.f16, 48, 4096), 3));
-    try std.testing.expectEqual(@as(?Route, .gemm_f32), llmRoute(fake(.f32, 8, 8), 3));
+    // A skinny f32 weight (a router) takes the rows GEMV; a wide one the f32 GEMM.
+    try std.testing.expectEqual(@as(?Route, .gemv_f32_rows), llmRoute(fake(.f32, 8, 8), 3));
+    try std.testing.expectEqual(@as(?Route, .gemv_f32_rows), llmRoute(fake(.f32, 128, 2688), 1));
+    try std.testing.expectEqual(@as(?Route, .gemm_f32), llmRoute(fake(.f32, 512, 2688), 1));
+    try std.testing.expectEqual(@as(?Route, .gemm_f32), llmRoute(fake(.f32, 128, 2688), 513));
     try std.testing.expectEqual(@as(?Route, null), llmRoute(fake(.u8, 8, 8), 1));
 }
 

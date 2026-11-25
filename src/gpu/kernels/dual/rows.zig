@@ -212,6 +212,41 @@ pub inline fn gemvRowsF32(e: Env) void {
     }
 }
 
+/// One token of the Mamba2 state update, `ssm.mamba2Step`, one subgroup per (head, p)
+/// row of the state, each lane owning states lane, lane + lanes, ...: a = state
+/// [heads][P][N] (in place), b = the conv output [x | B | C] whose x is overwritten with
+/// y (a row reads only its own x), c = the in_proj row with dt from word u4, d =
+/// [dt_bias | a | D], each `heads` long. u0 = heads * P (the rows), u1 = P, u2 = N,
+/// u3 = heads a group.
+pub inline fn mamba2Step(e: Env) void {
+    const r = Rows(e);
+    const inner = e.u(0);
+    const pd = e.u(1);
+    const n = e.u(2);
+    const heads = inner / pd;
+    const groups = heads / e.u(3);
+    var row = r.row;
+    while (row < inner) : (row += r.step) {
+        const h = row / pd;
+        const g = h / e.u(3);
+        const dt = k.softplus(e.ld(.c, e.u(4) + h) + e.ld(.d, h));
+        const decay = k.exp(dt * e.ld(.d, heads + h));
+        const xp = e.ld(.b, row);
+        const dx = dt * xp;
+        const bb = inner + g * n;
+        const cb = inner + groups * n + g * n;
+        var acc: f32 = 0;
+        var s = r.lane;
+        while (s < n) : (s += r.lanes) {
+            const sv = e.ld(.a, row * n + s) * decay + dx * e.ld(.b, bb + s);
+            e.st(.a, row * n + s, sv);
+            acc += sv * e.ld(.b, cb + s);
+        }
+        const y = k.sgSum(acc);
+        if (r.lane == 0) e.st(.b, row, y + e.ld(.d, 2 * heads + h) * xp);
+    }
+}
+
 /// `rmsnorm` over groups: flattened groups are the rows, u1 their width, u2 the
 /// groups per original row (the weight is u2*u1 wide).
 pub inline fn groupRmsnorm(e: Env) void {

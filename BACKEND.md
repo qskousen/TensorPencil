@@ -883,6 +883,7 @@ The LLM architectures `tp-llm` and tp-gui chat run, per backend.
 | **k2-horizon** (MoE + MoVA) | ✅ | ✅ | ✅ | ✅ | `k2_horizon{,_dev,_gpu,_cuda}.zig` |
 | **gemma3** (sandwich norms, dual RoPE) | ✅ | ✅ | ✅ | ✅ | `gemma3{,_gpu,_cuda}.zig` |
 | **gemma4** (per-layer geometry, factored RoPE) | ✅ | ✅ | ✅ | ✅ | `gemma4{,_gpu,_cuda}.zig` |
+| **nemotron_h_moe** (Mamba2 + MoE + NoPE attention; Nemotron-Labs-Image) | ✅ | ❌ | ✅ | ✅ | `nemotron_h{,_dev,_cuda}.zig` |
 
 - **qwen3** also runs the generalized `llama`/Mistral arch (un-permuted q/k at load,
   optional QK-norm, untied head, runtime vocab/eps); GGUF config-detect up to 64 layers.
@@ -903,6 +904,21 @@ The LLM architectures `tp-llm` and tp-gui chat run, per backend.
   host). CUDA routed GEMMs: grouped q8 GEMV up to 256 rows (q6_k only), else
   `hgemm_experts` (`TP_K2_EXPERT_GEMM=mmq|gemv` selects). Prompts use the model's own
   template; tools go through it and `<ifm|tool_call>` is parsed by `llm/tool_call.zig`.
+- **nemotron_h_moe** runs only as Nemotron-Labs-Image's writer (`nemotron-image`, not
+  `tp-llm` chat): block kinds from the per-block GGUF arrays, Mamba2 (`mamba2_conv_step`,
+  `mamba2_step` dual kernels), relu^2 experts routed on the device for every batch size
+  (`moe_route`, `quantize_q8_1`, `gemvx_dual_<fmt>_sdot`, `relu2`, `moe_combine`), any
+  block-quant expert dtype. Weights are pinned; when they do not fit, the expert banks of
+  the last MoE blocks stay in RAM and those blocks run their experts on the CPU
+  (`moe.forward`), as few as it takes (`TP_NEMOTRON_HOST_MOE=N` forces N). The L24SQ image decoder
+  runs on CUDA too (`l24sq_vit{,_dev,_cuda}.zig`: f32 weights in the f16 tower regime,
+  2-D rope as two `rope_half_span_pos` spans, a dual `tanh`), uploading its weights per
+  decode after the LM has released its own; codebook lookup and unpatchify stay on the
+  host. In tp-gui it is the `nemotron_image` pipeline family (`Session.generateNemotronImage`):
+  Studio shows Temperature in place of the sampler rows, progress counts code rows, and
+  Vulkan hosts refuse it at load. Gate: `nemotron-image --backend zig-cuda --check N`
+  against `--check-control N` (the CPU's own q8-vs-exact floor), and the gated
+  `nemotron_h_cuda` kernel tests.
 - **Safetensors chat models** (`llm/model_file.zig`): qwen35, and qwen3 in the
   configurations `qwen3.Config.detect` knows (RoPE theta is in no tensor), from an HF or
   ComfyUI export that kept its `lm_head` (or ties it, qwen3 below 8B). The embedded
@@ -1301,7 +1317,7 @@ One source, SPIR-V and PTX; the full list is `dual_table.entries`. By area:
 - converts: `f32_to_h16{,_pad}` · `f32_to_bf16_pad` · `h16_to_h16_pad` · `bf16_to_h16_pad` · `f16_to_f32`
 - modulation: `modulate` · `gated_add{,16}` · `rms_apply_mod{,_h16}` · `rms_apply_w` · `rms_partial` · `rms_combine`
 - rope: `rope_inter` · `rope_half{,_pos,_part}` · `rope_imrope{,_pos}` · `rope_vision{,_gemma4}`
-- row reductions (one subgroup per row): `rmsnorm` · `group_rmsnorm` · `gemv_rows_f32` (`Caps.f32Rows`) · `rms_mod` · `layernorm{,_h16}` · `ln_mod` · `l2norm_rows{,_g}` · `gn_stats{,_h16}` · `rowmax_i8`
+- row reductions (one subgroup per row): `rmsnorm` · `group_rmsnorm` · `gemv_rows_f32` (`dual_lin.f32RowsTakes`: f32 weights of at most 256 rows, a router, on both backends; CUDA ran them as a full sgemm before) · `rms_mod` · `layernorm{,_h16}` · `ln_mod` · `l2norm_rows{,_g}` · `gn_stats{,_h16}` · `rowmax_i8`
 - GroupNorm / VAE: `gn_combine` · `gn_apply{,_h16}` · `vae_norm` · `dup_up_add` · `bias_compact{,_h16}` · `bias_add_{f16,h16}` · `add_bias_rows{,_h16}` · `im2col` · `im2col_sd{,_h16}` · `im2col1d`
 - Mage-VAE: `dw_conv3` · `col_mean` · `mul_cols_sigmoid` · `nerf_feat` · `modulate_pr` · `gated_add_pr` · `layernorm_f32_{f16,bf16}` · `patch_scatter` · `win_gather` · `win_scatter`
 - softmax: `softmax_partial` · `softmax_combine`

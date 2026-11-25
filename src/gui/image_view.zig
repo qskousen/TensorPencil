@@ -149,6 +149,8 @@ var width_buf: [12]u8 = @splat(0);
 var height_buf: [12]u8 = @splat(0);
 var mp_buf: [12]u8 = @splat(0);
 var steps_buf: [8]u8 = @splat(0);
+/// An autoregressive family's sampling temperature (`Family.isAutoregressive`).
+var temp_buf: [8]u8 = "0.9".* ++ @as([5]u8, @splat(0));
 var cfg_buf: [8]u8 = @splat(0);
 // Wide enough to type any u64 (20 digits + null): the queue count is
 // deliberately uncapped, see `generate`.
@@ -586,7 +588,9 @@ fn renderForm(cfg: *config.Config, u: *const models.Union, fam: ?model_spec.Fami
     renderSizeSection(cfg);
     renderSamplingSection(cfg, fam);
     renderLoraSection(cfg, &u.cat, fam);
-    renderAdvancedSection(cfg, cb);
+    // Prompt syntax, compat, conditioning noise and steering all act on an encoder's
+    // conditioning or a sampler, neither of which an autoregressive family has.
+    if (fam == null or !fam.?.isAutoregressive()) renderAdvancedSection(cfg, cb);
 }
 
 /// Last frame's composer height, so this frame can reserve it. Seeded with a
@@ -977,9 +981,9 @@ fn renderLive(im: *const Image, bw: f32, bh: f32, big: bool) void {
 
     var buf: [64]u8 = undefined;
     const status = switch (im.status()) {
-        .suspended => std.mem.print(&buf, "paused · step {d}/{d}", .{ done, total }) catch "paused",
+        .suspended => std.mem.print(&buf, "paused · {s} {d}/{d}", .{ model_spec.progressUnit(im.info.family), done, total }) catch "paused",
         .pending => "queued",
-        else => std.mem.print(&buf, "step {d} / {d}", .{ done, total }) catch "…",
+        else => std.mem.print(&buf, "{s} {d} / {d}", .{ model_spec.progressUnit(im.info.family), done, total }) catch "…",
     };
     liveCaption(im, metaText(im, status), bw);
 }
@@ -1188,6 +1192,7 @@ fn renderSizeSection(cfg: *config.Config) void {
 }
 
 fn renderSamplingSection(cfg: *config.Config, fam: ?model_spec.Family) void {
+    if (fam) |f| if (f.isAutoregressive()) return renderTemperatureSection(cfg);
     const off_grid = if (fam) |f|
         tp.pipeline.missesDistilledGrid(dvui.currentWindow().arena(), f, pipeline_map.toPipelineScheduler(f_scheduler)) catch false
     else
@@ -1227,6 +1232,20 @@ fn renderSamplingSection(cfg: *config.Config, fam: ?model_spec.Family) void {
         defer row.deinit();
         numChip(@src(), &cfg_buf, "cfg", 42, 0);
     }
+}
+
+/// An autoregressive family's sampling: no steps, guidance, sampler or schedule, only
+/// how freely each token is drawn.
+fn renderTemperatureSection(cfg: *config.Config) void {
+    var sum_buf: [48]u8 = undefined;
+    var sec = style.collapsibleBegin(@src(), "SAMPLING", &cfg.studio_open_sampling, .{
+        .summary = std.mem.print(&sum_buf, "temperature {s}", .{std.mem.sliceTo(&temp_buf, 0)}) catch "",
+    });
+    defer style.collapsibleEnd(&sec);
+    if (!sec.open()) return;
+    var row = rowBegin(@src(), 0, "Temperature");
+    defer row.deinit();
+    numChip(@src(), &temp_buf, "", 42, 0);
 }
 
 /// The per-image LoRA set.
@@ -1820,7 +1839,10 @@ fn renderComposer(cfg: *config.Config, ready: bool) void {
         // The negative is a second prompt, not a knob, so it sits in the same frame
         // rather than in a section. It only bites when guidance is above 1, and
         // Expand mode never hands it to the chat model.
-        entry(.negative, &negative_buf, "Negative prompt (needs guidance above 1)", true, F.ui, C.text_dim);
+        // An autoregressive family has no guidance, so nothing reads a negative.
+        if (currentFamily(cfg)) |f| {
+            if (!f.isAutoregressive()) entry(.negative, &negative_buf, "Negative prompt (needs guidance above 1)", true, F.ui, C.text_dim);
+        } else entry(.negative, &negative_buf, "Negative prompt (needs guidance above 1)", true, F.ui, C.text_dim);
         if (cfg.studio_expand and g_cb.last_expansion.len > 0) lastExpansion(g_cb.last_expansion);
     }
     if (cfg.studio_expand) expandRow(cfg);
@@ -1961,7 +1983,8 @@ fn generate(cfg: *const config.Config) void {
     // Empty is allowed: it encodes to the unconditional embedding, which is a
     // render the model can do and some workflows want.
     const prompt = std.mem.trim(u8, std.mem.sliceTo(&prompt_buf, 0), " \t\r\n");
-    const neg = std.mem.trim(u8, std.mem.sliceTo(&negative_buf, 0), " \t\r\n");
+    const autoregressive = if (currentFamily(cfg)) |f| f.isAutoregressive() else false;
+    const neg = if (autoregressive) "" else std.mem.trim(u8, std.mem.sliceTo(&negative_buf, 0), " \t\r\n");
     const idea = std.mem.trim(u8, std.mem.sliceTo(&idea_buf, 0), " \t\r\n");
 
     const dims = formDims(cfg);
@@ -1983,6 +2006,7 @@ fn generate(cfg: *const config.Config) void {
         .cond_noise_keep_norm = f_cond_keep_norm,
         .cond_noise_negative = condNegative(),
     };
+    if (autoregressive) params.temperature = std.math.clamp(parseFloat(&temp_buf, 0.9), 0.0, 2.0);
     // The toggle is the switch: an empty curve is off on the engine side too, so a
     // disabled section cannot leave a curve applied.
     if (f_cond_on) params.cond_noise.set(f_cond_curve.slice());

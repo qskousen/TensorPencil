@@ -233,6 +233,13 @@ pub const Policy = struct {
 
 pub const Force = enum { auto, grouped, mmq, dequant };
 
+/// Whether the dual `gemv_rows_f32` kernel takes an f32 weight at `m` rows: one subgroup
+/// a weight row, kept in cache across the m, which suits a skinny weight (a router) too
+/// short to fill a k-split GEMV.
+pub fn f32RowsTakes(w: Weight, m: usize) bool {
+    return w.rows <= 256 and w.cols % 4 == 0 and m <= 512;
+}
+
 /// DIAGNOSTIC: whether block-quant decode takes the dp4a kernels. Off sends every
 /// block quant through the f32 `gemv_q` kernel, which is the isolation for a wrong
 /// decode: the two differ only by the q8_1 activation quantization.
@@ -478,10 +485,10 @@ pub fn routeOf(comptime C: type, caps: C, w: Weight, m: usize, pol: Policy) ?Rou
         else if (caps.fp8F32())
             .gemm_fp8_f32
         else if (grouped) .gemv_fp8n else null,
-        .f32 => if (!caps.gemvF32())
-            .gemm_f32
-        else if (caps.f32Rows(w, m))
+        .f32 => if (caps.f32Rows(w, m))
             .gemv_f32_rows
+        else if (!caps.gemvF32())
+            .gemm_f32
         else if (m == 1)
             .gemv_f32
         else if (m <= dense_grouped_max and grouped) .gemv_f32n else .gemm_f32,

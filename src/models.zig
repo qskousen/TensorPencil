@@ -15,6 +15,12 @@ pub const taehv_cuda = @import("models/taehv_cuda.zig");
 pub const taehv_gpu = @import("models/taehv_gpu.zig");
 pub const vae_tiled = @import("models/vae_tiled.zig");
 pub const qwen3 = @import("models/qwen3.zig");
+pub const moe = @import("models/moe.zig");
+pub const ssm = @import("models/ssm.zig");
+pub const nemotron_h = @import("models/nemotron_h.zig");
+pub const nemotron_h_dev = @import("models/nemotron_h_dev.zig");
+pub const nemotron_h_cuda = @import("models/nemotron_h_cuda.zig");
+pub const nemotron_image = @import("models/nemotron_image.zig");
 pub const k2_horizon = @import("models/k2_horizon.zig");
 pub const k2_horizon_cuda = @import("models/k2_horizon_cuda.zig");
 pub const k2_horizon_gpu = @import("models/k2_horizon_gpu.zig");
@@ -185,8 +191,15 @@ pub const lora_gpu = @import("models/lora_gpu.zig");
 pub const lora_sd = @import("models/lora_sd.zig");
 pub const lora_adapter = @import("models/lora_adapter.zig");
 pub const lora_meta = @import("models/lora_meta.zig");
+/// Nemotron-Labs-Image's image tokenizer decoder: a grid of codebook indices to RGB.
+pub const l24sq_vit = @import("models/l24sq_vit.zig");
+pub const l24sq_vit_dev = @import("models/l24sq_vit_dev.zig");
+pub const l24sq_vit_cuda = @import("models/l24sq_vit_cuda.zig");
 
 test {
+    _ = l24sq_vit;
+    _ = l24sq_vit_dev;
+    _ = l24sq_vit_cuda;
     _ = lora;
     _ = lora_cuda;
     _ = lora_gpu;
@@ -254,6 +267,12 @@ test {
     _ = @import("models/gemma4v_vit_dev.zig");
     _ = @import("models/gemma4_vit_dev.zig");
     _ = qwen3_cuda;
+    _ = moe;
+    _ = ssm;
+    _ = nemotron_h;
+    _ = nemotron_h_dev;
+    _ = nemotron_h_cuda;
+    _ = nemotron_image;
     _ = k2_horizon;
     _ = k2_horizon_cuda;
     _ = k2_horizon_gpu;

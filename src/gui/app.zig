@@ -3041,13 +3041,14 @@ fn renderGenImage(im: *const mirror.Image, gi_idx: usize) void {
 
             var buf: [112]u8 = undefined;
             var tl = dvui.textLayout(@src(), .{}, .{ .expand = .horizontal });
+            const unit = model_spec.progressUnit(info.family);
             const status = switch (st_now) {
-                .suspended => std.mem.print(&buf, "⏸  Suspended at step {d}/{d} — resume to continue", .{ done, total }) catch "⏸ Suspended",
+                .suspended => std.mem.print(&buf, "⏸  Suspended at {s} {d}/{d} — resume to continue", .{ unit, done, total }) catch "⏸ Suspended",
                 .pending => "🖼  Queued…",
                 else => if (sps > 0)
-                    std.mem.print(&buf, "🖼  Generating…  step {d}/{d}  ·  {d:.2} s/step", .{ done, total, sps }) catch "Generating…"
+                    std.mem.print(&buf, "🖼  Generating…  {s} {d}/{d}  ·  {d:.2} s/{s}", .{ unit, done, total, sps, unit }) catch "Generating…"
                 else
-                    std.mem.print(&buf, "🖼  Generating…  step {d}/{d}", .{ done, total }) catch "Generating…",
+                    std.mem.print(&buf, "🖼  Generating…  {s} {d}/{d}", .{ unit, done, total }) catch "Generating…",
             };
             fonts.addRich(tl, status);
             tl.deinit();
@@ -3160,7 +3161,15 @@ fn genInfo(im: *const mirror.Image) void {
     var buf: [160]u8 = undefined;
     // Seed is assigned at scan time (never 0 here), so always show it. Once
     // done, append the average s/step (sampling only) and total wall time.
-    const meta = if (im.status() == .done) blk: {
+    // An autoregressive render has no steps to count: size, seed and wall time.
+    const autoregressive = std.mem.eql(u8, model_spec.progressUnit(info.family), "row");
+    const meta = if (autoregressive) blk: {
+        const total_s: f64 = if (info.start_ns > 0 and info.done_ns > info.start_ns) @as(f64, @floatFromInt(info.done_ns - info.start_ns)) / 1e9 else 0;
+        break :blk if (im.status() == .done)
+            std.mem.print(&buf, "{d}×{d}  ·  seed {d}  ·  {d:.1}s total", .{ w, h, info.req_seed, total_s }) catch ""
+        else
+            std.mem.print(&buf, "{d}×{d}  ·  seed {d}", .{ w, h, info.req_seed }) catch "";
+    } else if (im.status() == .done) blk: {
         const start = info.start_ns;
         const dn = info.done_ns;
         const first = info.first_step_ns;

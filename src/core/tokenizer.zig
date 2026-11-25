@@ -429,8 +429,10 @@ pub const Tokenizer = struct {
                 pretok = .qwen35;
             } else if (std.mem.eql(u8, pre, "k2-horizon")) {
                 pretok = .k2_horizon;
-            } else if (std.mem.eql(u8, pre, "tekken")) {
-                pretok = .tekken; // Mistral (Nemo etc.): case-split letter runs, single-digit
+            } else if (std.mem.eql(u8, pre, "tekken") or std.mem.eql(u8, pre, "pixtral")) {
+                // Mistral (Nemo etc.): case-split letter runs, single-digit. llama.cpp splits
+                // "pixtral" with llama3's regex, but those tokenizer.json files carry tekken's.
+                pretok = .tekken;
             } else if (!std.mem.eql(u8, pre, "qwen2")) {
                 std.log.warn("gguf pretokenizer '{s}' not implemented; using the qwen2 regex", .{pre});
             }

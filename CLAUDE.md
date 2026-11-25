@@ -246,7 +246,8 @@ var img = try sess.decode(x, lat_h, lat_w, .{}, null);   // latent -> RGB8
 ```
 
 **`generate` composed from the stages must be bit-identical to `Session.generate`**; a gated
-test compares the bytes. If they disagree, every measurement taken through the stages
+test compares the bytes. An autoregressive family (`Family.isAutoregressive`) has no stages:
+`generate` hands it to its own whole-render function. If they disagree, every measurement taken through the stages
 describes a model nobody renders with.
 
 `pipeline.Family` is one `Session` over every family, detected from the denoiser's own
@@ -265,6 +266,7 @@ tensor names (`detectFamily`), never from a flag.
 | `fibo2` | `models/fibo2.zig` | Qwen3-VL 4B, 15 taps | Flux 2's (either codec) |
 | `fibo` (1.5) | `models/fibo.zig` | SmolLM3 3B, every state | Wan 2.2 TI2V |
 | `minimax_h3_image` | `models/minimax_h3.zig`, no audio, PDD heads | H3's Qwen3-VL 32B | H3's encoder + single-frame ViT |
+| `nemotron_image` | none: a Nemotron-H LM writes codebook tokens (`models/nemotron_image.zig`) | the LM itself | L24SQ ViT |
 
 Weight formats (`models/quant_weight.zig` reads them all; BACKEND.md §7 has the matrix):
 

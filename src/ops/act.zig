@@ -49,6 +49,35 @@ pub fn geluTanh(xs: []f32) void {
     while (i < xs.len) : (i += 1) xs[i] = geluTanhScalar(xs[i]);
 }
 
+/// tanh(x) as 1 - 2/(e^{2x} + 1), which saturates cleanly at both ends.
+pub fn tanh(xs: []f32) void {
+    const one: Vec = @splat(1.0);
+    const two: Vec = @splat(2.0);
+    var i: usize = 0;
+    while (i + vlen <= xs.len) : (i += vlen) {
+        const x: Vec = xs[i..][0..vlen].*;
+        xs[i..][0..vlen].* = one - two / (vmath.expVec(two * x) + one);
+    }
+    while (i < xs.len) : (i += 1) xs[i] = std.math.tanh(xs[i]);
+}
+
+test "tanh matches std across the saturating range" {
+    var xs: [37]f32 = undefined;
+    for (&xs, 0..) |*x, i| x.* = (@as(f32, @floatFromInt(i)) - 18.0) * 0.5;
+    var want = xs;
+    for (&want) |*x| x.* = std.math.tanh(x.*);
+    tanh(&xs);
+    for (want, xs) |e, g| try std.testing.expectApproxEqAbs(e, g, 1e-6);
+}
+
+/// Squared ReLU, max(x, 0)^2.
+pub fn relu2(xs: []f32) void {
+    for (xs) |*x| {
+        const r = @max(x.*, 0);
+        x.* = r * r;
+    }
+}
+
 pub fn sigmoid(xs: []f32) void {
     var i: usize = 0;
     while (i + vlen <= xs.len) : (i += vlen) {

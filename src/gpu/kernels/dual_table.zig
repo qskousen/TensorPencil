@@ -638,6 +638,10 @@ pub const entries = [_]Entry{
     .{ .name = "embed_gather_q1_0", .wg = elem_wg },
     .{ .name = "embed_gather_q2_0_g64", .wg = elem_wg },
     .{ .name = "embed_gather_q2_0_g128", .wg = elem_wg },
+    .{ .name = "relu2", .wg = elem_wg },
+    .{ .name = "mamba2_conv_step", .wg = elem_wg },
+    .{ .name = "mamba2_step", .wg = row_wg, .kind = .rows },
+    .{ .name = "tanh", .wg = elem_wg },
 };
 
 pub fn get(comptime name: []const u8) Entry {
