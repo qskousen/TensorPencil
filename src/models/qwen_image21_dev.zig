@@ -10,9 +10,17 @@
 //! `d.ws` holds `x_d` (the pass's rows), `nrm_d`, `dlt_d`, `q_d`, `kj_d` / `vj_d`
 //! (joint keys and values, prefix rows first), `attn_d`, `mg_d` / `mu_d` (the FFN's
 //! gate and up halves) and `mv_d` (the table, `Table`).
+//!
+//! Both passes run over one or more lanes (`cfg_lanes.Lanes`), one per conditioning:
+//! each block runs for every lane before the next. Per lane are `x_d` and `lat_d`, the
+//! latent tokens the head overwrites with that lane's output (`Workspace.lane_fields`);
+//! the K/V cache is each lane's session's. The tables do not depend on the
+//! conditioning, and the target's embed reads only the latent, so it runs once, on lane
+//! 0, and every other lane copies the embedded rows.
 
 const std = @import("std");
 const qwen_image21 = @import("qwen_image21.zig");
+const cfg_lanes = @import("cfg_lanes.zig");
 
 /// Exact power-of-two prescale on V across the attention's f16 cast: Q and K are
 /// normed on the way in, V is not. Attention is linear in V, so this costs nothing.
@@ -52,23 +60,64 @@ pub const Table = struct {
 
 pub const Pass = enum { prefix, target };
 
-/// The prefix rows through every block, each block's keys and values kept.
-pub fn prefix(d: anytype, model: *const qwen_image21.DiT, cancel: ?*std.atomic.Value(bool)) !void {
+/// Weight bytes the largest block reads, the window a lockstep forward keeps
+/// (`cfg_lanes.weightBytes`).
+pub fn blockWeightBytes(model: *const qwen_image21.DiT) u64 {
+    var most: u64 = 0;
+    for (model.blocks) |*blk| most = @max(most, cfg_lanes.weightBytes(&blk.dev));
+    return most;
+}
+
+/// Whether a lane still needs its prefix pass.
+pub fn needsPrefix(d: anytype) bool {
+    return !d.sess.primed and d.sess.pre > 0;
+}
+
+pub fn anyNeedsPrefix(ls: anytype) bool {
+    for (ls.ds) |d| if (needsPrefix(d)) return true;
+    return false;
+}
+
+/// The prefix rows of every lane that `needsPrefix` through every block, each block's
+/// keys and values kept.
+pub fn prefix(ls: anytype, model: *const qwen_image21.DiT, cancel: ?*std.atomic.Value(bool)) !void {
+    try ls.each(loadPrefix, .{});
     for (model.blocks, 0..) |*blk, i| {
         if (cancel) |c| if (c.load(.acquire)) return error.Canceled;
-        try d.blockBegin(i);
-        try block(d, model.cfg, blk, i, .prefix);
+        // Weight prefetch, once for every lane.
+        try ls.ds[0].blockBegin(i);
+        try ls.each(prefixBlock, .{ model.cfg, blk, i });
     }
 }
 
+fn loadPrefix(d: anytype) !void {
+    if (needsPrefix(d)) try d.loadPrefix();
+}
+
+fn prefixBlock(d: anytype, cfg: qwen_image21.Config, blk: *const qwen_image21.Block, i: usize) !void {
+    if (needsPrefix(d)) try block(d, cfg, blk, i, .prefix);
+}
+
 /// One step's image rows: embed, every block against the cached prefix, the head.
-pub fn target(d: anytype, model: *const qwen_image21.DiT, cancel: ?*std.atomic.Value(bool)) !void {
+pub fn target(ls: anytype, model: *const qwen_image21.DiT, cancel: ?*std.atomic.Value(bool)) !void {
+    ls.select(0);
+    const d = ls.ds[0];
     try d.embed();
+    // Lane 0's buffer, which a lane swap leaves in place.
+    const x0 = d.ws.x_d;
+    for (ls.ds[1..], 1..) |dl, i| {
+        ls.select(i);
+        try dl.copy(dl.ws.x_d, x0, dl.rows(.target) * model.cfg.dim);
+    }
     for (model.blocks, 0..) |*blk, i| {
         if (cancel) |c| if (c.load(.acquire)) return error.Canceled;
         try d.blockBegin(i);
-        try block(d, model.cfg, blk, i, .target);
+        try ls.each(block, .{ model.cfg, blk, i, Pass.target });
     }
+    try ls.each(head, .{});
+}
+
+fn head(d: anytype) !void {
     try d.head();
 }
 

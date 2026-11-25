@@ -506,7 +506,8 @@ and `qwen_image21_text.zig`'s headers.
 
 Gates: `qwen-image21-cuda-test` / `qwen-image21-vk-test` (`--layers`, `--lat`, `--cap`,
 `--sigma`, a checkpoint path; two sigmas on one session, so the second reads the cached
-prefix), `wan-vae-test <qwen vae>`.
+prefix), `wan-vae-test <qwen vae>`. `cfg-lockstep-test <ckpt> --text-encoder P --vae P
+--backend B [--vram-budget G]` (lockstep against two forwards, bit for bit).
 
 
 ### 2N. Fibo 2.0 (single-stream DiT with a Perceiver and cross-attention, Qwen3-VL-4B, Flux 2's latent)
@@ -568,6 +569,9 @@ including its dynamic-shift schedule (`fibo.flow`). Silent conventions: `fibo.zi
 Gates: `fibo-cuda-test` / `fibo-vk-test` (`--double`, `--single`, `--lat`, `--text`,
 `--sigma`), `te-test --fibo`, `wan-vae-test 12 <Wan2.2_VAE>`, the toy forward fixture, the
 tokenizer corpus, the TI2V decode fixture and the gated real-encoder test.
+`cfg-lockstep-test <ckpt> --text-encoder P --vae P --backend B [--vram-budget G]`
+(lockstep against two forwards, bit for bit).
+
 ### 2I. DiT block weight-dtype support
 
 The CUDA columns hold for every family: one dispatcher, `lin_cuda`, routes each block
@@ -1179,7 +1183,7 @@ whole layers to the CPU instead. Per-step weight streaming is diffusion-only.
 |---|---|---|---|---|---|
 | pin-all weight residency | — | ✅ | ✅ | ✅ | all |
 | diffusion: pin what the budget holds, stream the rest, demote pins on a budget refusal (`gpu/weight_pin.zig`) | — | ✅ | ✅ | ✅ | every image family |
-| diffusion cfg: cond and uncond block by block in lockstep, so a streamed weight uploads once a step; taken when the pin plan streams more than the second lane costs, never under `min`; the step-2 replan then may lower the pin cap to leave a window the largest block's weights and one more weight fit in (`weight_pin.lockstepRoom`), from each family's `blockWeightBytes` (`models/cfg_lanes.zig`, `--cfg-lockstep`) | — | ✅ | ✅ | ✅ | SD1.5 / SDXL, krea2, Z-Image (its noise refiner runs once for both lanes), Anima, Mage-Flow, Fibo 2 (its noise refiner runs once for both lanes); every other family runs two forwards |
+| diffusion cfg: cond and uncond block by block in lockstep, so a streamed weight uploads once a step; taken when the pin plan streams more than the second lane costs, never under `min`; the step-2 replan then may lower the pin cap to leave a window the largest block's weights and one more weight fit in (`weight_pin.lockstepRoom`), from each family's `blockWeightBytes` (`models/cfg_lanes.zig`, `--cfg-lockstep`) | — | ✅ | ✅ | ✅ | SD1.5 / SDXL, krea2, Z-Image (its noise refiner runs once for both lanes), Anima, Mage-Flow, Fibo 2 (its noise refiner runs once for both lanes), Fibo 1.5 (its latent embed runs once), Qwen-Image 2.1 (the target pass, its embed once; the per-conditioning prefix passes prime in lockstep too); every other family runs two forwards |
 | `--cpu-layers` static split | ❌ | ❌ | ✅ | ✅ | qwen3/qwen35 |
 | `--offload-grow` dynamic offload | ❌ | ❌ | ✅ | ✅ | qwen3/qwen35 |
 | GUI-driven split (`autoOffload`/`settleTo`/`imageReclaim`) | — | ✅ | ✅ | ✅ | gemma3/gemma4/k2 |

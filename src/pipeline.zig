@@ -296,8 +296,8 @@ pub const LoraSpec = struct {
 /// How a cfg render runs its cond and uncond forwards: one after the other, or block by
 /// block in lockstep so a streamed weight is fetched once per step (`cfg_lanes`). Both
 /// give the same bits; `auto` takes lockstep when the pin plan streams more than the
-/// second lane costs. SD, krea2, Z-Image, Anima, Mage-Flow and Fibo 2 have a lockstep
-/// forward.
+/// second lane costs. SD, krea2, Z-Image, Anima, Mage-Flow, Fibo 2, Fibo 1.5 and
+/// Qwen-Image 2.1 have a lockstep forward.
 pub const CfgLockstep = enum { auto, on, off };
 
 pub const Options = struct {
@@ -2701,6 +2701,9 @@ pub const Denoiser = struct {
     fb15_vk: ?fibo_gpu.Session = null,
     fb15_vk_neg: ?fibo_gpu.Session = null,
     fb15_vk_ws: ?fibo_gpu.Workspace = null,
+    /// The negative session's lane when the two run in lockstep (`cfg_lanes`).
+    fb15_cu_lane: ?fibo_cuda.Workspace = null,
+    fb15_vk_lane: ?fibo_gpu.Workspace = null,
     fb_pre: ?fibo2.Prefix = null,
     fb_pre_neg: ?fibo2.Prefix = null,
     /// MiniMax-H3-Image's per-render state.
@@ -2749,6 +2752,9 @@ pub const Denoiser = struct {
     qi_vk: ?qwen_image21_gpu.Session = null,
     qi_vk_neg: ?qwen_image21_gpu.Session = null,
     qi_vk_ws: ?qwen_image21_gpu.Workspace = null,
+    /// The negative session's lane when the two run in lockstep (`cfg_lanes`).
+    qi_cu_lane: ?qwen_image21_cuda.Workspace = null,
+    qi_vk_lane: ?qwen_image21_gpu.Workspace = null,
     mi_cu: ?moss_image_cuda.Session = null,
     mi_cu_neg: ?moss_image_cuda.Session = null,
     mi_cu_ws: ?moss_image_cuda.Workspace = null,
@@ -2815,6 +2821,8 @@ pub const Denoiser = struct {
         if (self.fb15_vk) |*x| x.deinit(gpa, self.sess.gpu_ctx.?);
         if (self.fb15_vk_neg) |*x| x.deinit(gpa, self.sess.gpu_ctx.?);
         if (self.fb15_vk_ws) |*w| w.deinit(self.sess.gpu_ctx.?);
+        if (self.fb15_cu_lane) |*w| w.deinit(self.sess.cu_be.?);
+        if (self.fb15_vk_lane) |*w| w.deinit(self.sess.gpu_ctx.?);
         if (self.fb_pre) |*p| p.deinit(gpa);
         if (self.fb_pre_neg) |*p| p.deinit(gpa);
         if (self.fb_cu) |*x| x.deinit(gpa, self.sess.cu_be.?);
@@ -2846,6 +2854,8 @@ pub const Denoiser = struct {
         if (self.qi_vk) |*x| x.deinit(gpa, self.sess.gpu_ctx.?);
         if (self.qi_vk_neg) |*x| x.deinit(gpa, self.sess.gpu_ctx.?);
         if (self.qi_vk_ws) |*w| w.deinit(self.sess.gpu_ctx.?);
+        if (self.qi_cu_lane) |*w| w.deinit(self.sess.cu_be.?);
+        if (self.qi_vk_lane) |*w| w.deinit(self.sess.gpu_ctx.?);
         if (self.mi_cu) |*x| x.deinit(gpa, self.sess.cu_be.?);
         if (self.mi_cu_neg) |*x| x.deinit(gpa, self.sess.cu_be.?);
         if (self.mi_cu_ws) |*w| w.deinit(self.sess.cu_be.?);
@@ -3116,6 +3126,14 @@ pub const Denoiser = struct {
         const dit = &s.models.qwen_image21.dit;
         std.debug.assert(v_out.len == dit.cfg.out_ch * self.lat_h * self.lat_w);
         std.debug.assert(latent.len == v_out.len);
+        if (self.qi_cu_lane) |*lane| {
+            try qwen_image21_cuda.forwardLanes(dit, s.cu_be.?, &.{ &self.qi_cu.?, &self.qi_cu_neg.? }, &self.qi_cu_ws.?, lane[0..1], s.io, gpa, &.{ v_out, self.v_neg.? }, latent, sigma, cancel);
+            return sampler.applyCfg(v_out, self.v_neg.?, self.cfg);
+        }
+        if (self.qi_vk_lane) |*lane| {
+            try qwen_image21_gpu.forwardLanes(dit, s.gpu_ctx.?, &.{ &self.qi_vk.?, &self.qi_vk_neg.? }, &self.qi_vk_ws.?, lane[0..1], s.io, gpa, &.{ v_out, self.v_neg.? }, latent, sigma, cancel);
+            return sampler.applyCfg(v_out, self.v_neg.?, self.cfg);
+        }
         if (self.qi_cu) |*cu| {
             const b = s.cu_be.?;
             try qwen_image21_cuda.forward(dit, b, cu, &self.qi_cu_ws.?, s.io, gpa, v_out, latent, sigma, cancel);
@@ -3153,6 +3171,14 @@ pub const Denoiser = struct {
         const s = self.sess;
         const dit = &s.models.fibo.dit;
         std.debug.assert(v_out.len == dit.cfg.channels * self.lat_h * self.lat_w and latent.len == v_out.len);
+        if (self.fb15_cu_lane) |*lane| {
+            try fibo_cuda.forwardLanes(dit, s.cu_be.?, &.{ &self.fb15_cu.?, &self.fb15_cu_neg.? }, &self.fb15_cu_ws.?, lane[0..1], s.io, gpa, &.{ v_out, self.v_neg.? }, latent, sigma, cancel);
+            return sampler.applyCfg(v_out, self.v_neg.?, self.cfg);
+        }
+        if (self.fb15_vk_lane) |*lane| {
+            try fibo_gpu.forwardLanes(dit, s.gpu_ctx.?, &.{ &self.fb15_vk.?, &self.fb15_vk_neg.? }, &self.fb15_vk_ws.?, lane[0..1], s.io, gpa, &.{ v_out, self.v_neg.? }, latent, sigma, cancel);
+            return sampler.applyCfg(v_out, self.v_neg.?, self.cfg);
+        }
         if (self.fb15_cu) |*cu| {
             const b = s.cu_be.?;
             try fibo_cuda.forward(dit, b, cu, &self.fb15_cu_ws.?, s.io, gpa, v_out, latent, sigma, cancel);
@@ -3530,7 +3556,8 @@ pub const Denoiser = struct {
     pub fn lockstep(self: *const Denoiser) bool {
         return self.sd_eps_neg != null or self.cu_lane != null or self.vk_lane != null or
             self.zi_cu_lane != null or self.zi_vk_lane != null or self.an_cu_lane != null or self.an_vk_lane != null or
-            self.mf_cu_lane != null or self.mf_vk_lane != null or self.fb_cu_lane != null or self.fb_vk_lane != null;
+            self.mf_cu_lane != null or self.mf_vk_lane != null or self.fb_cu_lane != null or self.fb_vk_lane != null or
+            self.fb15_cu_lane != null or self.fb15_vk_lane != null or self.qi_cu_lane != null or self.qi_vk_lane != null;
     }
 
     /// The window the pins leave a lockstep forward (`weight_pin.pinMeasured`), null when
@@ -8883,7 +8910,10 @@ pub const Session = struct {
                     d.qi_cu = try qwen_image21_cuda.Session.init(gpa, self.io, b, &m.dit, lat_h, lat_w, cond_pos.data, cond_pos.seq, sigmas);
                     if (cond_neg) |cn| d.qi_cu_neg = try qwen_image21_cuda.Session.init(gpa, self.io, b, &m.dit, lat_h, lat_w, cn.data, cn.seq, sigmas);
                     const pre_cap = @max(d.qi_cu.?.pre, if (d.qi_cu_neg) |n| n.pre else 0);
-                    d.qi_cu_ws = try qwen_image21_cuda.Workspace.init(b, &m.dit, lat_h * lat_w, pre_cap, self.actFor(.denoiser));
+                    const act = self.actFor(.denoiser);
+                    d.qi_cu_ws = try qwen_image21_cuda.Workspace.init(b, &m.dit, lat_h * lat_w, pre_cap, act);
+                    if (use_cfg and self.cfgLockstep(&d, qwen_image21_cuda.Workspace.laneBytes(&m.dit, lat_h * lat_w, pre_cap), qwen_image21_dev.blockWeightBytes(&m.dit)))
+                        d.qi_cu_lane = try qwen_image21_cuda.Workspace.initLane(b, &m.dit, lat_h * lat_w, pre_cap, act);
                 } else {
                     std.log.warn("Qwen-Image 2.1: this checkpoint's weight dtype has no CUDA GEMM path; the trunk runs on the CPU.", .{});
                 }
@@ -8894,7 +8924,10 @@ pub const Session = struct {
                     d.qi_vk = try qwen_image21_gpu.Session.init(gpa, self.io, gc, &m.dit, lat_h, lat_w, cond_pos.data, cond_pos.seq, sigmas);
                     if (cond_neg) |cn| d.qi_vk_neg = try qwen_image21_gpu.Session.init(gpa, self.io, gc, &m.dit, lat_h, lat_w, cn.data, cn.seq, sigmas);
                     const pre_cap = @max(d.qi_vk.?.pre, if (d.qi_vk_neg) |n| n.pre else 0);
-                    d.qi_vk_ws = try qwen_image21_gpu.Workspace.init(gc, &m.dit, lat_h * lat_w, pre_cap, self.actFor(.denoiser));
+                    const act = self.actFor(.denoiser);
+                    d.qi_vk_ws = try qwen_image21_gpu.Workspace.init(gc, &m.dit, lat_h * lat_w, pre_cap, act);
+                    if (use_cfg and self.cfgLockstep(&d, qwen_image21_gpu.Workspace.laneBytes(&m.dit, lat_h * lat_w, pre_cap, act), qwen_image21_dev.blockWeightBytes(&m.dit)))
+                        d.qi_vk_lane = try qwen_image21_gpu.Workspace.initLane(gc, &m.dit, lat_h * lat_w, pre_cap, act);
                 } else {
                     std.log.warn("Qwen-Image 2.1: this device or weight dtype has no Vulkan path; the trunk runs on the CPU.", .{});
                 }
@@ -8953,6 +8986,8 @@ pub const Session = struct {
                     d.fb15_cu = try fibo_cuda.Session.init(gpa, self.io, b, &m.dit, lat_h, lat_w, d.fb15_pos.?, d.fb15_text[0], sigmas, act);
                     if (d.fb15_neg) |n| d.fb15_cu_neg = try fibo_cuda.Session.init(gpa, self.io, b, &m.dit, lat_h, lat_w, n, d.fb15_text[1], sigmas, act);
                     d.fb15_cu_ws = try fibo_cuda.Workspace.init(b, &m.dit, lat_h * lat_w, text_cap, act);
+                    if (use_cfg and self.cfgLockstep(&d, fibo_cuda.Workspace.laneBytes(&m.dit, lat_h * lat_w, text_cap, act), fibo_dev.blockWeightBytes(&m.dit)))
+                        d.fb15_cu_lane = try fibo_cuda.Workspace.initLane(b, &m.dit, lat_h * lat_w, text_cap, act);
                 } else std.log.warn("Fibo 1.5: this checkpoint's weight dtype has no CUDA GEMM path; the trunk runs on the CPU.", .{});
             } else if (self.gpu_ctx) |gc| {
                 if (fibo_gpu.supported(gc, &m.dit)) {
@@ -8961,6 +8996,8 @@ pub const Session = struct {
                     d.fb15_vk = try fibo_gpu.Session.init(gpa, self.io, gc, &m.dit, lat_h, lat_w, d.fb15_pos.?, d.fb15_text[0], sigmas, act);
                     if (d.fb15_neg) |n| d.fb15_vk_neg = try fibo_gpu.Session.init(gpa, self.io, gc, &m.dit, lat_h, lat_w, n, d.fb15_text[1], sigmas, act);
                     d.fb15_vk_ws = try fibo_gpu.Workspace.init(gc, &m.dit, lat_h * lat_w, text_cap, act);
+                    if (use_cfg and self.cfgLockstep(&d, fibo_gpu.Workspace.laneBytes(&m.dit, lat_h * lat_w, text_cap, act), fibo_dev.blockWeightBytes(&m.dit)))
+                        d.fb15_vk_lane = try fibo_gpu.Workspace.initLane(gc, &m.dit, lat_h * lat_w, text_cap, act);
                 } else std.log.warn("Fibo 1.5: this checkpoint's weight dtype has no Vulkan path (or the device has no tensor cores); the trunk runs on the CPU.", .{});
             }
             return d;

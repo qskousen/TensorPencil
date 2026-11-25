@@ -190,6 +190,16 @@ pub const Single = struct {
     out: LinearW, // 5 dim -> dim
 };
 
+/// The linears a device forward runs in a double block.
+pub fn doubleLins(b: *const Double) [12]Weight {
+    return .{ b.img.q.w, b.img.k.w, b.img.v.w, b.txt.q.w, b.txt.k.w, b.txt.v.w, b.out.w, b.out_ctx.w, b.ff_in.w, b.ff_out.w, b.ffc_in.w, b.ffc_out.w };
+}
+
+/// The linears a device forward runs in a single block.
+pub fn singleLins(b: *const Single) [5]Weight {
+    return .{ b.attn.q.w, b.attn.k.w, b.attn.v.w, b.mlp.w, b.out.w };
+}
+
 pub const DiT = struct {
     arena: std.heap.ArenaAllocator,
     cfg: Config,
@@ -235,8 +245,8 @@ pub const DiT = struct {
         for (singles, 0..) |*b, i| b.* = try l.single(i);
 
         var dl: std.ArrayList(Weight) = .empty;
-        for (doubles) |*b| try dl.appendSlice(alloc, &.{ b.img.q.w, b.img.k.w, b.img.v.w, b.txt.q.w, b.txt.k.w, b.txt.v.w, b.out.w, b.out_ctx.w, b.ff_in.w, b.ff_out.w, b.ffc_in.w, b.ffc_out.w });
-        for (singles) |*b| try dl.appendSlice(alloc, &.{ b.attn.q.w, b.attn.k.w, b.attn.v.w, b.mlp.w, b.out.w });
+        for (doubles) |*b| try dl.appendSlice(alloc, &doubleLins(b));
+        for (singles) |*b| try dl.appendSlice(alloc, &singleLins(b));
         try dl.appendSlice(alloc, caption);
 
         var x_embedder = try l.linear("x_embedder", .{}, cfg.dim, cfg.channels);

@@ -7,9 +7,16 @@
 //! the block's projection is written over the second half of every text row's channels.
 //! The final layer runs on the host (`DiT.finalize`). Rows are addressed through
 //! `d.rows(buf, row0, n, width)`, a view.
+//!
+//! `body` runs over one or more lanes (`cfg_lanes.Lanes`), one per conditioning: each
+//! block runs for every lane before the next, and only `x_d` is per lane
+//! (`Workspace.lane_fields`). The latent embed reads nothing a conditioning changes, so
+//! it runs once, on lane 0, and every other lane copies the image rows to its own text
+//! offset.
 
 const std = @import("std");
 const fibo = @import("fibo.zig");
+const cfg_lanes = @import("cfg_lanes.zig");
 
 const T = fibo.Table;
 
@@ -23,28 +30,57 @@ pub fn streamDtFor(want: Act) Act {
     return @import("lin.zig").streamAct(Act, want);
 }
 
-pub fn body(d: anytype, model: *const fibo.DiT, cancel: ?*std.atomic.Value(bool)) !void {
-    const cfg = model.cfg;
-    const ws = d.ws;
-    const dim = cfg.dim;
-    const nt = d.nText();
-    const ni = d.nImg();
-    const t: T = .{ .dim = dim, .n_double = cfg.n_double, .n_single = cfg.n_single };
+/// Weight bytes the largest block reads, the window a lockstep forward keeps
+/// (`cfg_lanes.weightBytes`). The caption projections are the session's.
+pub fn blockWeightBytes(model: *const fibo.DiT) u64 {
+    var most: u64 = 0;
+    for (model.doubles) |*b| most = @max(most, cfg_lanes.weightBytes(&fibo.doubleLins(b)));
+    for (model.singles) |*b| most = @max(most, cfg_lanes.weightBytes(&fibo.singleLins(b)));
+    return most;
+}
 
-    try d.loadText(try d.rows(ws.x_d, 0, nt, dim));
-    try d.embed(try d.rows(ws.x_d, nt, ni, dim));
+pub fn body(ls: anytype, model: *const fibo.DiT, cancel: ?*std.atomic.Value(bool)) !void {
+    const cfg = model.cfg;
+    const dim = cfg.dim;
+    const ni = ls.ds[0].nImg();
+
+    ls.select(0);
+    const d = ls.ds[0];
+    const img = try d.rows(d.ws.x_d, d.nText(), ni, dim);
+    try d.embed(img);
+    // `img` is a view of lane 0's buffer, which a lane swap leaves in place.
+    for (ls.ds[1..], 1..) |dl, i| {
+        ls.select(i);
+        try dl.copy(try dl.rows(dl.ws.x_d, dl.nText(), ni, dim), img, ni * dim);
+    }
+    try ls.each(loadText, .{});
+    const t: T = .{ .dim = dim, .n_double = cfg.n_double, .n_single = cfg.n_single };
     for (model.doubles, 0..) |*b, i| {
         if (cancel) |c| if (c.load(.acquire)) return error.Canceled;
+        // Weight prefetch, once for every lane.
         try d.blockBegin(i);
-        try d.caption(i, try d.rows(ws.x_d, 0, nt, dim));
-        try double(d, cfg, b, t.double(i));
+        try ls.each(doubleBlock, .{ cfg, b, i, t.double(i) });
     }
     for (model.singles, 0..) |*b, i| {
         if (cancel) |c| if (c.load(.acquire)) return error.Canceled;
         try d.blockBegin(cfg.n_double + i);
-        try d.caption(cfg.n_double + i, try d.rows(ws.x_d, 0, nt, dim));
-        try single(d, cfg, b, t.single(i));
+        try ls.each(singleBlock, .{ cfg, b, cfg.n_double + i, t.single(i) });
     }
+}
+
+fn loadText(d: anytype) !void {
+    try d.loadText(try d.rows(d.ws.x_d, 0, d.nText(), d.model.cfg.dim));
+}
+
+/// Block `i`'s caption projection over the text rows, then the block.
+fn doubleBlock(d: anytype, cfg: fibo.Config, b: *const fibo.Double, i: usize, base: usize) !void {
+    try d.caption(i, try d.rows(d.ws.x_d, 0, d.nText(), cfg.dim));
+    try double(d, cfg, b, base);
+}
+
+fn singleBlock(d: anytype, cfg: fibo.Config, b: *const fibo.Single, i: usize, base: usize) !void {
+    try d.caption(i, try d.rows(d.ws.x_d, 0, d.nText(), cfg.dim));
+    try single(d, cfg, b, base);
 }
 
 /// The two streams' rows of `buf`, `width` wide.

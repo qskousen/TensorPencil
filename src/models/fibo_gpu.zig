@@ -7,6 +7,7 @@ const std = @import("std");
 const fibo = @import("fibo.zig");
 const fibo_text = @import("fibo_text.zig");
 const dev = @import("fibo_dev.zig");
+const cfg_lanes = @import("cfg_lanes.zig");
 const lin_gpu = @import("lin_gpu.zig");
 const attn_gpu = @import("attn_gpu.zig");
 const gpu = @import("tp_gpu").context;
@@ -194,6 +195,8 @@ fn stepTables(model: *const DiT, io: std.Io, gpa: std.mem.Allocator, sigma: f32,
     @memcpy(final, f);
 }
 
+/// Activation buffers, shared by both CFG branches, so sized for the longer text. A
+/// lockstep forward adds an `initLane` per session past the first.
 pub const Workspace = struct {
     x_d: Buf,
     nrm_d: Buf,
@@ -211,15 +214,17 @@ pub const Workspace = struct {
 
     const fields = [_][]const u8{ "x_d", "nrm_d", "dlt_d", "q_d", "k_d", "v_d", "attn_d", "mg_d", "mlp_d", "cat_d", "mv_d", "imgin_d" };
 
-    pub fn init(ctx: *gpu.Context, model: *const DiT, n_img: usize, text_cap: usize, act: gpu.Dt) !Workspace {
+    /// What a forward carries from one block to the next (`cfg_lanes`): the joint stream.
+    pub const lane_fields = .{"x_d"};
+
+    fn sizes(model: *const DiT, n_img: usize, text_cap: usize, act: gpu.Dt) [fields.len]usize {
         const cfg = model.cfg;
         const dim = cfg.dim;
         const hid = 4 * dim;
-        const seq = text_cap + n_img;
-        const rows = padRows(seq);
+        const rows = padRows(text_cap + n_img);
         const ab = act.bytes();
         const t: fibo.Table = .{ .dim = dim, .n_double = cfg.n_double, .n_single = cfg.n_single };
-        const sizes = [fields.len]usize{
+        return .{
             rows * dim * ab,
             rows * dim * ab,
             rows * dim * ab,
@@ -233,16 +238,40 @@ pub const Workspace = struct {
             t.len() * 4,
             n_img * cfg.channels * 4,
         };
+    }
+
+    pub fn init(ctx: *gpu.Context, model: *const DiT, n_img: usize, text_cap: usize, act: gpu.Dt) !Workspace {
+        var self = try create(ctx, model, n_img, text_cap, act, fields);
+        errdefer self.deinit(ctx);
+        const cfg = model.cfg;
+        self.attn = try attn_gpu.Scratch.init(ctx, text_cap + n_img, cfg.heads, cfg.heads, cfg.head_dim, attn_gpu.s_bytes_cap);
+        return self;
+    }
+
+    /// A workspace holding only `lane_fields`: a second session's lane for
+    /// `forwardLanes`.
+    pub fn initLane(ctx: *gpu.Context, model: *const DiT, n_img: usize, text_cap: usize, act: gpu.Dt) !Workspace {
+        return create(ctx, model, n_img, text_cap, act, lane_fields);
+    }
+
+    /// Device bytes `initLane` takes.
+    pub fn laneBytes(model: *const DiT, n_img: usize, text_cap: usize, act: gpu.Dt) u64 {
+        return cfg_lanes.laneBytes(Workspace, fields, sizes(model, n_img, text_cap, act));
+    }
+
+    /// A workspace with the buffers in `which` created, every other one and the
+    /// attention scratch empty.
+    fn create(ctx: *gpu.Context, model: *const DiT, n_img: usize, text_cap: usize, act: gpu.Dt, comptime which: anytype) !Workspace {
+        const z = sizes(model, n_img, text_cap, act);
         var self: Workspace = undefined;
-        var made: usize = 0;
-        errdefer inline for (fields, 0..) |name, i| {
-            if (i < made) ctx.tensorDestroy(&@field(self, name));
-        };
-        inline for (fields, sizes) |name, size| {
-            @field(self, name) = try ctx.tensorCreate(size);
-            made += 1;
+        inline for (fields) |name| @field(self, name) = .none;
+        self.attn = .none;
+        errdefer self.deinit(ctx);
+        inline for (fields, z) |name, size| {
+            inline for (which) |f| {
+                if (comptime std.mem.eql(u8, name, f)) @field(self, name) = try ctx.tensorCreate(size);
+            }
         }
-        self.attn = try attn_gpu.Scratch.init(ctx, seq, cfg.heads, cfg.heads, cfg.head_dim, attn_gpu.s_bytes_cap);
         inline for (.{ "x_d", "nrm_d", "dlt_d", "mg_d" }) |name| @field(self, name).dt = act;
         return self;
     }
@@ -255,18 +284,40 @@ pub const Workspace = struct {
 };
 
 pub fn forward(model: *const DiT, ctx: *gpu.Context, sess: *Session, ws: *Workspace, io: std.Io, gpa: std.mem.Allocator, out: []f32, x_lat: []const f32, sigma: f32, cancel: ?*std.atomic.Value(bool)) !void {
+    return forwardLanes(model, ctx, &.{sess}, ws, &.{}, io, gpa, &.{out}, x_lat, sigma, cancel);
+}
+
+/// `forward` for each of `sessions` over the same latent and sigma, block by block in
+/// lockstep (`cfg_lanes`); `spare[i]` is an `initLane` workspace for `sessions[i + 1]`.
+/// Each `outs[i]` is what `forward` with `sessions[i]` alone writes, bit for bit.
+pub fn forwardLanes(
+    model: *const DiT,
+    ctx: *gpu.Context,
+    sessions: []const *Session,
+    ws: *Workspace,
+    spare: []Workspace,
+    io: std.Io,
+    gpa: std.mem.Allocator,
+    outs: []const []f32,
+    x_lat: []const f32,
+    sigma: f32,
+    cancel: ?*std.atomic.Value(bool),
+) !void {
+    std.debug.assert(sessions.len == outs.len and sessions.len <= cfg_lanes.max_lanes and spare.len + 1 >= sessions.len);
     const cfg = model.cfg;
     const dim = cfg.dim;
-    const n_img = sess.n_img;
-    std.debug.assert(x_lat.len == cfg.channels * n_img and out.len == x_lat.len);
-    std.debug.assert(ws.x_d.dt == sess.txt_d.dt);
+    const s0 = sessions[0];
+    const n_img = s0.n_img;
+    std.debug.assert(x_lat.len == cfg.channels * n_img);
+    for (sessions, outs) |sess, out| std.debug.assert(out.len == x_lat.len and sess.lat_h == s0.lat_h and sess.lat_w == s0.lat_w and ws.x_d.dt == sess.txt_d.dt);
 
+    // Every session holds the same tables.
     var owned: ?[]f32 = null;
     defer if (owned) |b| gpa.free(b);
-    const step = sess.cached(sigma) orelse blk: {
-        owned = try gpa.alloc(f32, sess.table_len + 2 * dim);
-        try stepTables(model, io, gpa, sigma, owned.?[0..sess.table_len], owned.?[sess.table_len..]);
-        break :blk Step{ .table = owned.?[0..sess.table_len], .final = owned.?[sess.table_len..] };
+    const step = s0.cached(sigma) orelse blk: {
+        owned = try gpa.alloc(f32, s0.table_len + 2 * dim);
+        try stepTables(model, io, gpa, sigma, owned.?[0..s0.table_len], owned.?[s0.table_len..]);
+        break :blk Step{ .table = owned.?[0..s0.table_len], .final = owned.?[s0.table_len..] };
     };
     {
         const tok = try gpa.alloc(f32, x_lat.len);
@@ -277,18 +328,26 @@ pub fn forward(model: *const DiT, ctx: *gpu.Context, sess: *Session, ws: *Worksp
         try ctx.tensorUploadAt(ws.imgin_d, 0, std.mem.sliceAsBytes(tok));
     }
     try ctx.tensorUpload(ws.mv_d, std.mem.sliceAsBytes(step.table));
-    try lin_gpu.presize(ctx, sess.lin_plan, model.device_lins);
+    for (sessions) |sess| try lin_gpu.presize(ctx, sess.lin_plan, model.device_lins);
+
+    var ds: [cfg_lanes.max_lanes]Dev = undefined;
+    for (sessions, ds[0..sessions.len]) |sess, *d| d.* = .{ .model = model, .ctx = ctx, .sess = sess, .ws = ws };
+    var ls: cfg_lanes.Lanes(Dev, Workspace) = .{ .ds = ds[0..sessions.len], .ws = ws, .spare = spare };
+    defer ls.select(0);
 
     try ctx.beginBatch();
     errdefer if (ctx.batching) ctx.abortBatch();
-    try dev.body(Dev{ .model = model, .ctx = ctx, .sess = sess, .ws = ws }, model, cancel);
+    try dev.body(&ls, model, cancel);
     try ctx.endBatch();
-    if (ws.x_d.dt != .f32 and !try ctx.allFinite(ws.x_d, sess.seq * dim)) return error.NonFiniteActivation;
 
     const img = try gpa.alloc(f32, n_img * dim);
     defer gpa.free(img);
-    try ctx.downloadF32At(ws.x_d, sess.text_len * dim, img);
-    try model.finalLayer(io, gpa, out, img, step.final, n_img);
+    for (sessions, outs, 0..) |sess, out, i| {
+        ls.select(i);
+        if (ws.x_d.dt != .f32 and !try ctx.allFinite(ws.x_d, sess.seq * dim)) return error.NonFiniteActivation;
+        try ctx.downloadF32At(ws.x_d, sess.text_len * dim, img);
+        try model.finalLayer(io, gpa, out, img, step.final, n_img);
+    }
 }
 
 const Dev = struct {
@@ -316,6 +375,12 @@ const Dev = struct {
 
     pub fn embed(d: Dev, dst: Buf) !void {
         try d.sess.lin.linearAt(d.sess.lin_plan, dst, 0, d.ws.imgin_d, 0, d.sess.n_img, d.model.x_embedder.w, d.model.x_embedder.b);
+    }
+
+    /// `n` elements of `src` into `dst`, both at the stream dtype.
+    pub fn copy(d: Dev, dst: Buf, src: Buf, n: usize) !void {
+        std.debug.assert(dst.dt == src.dt);
+        try d.ctx.opElt(gpu.eltCopy(src.dt, dst.dt), src, dst, null, null, .{ .u0 = @intCast(n), .u2 = 0, .u3 = 0 }, n, 1, 1);
     }
 
     pub fn caption(d: Dev, i: usize, txt: Buf) !void {
