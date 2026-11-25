@@ -551,6 +551,28 @@ test "a denoiser-only checkpoint gets the first compatible file per slot, and re
     try testing.expectEqual(SideState.none, sideState(&cfg, &cat, .taesd));
 }
 
+test "the last family to be picked still adopts and remembers its sides" {
+    const gpa = testing.allocator;
+    var cat = try Catalog.fromEntries(gpa, &.{
+        ckptEntry("/m/fibo2/dev.safetensors", .fibo2, .{ .denoiser = true }),
+        sideEntry("/m/te/qwen3vl-4b.safetensors", &.{.{ .fibo2, .conditioner }}),
+        sideEntry("/m/vae/flux2-vae.safetensors", &.{.{ .fibo2, .decoder }}),
+        sideEntry("/m/vae/mage_flow_vae.safetensors", &.{.{ .fibo2, .decoder }}),
+    });
+    defer cat.deinit();
+    var cfg: Config = .{};
+    inline for (@typeInfo(Family).@"enum".field_names) |name| {
+        if (comptime !std.mem.eql(u8, name, "fibo2")) _ = cfg.familySidesMut(name).?;
+    }
+
+    selectCheckpoint(&cfg, &cat, "/m/fibo2/dev.safetensors");
+    try testing.expectEqualStrings("/m/te/qwen3vl-4b.safetensors", cfg.text_encoder.slice());
+    try testing.expectEqualStrings("/m/vae/flux2-vae.safetensors", cfg.vae.slice());
+    chooseSide(&cfg, &cat, .vae, "/m/vae/mage_flow_vae.safetensors");
+    try testing.expectEqualStrings("/m/vae/mage_flow_vae.safetensors", cfg.vae.slice());
+    try testing.expectEqualStrings("/m/vae/mage_flow_vae.safetensors", cfg.familySides("fibo2").?.vae.slice());
+}
+
 test "a bundled checkpoint uses its own parts until overridden, and 'bundled' clears the override" {
     const gpa = testing.allocator;
     var cat = try diffusionCatalog(gpa);

@@ -825,7 +825,8 @@ pub const FamilySides = struct {
     vae: PathBuf = .{},
     taesd: PathBuf = .{},
 };
-pub const max_family_sides = 8;
+const Family = @import("TensorPencil").pipeline.Family;
+pub const max_family_sides = @typeInfo(Family).@"enum".field_names.len;
 pub const FamilySidesList = FixedList(FamilySides, max_family_sides);
 
 /// What the studio last rendered with on one diffusion checkpoint, restored when that
@@ -1681,15 +1682,21 @@ pub const Config = struct {
         return null;
     }
 
-    /// The memory slot for `family`, created empty on first use. Null only when
-    /// the table is full, which takes more families than exist.
+    /// The memory slot for `family`, created empty on first use. A full table
+    /// gives up a slot whose name is no longer a family (a config from another
+    /// build), so null means `family` itself is not one.
     pub fn familySidesMut(self: *Config, family: []const u8) ?*FamilySides {
-        for (self.family_sides.items[0..self.family_sides.count]) |*f| if (std.mem.eql(u8, f.family.slice(), family)) return f;
-        if (self.family_sides.count >= max_family_sides) return null;
-        const f = &self.family_sides.items[self.family_sides.count];
+        const list = &self.family_sides;
+        for (list.items[0..list.count]) |*f| if (std.mem.eql(u8, f.family.slice(), family)) return f;
+        if (std.meta.stringToEnum(Family, family) == null) return null;
+        const f = if (list.count < max_family_sides) blk: {
+            list.count += 1;
+            break :blk &list.items[list.count - 1];
+        } else for (list.items[0..list.count]) |*f| {
+            if (std.meta.stringToEnum(Family, f.family.slice()) == null) break f;
+        } else return null;
         f.* = .{};
         f.family.set(family);
-        self.family_sides.count += 1;
         return f;
     }
 
@@ -2998,6 +3005,21 @@ test "model folders: add dedupes and caps, remove shifts, seed reads parents" {
     try std.testing.expectEqual(@as(usize, 4), fresh.model_dirs.count);
 }
 
+test "every family gets a side memory, taking a slot from a family that no longer exists" {
+    var c: Config = .{};
+    c.family_sides.count = max_family_sides;
+    for (c.family_sides.items[1..], 1..) |*f, i| f.family.set(@typeInfo(Family).@"enum".field_names[i]);
+    c.family_sides.items[0].family.set("retired_family");
+    c.family_sides.items[0].vae.set("/vae/old.safetensors");
+
+    const first = @typeInfo(Family).@"enum".field_names[0];
+    const f = c.familySidesMut(first).?;
+    try std.testing.expectEqual(&c.family_sides.items[0], f);
+    try std.testing.expectEqualStrings("", f.vae.slice());
+    try std.testing.expectEqual(max_family_sides, c.family_sides.count);
+    inline for (@typeInfo(Family).@"enum".field_names) |name| _ = c.familySidesMut(name).?;
+}
+
 test "family sides and class towers: get-or-create, remember, round-trip" {
     var c: Config = .{};
     try std.testing.expect(c.familySides("krea2") == null);
@@ -3008,6 +3030,7 @@ test "family sides and class towers: get-or-create, remember, round-trip" {
     try std.testing.expectEqual(@as(usize, 1), c.family_sides.count);
     _ = c.familySidesMut("krea2").?; // same slot, no growth
     try std.testing.expectEqual(@as(usize, 1), c.family_sides.count);
+    try std.testing.expect(c.familySidesMut("not_a_family") == null);
 
     try std.testing.expect(c.classTower("gemma4|5376") == null);
     c.rememberClassTower("gemma4|5376", "/lm/mmproj-31b.gguf");
