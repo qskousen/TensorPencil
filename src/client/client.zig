@@ -11,6 +11,7 @@ pub const models = @import("models.zig");
 pub const sync = @import("sync.zig");
 pub const sched = @import("sched.zig");
 pub const expand = @import("expand.zig");
+pub const civitai = @import("civitai.zig");
 
 test {
     _ = sync;
@@ -24,4 +25,5 @@ test {
     _ = hosts;
     _ = models;
     _ = expand;
+    _ = civitai;
 }

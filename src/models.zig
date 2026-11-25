@@ -184,6 +184,7 @@ pub const lora_cuda = @import("models/lora_cuda.zig");
 pub const lora_gpu = @import("models/lora_gpu.zig");
 pub const lora_sd = @import("models/lora_sd.zig");
 pub const lora_adapter = @import("models/lora_adapter.zig");
+pub const lora_meta = @import("models/lora_meta.zig");
 
 test {
     _ = lora;
@@ -191,6 +192,7 @@ test {
     _ = lora_gpu;
     _ = lora_sd;
     _ = lora_adapter;
+    _ = lora_meta;
     _ = minimax_h3_audio_cuda;
     _ = minimax_h3_audio_encode_cuda;
     _ = minimax_h3_vae_encode;

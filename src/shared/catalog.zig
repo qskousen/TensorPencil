@@ -27,6 +27,7 @@
 //! container under a name.
 const std = @import("std");
 const tp = @import("TensorPencil");
+const lora_meta = tp.models.lora_meta;
 const model_spec = @import("model_spec.zig");
 
 const pipeline = tp.pipeline;
@@ -106,6 +107,8 @@ pub const Lora = struct {
     fams: [family_count]bool = @splat(false),
     /// Base linears it patches, its rank, and the depth it reaches.
     info: model_spec.LoraInfo = .{},
+    /// What a prompt says to switch it on, as its header records it.
+    triggers: lora_meta.Triggers = .{},
 
     pub fn has(self: Lora, fam: Family) bool {
         return self.fams[@backingInt(fam)];
@@ -175,6 +178,7 @@ pub const Entry = struct {
             .vision = l.vision,
             .class = try a.dupe(u8, l.class),
         };
+        if (self.lora) |l| out.lora.?.triggers = try l.triggers.dupe(a);
         if (self.tower) |t| out.tower = .{
             .projector = try a.dupe(u8, t.projector),
             .arch = if (t.arch) |x| try a.dupe(u8, x) else null,
@@ -490,7 +494,7 @@ pub const Catalog = struct {
     /// meaning: `load` ignores unknown fields and `scan` reuses an entry whose
     /// size and mtime still match, so a new role would read as "this file can be
     /// nothing" on every cached entry and no rescan would fix it.
-    const index_version: u32 = 3;
+    const index_version: u32 = 4;
 
     /// What `load` demands of a cached entry beyond the format version: the
     /// fingerprint of the rules that produced it, so a new probe or a widened
@@ -765,7 +769,7 @@ pub fn probe(a: std.mem.Allocator, gpa: std.mem.Allocator, io: std.Io, path: []c
     // A LoRA is not a checkpoint and shares no tensor with one, so this is its
     // own pass rather than another `Component`.
     if (model_spec.loraScan(store)) |info| {
-        var l: Lora = .{ .info = info };
+        var l: Lora = .{ .info = info, .triggers = try lora_meta.fromStore(a, store) };
         inline for (@typeInfo(Family).@"enum".field_values) |value| {
             if (model_spec.loraFits(store, @fromBackingInt(value))) l.fams[value] = true;
         }
@@ -1281,7 +1285,8 @@ test "index round trip, and a rescan reuses unchanged files" {
     // shaped right and every one of them answers with the roles that build knew.
     // The version is the live one, so this keeps testing the rules stamp after a
     // hand bump instead of quietly retesting the version check.
-    const other_rules = try gpa.print("{{\"version\":{d},\"rules\":{d},\"entries\":[{{\"path\":\"/x.safetensors\",\"size\":1,\"mtime_ns\":1}}]}}",
+    const other_rules = try gpa.print(
+        "{{\"version\":{d},\"rules\":{d},\"entries\":[{{\"path\":\"/x.safetensors\",\"size\":1,\"mtime_ns\":1}}]}}",
         .{ Catalog.index_version, Catalog.rules_version +% 1 },
     );
     defer gpa.free(other_rules);
@@ -1408,3 +1413,30 @@ test "an id and the path it resolves to name the same file" {
     try testing.expect(cat.resolve(as_id) != null);
 }
 
+// The menu reads a LoRA's triggers from a merged catalog (`fromEntries`) of
+// catalogs that came over the wire, so both copies must keep them.
+test "a LoRA's trigger words survive the copy and the wire" {
+    const gpa = testing.allocator;
+    var words = [_][]const u8{ "xibalba", "ink wash" };
+    var src = try Catalog.fromEntries(gpa, &.{
+        .{ .path = "/models/loras/ink.safetensors", .size = 40, .mtime_ns = 1, .lora = .{
+            .triggers = .{ .words = &words, .source = .captions },
+        } },
+        .{ .path = "/models/loras/turbo.safetensors", .size = 41, .mtime_ns = 1, .lora = .{
+            .triggers = .{ .source = .metadata },
+        } },
+    });
+    defer src.deinit();
+    words[0] = "overwritten";
+
+    const json = try src.toWireJsonAlloc(gpa, true);
+    defer gpa.free(json);
+    var back = try Catalog.fromJson(gpa, json);
+    defer back.deinit();
+    const ink = back.entries[0].lora.?.triggers;
+    try testing.expectEqual(lora_meta.Source.captions, ink.source);
+    try testing.expectEqual(@as(usize, 2), ink.words.len);
+    try testing.expectEqualStrings("xibalba", ink.words[0]);
+    try testing.expectEqualStrings("ink wash", ink.words[1]);
+    try testing.expect(back.entries[1].lora.?.triggers.alwaysOn());
+}

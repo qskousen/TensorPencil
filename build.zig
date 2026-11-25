@@ -655,6 +655,7 @@ pub fn build(b: *std.Build) !void {
         "src/gui/status_bar.zig",
         "src/gui/image_view.zig",
         "src/gui/lora_schedule.zig",
+        "src/gui/lora_triggers.zig",
         "src/gui/model_lib.zig",
         "src/gui/system_offer.zig",
     }) |path| {
@@ -727,6 +728,13 @@ pub fn build(b: *std.Build) !void {
             .imports = &.{ .{ .name = "TensorPencil", .module = mod }, .{ .name = "serve", .module = serve_mod }, .{ .name = "shared", .module = shared_mod }, .{ .name = "client", .module = client_mod } },
             .spawns_serve = true,
             .tls = true,
+        },
+        .{
+            .name = "civitai-probe",
+            .desc = "Hash files as a host does and ask Civitai about each (one request per file)",
+            .root = "src/client/civitai_probe.zig",
+            .imports = &.{ .{ .name = "serve", .module = serve_mod }, .{ .name = "client", .module = client_mod } },
+            .install = false,
         },
     };
     for (probes) |p| {

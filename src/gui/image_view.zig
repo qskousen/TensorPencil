@@ -55,6 +55,8 @@ const hint = @import("hint.zig");
 const style = @import("style.zig");
 const bubbles = @import("bubbles.zig");
 const lora_schedule = @import("lora_schedule.zig");
+const lora_triggers = @import("lora_triggers.zig");
+const civitai = @import("client").civitai;
 const Expand = @import("client").hosts.Hosts.Expand;
 
 const C = style.C;
@@ -201,6 +203,8 @@ var f_lora_sched: [max_loras]Schedule = @splat(.always);
 /// The row whose schedule editor is open.
 var f_lora_editing: ?usize = null;
 var f_lora_n: usize = 0;
+/// A LoRA's second line starts under its name, past the checkbox.
+const lora_indent = 28;
 
 const Schedule = lora_schedule.Schedule;
 
@@ -457,6 +461,10 @@ pub const Callbacks = struct {
     llm: Llm = .{},
     /// The prompt Expand mode last wrote, "" before the first.
     last_expansion: []const u8 = "",
+    /// Civitai answers and lookups in flight, for the LoRA rows.
+    civitai: ?*const civitai.Lookups = null,
+    /// Look one LoRA up on Civitai. Only ever called from the user's click.
+    ask_civitai: ?*const fn (catalog.ModelId) void = null,
 };
 
 pub const Llm = struct {
@@ -1252,10 +1260,6 @@ fn renderLoraSection(cfg: *config.Config, cat: *const catalog.Catalog, fam: ?mod
         return;
     }
 
-    help(0, "Applied beside the model's weights, never merged in, so strength stays a dial. " ++
-        "These ride on the image you queue: change them and the next render picks them up " ++
-        "with no model reload.");
-
     // The noise level of each step this form would render, which is what a
     // schedule reads.
     const levels = blk: {
@@ -1266,28 +1270,42 @@ fn renderLoraSection(cfg: *config.Config, cat: *const catalog.Catalog, fam: ?mod
 
     var remove: ?usize = null;
     for (0..f_lora_n) |i| {
-        var item = dvui.box(@src(), .{ .dir = .vertical }, .{ .id_extra = i, .expand = .horizontal, .margin = .{ .h = 4 } });
+        var item = dvui.box(@src(), .{ .dir = .vertical }, .{ .id_extra = i, .expand = .horizontal, .margin = .{ .h = 6 } });
         defer item.deinit();
+        // Two lines, because one row of name, strength, schedule and Remove is
+        // wider than the form at its usual width and dvui clips the tail.
         {
             var row = dvui.box(@src(), .{ .dir = .horizontal }, .{ .expand = .horizontal });
             defer row.deinit();
 
             _ = dvui.checkbox(@src(), &f_lora_on[i], null, .{ .gravity_y = 0.5 });
-            // The file name, not the path: it sits next to a slider in a fixed
-            // width. Amber when the catalog has never seen the file, which is the
+            // Amber when the catalog has never seen the file, which is the
             // difference between "off" and "gone".
             const path = f_lora_path[i].slice();
             const known = cat.resolve(path) != null;
             var nb: [96]u8 = undefined;
-            dvui.labelNoFmt(@src(), style.ellipsize(&nb, cat.refName(path), F.ui, 200), .{}, .{
+            dvui.labelNoFmt(@src(), style.ellipsize(&nb, cat.refName(path), F.ui, 240), .{}, .{
                 .font = F.ui,
                 .color_text = .{ .color = if (known) C.text else C.amber },
                 .padding = .{},
                 .margin = .{ .x = 4, .w = 8 },
                 .gravity_y = 0.5,
-                .min_size_content = .{ .w = 200 },
-                .max_size_content = .width(200),
             });
+            if (dvui.buttonIcon(@src(), "remove", dvui.entypo.cross, .{}, .{}, .{
+                .gravity_x = 1.0,
+                .gravity_y = 0.5,
+                .min_size_content = .{ .w = 12, .h = 12 },
+                .color_text = .{ .color = C.text_dim },
+                .background = false,
+                .corners = R.chip,
+                .padding = dvui.Rect.all(3),
+                .margin = .{},
+            })) remove = i;
+        }
+        {
+            var row = dvui.box(@src(), .{ .dir = .horizontal }, .{ .expand = .horizontal, .margin = .{ .x = lora_indent, .y = 2 } });
+            defer row.deinit();
+
             _ = dvui.sliderEntry(@src(), "{d:0.2}", .{
                 .value = &f_lora_strength[i],
                 .min = -1.0,
@@ -1297,8 +1315,18 @@ fn renderLoraSection(cfg: *config.Config, cat: *const catalog.Catalog, fam: ?mod
             if (lora_schedule.chip(@src(), i, f_lora_sched[i], levels)) {
                 f_lora_editing = if (f_lora_editing == i) null else i;
             }
-            if (bubbles.secondaryButton(@src(), i, "Remove", true)) remove = i;
         }
+        if (cat.resolve(f_lora_path[i].slice())) |e| if (e.lora) |l| {
+            var row = dvui.box(@src(), .{ .dir = .horizontal }, .{ .expand = .horizontal, .margin = .{ .x = lora_indent, .y = 2 } });
+            defer row.deinit();
+            const id = e.id();
+            const answer = if (g_cb.civitai) |c| c.store.get(id) else null;
+            const status: civitai.Status = if (g_cb.civitai) |c| c.status(id) else .idle;
+            const target: []u8 = if (cfg.studio_expand) &prefix_buf else &prompt_buf;
+            if (lora_triggers.render(@src(), i, l.triggers, answer, status, target) == .ask_civitai) {
+                if (g_cb.ask_civitai) |ask| ask(id);
+            }
+        };
         if (f_lora_editing == i) _ = lora_schedule.editor(@src(), i, &f_lora_sched[i], levels);
     }
     if (remove) |i| {
@@ -1354,7 +1382,6 @@ fn hasLora(path: []const u8) bool {
     }
     return false;
 }
-
 
 fn renderAdvancedSection(cfg: *config.Config, cb: Callbacks) void {
     var sum_buf: [96]u8 = undefined;
@@ -1841,7 +1868,7 @@ fn entry(part: Part, buf: []u8, placeholder: []const u8, multiline: bool, font: 
         .scroll_horizontal = !multiline,
         .break_lines = multiline,
     }, .{
-        .id_extra = @intFromEnum(part),
+        .id_extra = @backingInt(part),
         .expand = .horizontal,
         .background = false,
         .border = .{},

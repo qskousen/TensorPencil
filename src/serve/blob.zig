@@ -978,6 +978,20 @@ pub const Offers = struct {
     }
 };
 
+/// `GET /v1/pull/<id>/manifest`: what the host on `l` holds under that catalog
+/// id text, its whole-file digest included. Both in `a`.
+pub fn pullManifest(l: *link_mod.Link, id: []const u8, a: std.mem.Allocator) !struct { json: []const u8, man: Manifest } {
+    var target_buf: [320]u8 = undefined;
+    const target = try std.mem.print(&target_buf, "/v1/pull/{s}/manifest", .{id});
+    const resp = try httpc.requestInto(l, "GET", target, "", "", a, max_manifest_bytes);
+    if (resp.status == 404) return error.HostDoesNotHaveIt;
+    if (resp.status == 503) return error.HostBusy;
+    if (resp.status != 200) return error.ManifestRefused;
+    const man = try std.json.parseFromSliceLeaky(Manifest, a, resp.body, .{ .ignore_unknown_fields = true });
+    if (man.digest.len != 64) return error.BadManifest;
+    return .{ .json = resp.body, .man = man };
+}
+
 /// The client half of a pull: a host's `/v1/pull` on one end and a local
 /// `Store` on the other, so a pulled file gets every check a pushed one does
 /// (each chunk as it lands, the whole file at commit, the header before it is
@@ -1059,14 +1073,9 @@ pub const Fetcher = struct {
         var fba = std.heap.FixedBufferAllocator.init(self.scratch);
         var target_buf: [320]u8 = undefined;
 
-        const target = try std.mem.print(&target_buf, "/v1/pull/{s}/manifest", .{self.id});
-        const resp = try httpc.requestInto(l, "GET", target, "", "", fba.allocator(), max_manifest_bytes);
-        if (resp.status == 404) return error.HostDoesNotHaveIt;
-        if (resp.status == 503) return error.HostBusy;
-        if (resp.status != 200) return error.ManifestRefused;
-        const man_json = resp.body;
-        const man = try std.json.parseFromSliceLeaky(Manifest, fba.allocator(), man_json, .{ .ignore_unknown_fields = true });
-        if (man.digest.len != 64) return error.BadManifest;
+        const pulled = try pullManifest(l, self.id, fba.allocator());
+        const man_json = pulled.json;
+        const man = pulled.man;
         @memcpy(&self.hex, man.digest);
         const chunks = man.chunkCount();
         prog.bytes_total.store(man.size, .monotonic);

@@ -359,6 +359,9 @@ pub const ChipOpts = struct {
     /// wants less, so null keeps the bright default and a caller overrides it
     /// only to show the field is inert.
     text_input: ?Color = null,
+    /// The label is user or model text that may leave Latin, drawn through the
+    /// font run splitter.
+    rich: bool = false,
 };
 
 /// A small bordered pill: model names in the title bar, quick settings in the
@@ -391,12 +394,13 @@ pub fn chipEx(src: std.lang.SourceLocation, text: []const u8, o: ChipOpts, out: 
     {
         var row = dvui.box(@src(), .{ .dir = .horizontal }, .{ .gravity_x = 0.5, .gravity_y = 0.5 });
         defer row.deinit();
-        dvui.labelNoFmt(@src(), text, .{}, .{
+        const label: dvui.Options = .{
             .font = o.font,
             .color_text = .{ .color = o.text },
             .padding = .{},
             .gravity_y = 0.5,
-        });
+        };
+        if (o.rich) fonts.richLine(@src(), text, label) else dvui.labelNoFmt(@src(), text, .{}, label);
         if (o.dropdown) mark(@src(), .caret_down, 11, o.text, .{ .margin = .{ .x = 4 } });
     }
     const clicked = bw.clicked();

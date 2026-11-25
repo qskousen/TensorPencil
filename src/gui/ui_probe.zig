@@ -42,6 +42,7 @@ const queue_rail = @import("queue_rail.zig");
 const meter = @import("meter.zig");
 const status_bar = @import("status_bar.zig");
 const mirror = @import("client").mirror;
+const civitai = @import("client").civitai;
 const wire = @import("serve").wire;
 const image_view = @import("image_view.zig");
 const toast = @import("toast.zig");
@@ -186,7 +187,7 @@ const jobs = [_]queue_rail.Job{
 };
 
 var library = [_]queue_rail.LibraryItem{
-    .{ .id = 10, .host = "workshop" }, .{ .id = 11, .host = "lydia" }, .{ .id = 12, .host = "workshop" },
+    .{ .id = 10, .host = "workshop" }, .{ .id = 11, .host = "lydia" },    .{ .id = 12, .host = "workshop" },
     .{ .id = 13, .host = "lydia" },    .{ .id = 14, .host = "workshop" }, .{ .id = 15, .host = "lydia" },
 };
 
@@ -791,14 +792,24 @@ fn cannedCatalog(gpa: std.mem.Allocator) !catalog.Catalog {
     vae.side.set(.anima, .decoder);
     var taew: catalog.Entry = .{ .path = "/models/vae_approx/taew2_1.safetensors", .size = 1, .mtime_ns = 1 };
     taew.preview.fams[@backingInt(catalog.Family.krea2)] = true;
-    // Two SenseNova LoRAs, so the LoRA section draws with one row on and one
-    // still on offer in the add dropdown. Both of its states in one frame.
+    // SenseNova LoRAs, one for each kind of trigger line (none needed, caption
+    // words with CJK among them, a trainer-title guess Civitai has answered for,
+    // nothing known), plus one left on offer in the add dropdown.
     var turbo: catalog.Entry = .{ .path = "/models/loras/sensenovaU158BMot_8StepTurboLora.safetensors", .size = 1, .mtime_ns = 1 };
-    turbo.lora = .{ .info = .{ .targets = 294, .rank = 128, .depth = 42 } };
+    turbo.lora = .{ .info = .{ .targets = 294, .rank = 128, .depth = 42 }, .triggers = .{ .source = .metadata } };
     turbo.lora.?.fams[@backingInt(catalog.Family.sensenova)] = true;
     var style_lora: catalog.Entry = .{ .path = "/models/loras/sensenovaInkWash_v2.safetensors", .size = 1, .mtime_ns = 1 };
-    style_lora.lora = .{ .info = .{ .targets = 168, .rank = 64, .depth = 42 } };
+    style_lora.lora = .{ .info = .{ .targets = 168, .rank = 64, .depth = 42 }, .triggers = .{ .words = &ink_words, .source = .captions } };
     style_lora.lora.?.fams[@backingInt(catalog.Family.sensenova)] = true;
+    var titled: catalog.Entry = .{ .path = "/models/loras/sensenovaCarapace777.safetensors", .size = 2, .mtime_ns = 1 };
+    titled.lora = .{ .info = .{ .targets = 168, .rank = 32, .depth = 42 }, .triggers = .{ .words = &title_words, .source = .trainer_title } };
+    titled.lora.?.fams[@backingInt(catalog.Family.sensenova)] = true;
+    var unknown: catalog.Entry = .{ .path = "/models/loras/sensenovaDetailSlider.safetensors", .size = 3, .mtime_ns = 1 };
+    unknown.lora = .{ .info = .{ .targets = 168, .rank = 16, .depth = 42 } };
+    unknown.lora.?.fams[@backingInt(catalog.Family.sensenova)] = true;
+    var offered: catalog.Entry = .{ .path = "/models/loras/sensenovaPaperCut.safetensors", .size = 4, .mtime_ns = 1 };
+    offered.lora = .{ .info = .{ .targets = 168, .rank = 16, .depth = 42 } };
+    offered.lora.?.fams[@backingInt(catalog.Family.sensenova)] = true;
     return catalog.Catalog.fromEntries(gpa, &.{
         .{ .path = "/models/llm/Gemma-4-31B-it-Q4_K_M.gguf", .size = 1, .mtime_ns = 1, .llm = llm },
         .{ .path = "/models/llm/Gemma-4-Dark-Thoughts-31B.i1-Q4_K_S.gguf", .size = 1, .mtime_ns = 1, .llm = llm },
@@ -813,7 +824,23 @@ fn cannedCatalog(gpa: std.mem.Allocator) !catalog.Catalog {
         taew,
         turbo,
         style_lora,
+        titled,
+        unknown,
+        offered,
     });
+}
+
+const ink_words = [_][]const u8{ "ink wash", "水墨画", "sumi-e", "1girl" };
+const title_words = [_][]const u8{"XIBALBA"};
+const civitai_words = [_][]const u8{ "xibalba", "carapace armor, obsidian" };
+
+/// The Civitai answer the titled LoRA's row shows, as if the user had asked.
+var probe_civitai: civitai.Lookups = undefined;
+
+fn cannedCivitai() !void {
+    probe_civitai = civitai.Lookups.init(std.heap.smp_allocator, undefined, null, null);
+    const id = catalog.modelId("sensenovaCarapace777", 2, 0);
+    try probe_civitai.store.put(.{ .id = id, .found = true, .words = &civitai_words, .model = "CARAPACE777", .model_id = 1, .version_id = 2 });
 }
 
 /// Swap the settings probe onto SenseNova with one LoRA on (`--settings --lora`).
@@ -833,6 +860,9 @@ fn cannedLoraSelection(cfg: *config.Config) void {
         l.strength = 0.85;
         l.schedule.set("window:1-0.85");
     }
+    _ = cfg.addFamilyLora("sensenova", "/models/loras/sensenovaInkWash_v2.safetensors");
+    _ = cfg.addFamilyLora("sensenova", "/models/loras/sensenovaCarapace777.safetensors");
+    _ = cfg.addFamilyLora("sensenova", "/models/loras/sensenovaDetailSlider.safetensors");
 }
 
 // ------------------------------------------------------------------- studio
@@ -1138,6 +1168,7 @@ fn studioFrame() void {
                 .expand = noopExpand,
                 .llm = .{ .configured = true, .thinking = true },
                 .last_expansion = if (probe_cfg.studio_expand) canned_expansion else "",
+                .civitai = &probe_civitai,
             });
         }
 
@@ -1372,6 +1403,7 @@ pub fn main(init: std.process.Init) !void {
     // The studio needs a checkpoint selected for its architecture-dependent
     // rows; `--lora` puts it on SenseNova, the family the canned LoRAs are for.
     if (studio_mode) {
+        try cannedCivitai();
         if (lora_mode) {
             cannedLoraSelection(&probe_cfg);
             // The studio reads the family from the checkpoint FILE, and the

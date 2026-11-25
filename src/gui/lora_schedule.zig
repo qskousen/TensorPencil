@@ -95,8 +95,7 @@ pub fn editor(src: std.lang.SourceLocation, id: usize, s: *Schedule, levels: []c
             };
         };
     }
-    help("A schedule reads the noise level: 1 is pure noise, where the first step starts, " ++
-        "and 0 is the finished image. Keyed to it rather than to step numbers, so it holds at any step count.");
+    help("Noise level: 1 is the first step, 0 the finished image.");
 
     switch (s.*) {
         .always => {},

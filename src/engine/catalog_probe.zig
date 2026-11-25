@@ -60,6 +60,14 @@ pub fn main(init: std.process.Init) !void {
             inline for (@typeInfo(catalog.Family).@"enum".field_names, @typeInfo(catalog.Family).@"enum".field_values) |name, value| {
                 if (l.has(@fromBackingInt(value))) try out.print("    lora   fits {s}\n", .{name});
             }
+            const t = l.triggers;
+            if (t.alwaysOn()) {
+                try out.print("    lora   triggers: none needed ({t})\n", .{t.source});
+            } else if (t.words.len > 0) {
+                try out.print("    lora   triggers ({t}):", .{t.source});
+                for (t.words) |word| try out.print(" [{s}]", .{word});
+                try out.print("\n", .{});
+            }
         }
         if (e.note.len > 0) try out.print("    note   {s}\n", .{e.note});
     }

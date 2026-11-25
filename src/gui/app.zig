@@ -39,6 +39,8 @@ const turn_stats = @import("shared").turn_stats;
 const hosts = @import("client").hosts;
 const models = @import("client").models;
 const sync = @import("client").sync;
+const civitai = @import("client").civitai;
+const catalog = @import("shared").catalog;
 const mirror = @import("client").mirror;
 const save_image = @import("client").save_image;
 const wire = @import("serve").wire;
@@ -159,6 +161,7 @@ fn hostStatus(name: []const u8, e: *const config.HostEntry) config_view.HostStat
 }
 
 var g_sync: sync.Syncer = undefined;
+var g_civitai: civitai.Lookups = undefined;
 var g_sync_status: [160]u8 = undefined;
 
 fn hostSync(name: []const u8) config_view.HostSync {
@@ -234,11 +237,24 @@ fn pullPath(name: []const u8, id: []const u8, stem: []const u8) void {
     g_sync.startPull(name, entry, id, stem, dest) catch |err| std.log.err("fetching from {s}: {t}", .{ name, err });
 }
 
+/// The user asked Civitai about one LoRA: the first host up that holds the file
+/// hashes it.
+fn askCivitai(id: catalog.ModelId) void {
+    const row = g_models.byId(id) orelse return;
+    for (0..models.max_sources) |i| {
+        if (!models.has(row.on, i)) continue;
+        const s = g_hosts.slotByName(g_models.nameOf(i)) orelse continue;
+        if (!s.up()) continue;
+        g_civitai.start(id, s.remote.?.endpoint) catch |err| std.log.err("civitai lookup: {t}", .{err});
+        return;
+    }
+    toast.post(.warn, "No host holding this LoRA is connected, so it cannot be hashed for Civitai", .{});
+}
+
 fn firstModelDir() ?[]const u8 {
     for (g_config.model_dirs.slice()) |*d| if (d.path.opt()) |p| return p;
     return null;
 }
-
 
 /// Apply every frame the host emitted since last time, pull the pixels the
 /// mirror wants, persist what the host measured, and save finished renders.
@@ -266,6 +282,7 @@ fn shown(slot: usize, im: *mirror.Image) *const mirror.Image {
 fn pumpHost() void {
     g_hosts.pump(&g_config);
     g_sync.poll();
+    _ = g_civitai.poll();
     // A pulled file is on this disk but not in this machine's catalog until the
     // local host looks again; until it is, the id it was fetched by resolves
     // nowhere here.
@@ -708,6 +725,7 @@ pub fn run(init: std.process.Init) !void {
     g_config = config.Config.load(init.io, gpa, init.environ_map, g_config_path);
     if (model_override) |m| g_config.llm_model.set(m);
     g_sync = sync.Syncer.init(g_gpa, g_io);
+    g_civitai = civitai.Lookups.init(g_gpa, g_io, g_environ, wakeupFrame);
     g_hosts = try hosts.Hosts.init(g_gpa, g_io, g_environ, wakeupFrame, g_config_path, null);
     g_m = g_hosts.chatMirror();
     g_models = models.empty(g_gpa);
@@ -786,6 +804,7 @@ pub fn run(init: std.process.Init) !void {
         g_history.deinit(g_gpa);
         g_prompts.deinit(g_gpa);
         g_sync.deinit();
+        g_civitai.deinit();
         g_models.deinit();
         g_hosts.deinit();
         if (g_pending_text) |p| g_gpa.free(p);
@@ -1227,6 +1246,8 @@ fn studioBody() void {
                 .effort = g_hosts.chatMirror().state.reasoning_effort,
             },
             .last_expansion = g_hosts.last_expansion,
+            .civitai = &g_civitai,
+            .ask_civitai = askCivitai,
         });
     }
 
@@ -1769,6 +1790,7 @@ fn openHistory() void {
     // explicit --config redirects, so a throwaway config leaves nothing behind.
     const parent = std.Io.Dir.path.dirname(d) orelse ".";
     g_prompts.open(g_gpa, g_io, parent);
+    g_civitai.store.open(g_io, parent);
 }
 
 fn onNewConversation() void {
@@ -2968,7 +2990,6 @@ fn renderCallRun(imgs: []const wire.ImageId, n_calls: usize, slots: usize, raw: 
         .margin = .{ .h = 8 },
     });
 }
-
 
 /// Display size for an image: downscale so the longer side is `max`, never
 /// upscale. Sizing the widget to the actual (aspect-correct) dimensions avoids

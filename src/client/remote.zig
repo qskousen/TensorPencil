@@ -36,6 +36,9 @@ pub const Remote = struct {
     child: ?std.process.Child = null,
     /// The host's build as its `hello` gave it, empty from one that predates the field.
     version: []u8 = &.{},
+    /// Where it was reached, in `link.Endpoint`'s text form with any secret in
+    /// it: what a side job opens its own link with. gpa-owned.
+    endpoint: []u8 = &.{},
 
     /// Connect to a listening host: hello on the control link, then the events
     /// upgrade and the two threads. Blocks for the round trips; callers run
@@ -50,6 +53,8 @@ pub const Remote = struct {
         r.gen = h.gen;
         r.version = h.version;
         errdefer gpa.free(r.version);
+        r.endpoint = try gpa.print("{f}", .{ep});
+        errdefer gpa.free(r.endpoint);
 
         r.events = try link.connect(gpa, io, ep);
         errdefer r.events.close(gpa);
@@ -145,6 +150,7 @@ pub const Remote = struct {
         self.inbox.deinit(gpa);
         self.outbox.deinit(gpa);
         gpa.free(self.version);
+        gpa.free(self.endpoint);
         gpa.destroy(self);
     }
 
