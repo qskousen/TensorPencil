@@ -305,6 +305,9 @@ pub const Driver = struct {
     /// High-water mark of OUR unattributed card footprint (CUDA context, JIT'd
     /// modules, library workspaces, UI textures). See `applyMeterPolicy`.
     untracked_high_water: u64 = 0,
+    /// The shared-weight double count `applyMeterPolicy` last credited; the policy
+    /// re-resolves when the live count moves off it.
+    shared_credit: u64 = 0,
     last_retry_ns: i96 = 0,
     /// Written only under `diff_mu`.
     last_replan_ns: i96 = 0,
@@ -501,10 +504,13 @@ pub const Driver = struct {
         const tf: f32 = @floatFromInt(total);
         const llm_res: u64 = s.dev.deviceUsed();
         const diff_res: u64 = if (self.diffuser) |*d| d.vramBytes() else 0;
+        // A weight both engines hold is one buffer charged to each of them.
+        const twice = tp.gpu.cuda.shared_weights.doubleCounted();
+        self.shared_credit = twice;
         var card: vram.Card = .{
             .total = total,
             .foreign = null, // no NVML: degrade to the residual (conservative)
-            .ours_tracked = llm_res + diff_res,
+            .ours_tracked = (llm_res + diff_res) -| twice,
             .device_used = total -| mi.free,
         };
         if (sysmon.nvml()) |nv| {
@@ -523,7 +529,7 @@ pub const Driver = struct {
         const res = vram.resolve(.{ .fraction = self.limit }, card, self.untracked_high_water);
         self.untracked_high_water = res.untracked;
 
-        const available: u64 = res.tracked; // cap on LLM + diffusion TRACKED bytes
+        const available: u64 = res.tracked + twice; // cap on LLM + diffusion TRACKED bytes
         // The split handle stays a fraction of the CARD (that is what the meter draws),
         // clamped into what is actually ours to give away.
         const share: u64 = @min(@as(u64, @intFromFloat(self.split * tf)), available);
@@ -635,6 +641,7 @@ pub const Driver = struct {
         const busy = s.busy();
         defer self.llm_was_busy = busy;
         if (self.llm_was_busy != busy) return self.applyMeterPolicy();
+        if (tp.gpu.cuda.shared_weights.doubleCounted() != self.shared_credit) return self.applyMeterPolicy();
         self.retryUnsettledPlan();
     }
 

@@ -135,6 +135,14 @@ pub const ImageExpand = struct {
         return .{ .placeholder = ph, .pad = ph };
     }
 
+    /// The ChatML layout with a `time` row before the pads (Beers' clean image block).
+    pub fn chatmlTimed(tok: *const Tokenizer, time: u32) ?ImageExpand {
+        var e = chatml(tok) orelse return null;
+        e.prefix_buf[0] = time;
+        e.prefix_len = 1;
+        return e;
+    }
+
     /// Gemma 3 layout: `<start_of_image>` -> itself + `<image_soft_token>`×N +
     /// `<end_of_image>` (the template emits `<start_of_image>` as the single
     /// placeholder). Some conversions carry no `<image_soft_token>`; the rows'

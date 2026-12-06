@@ -236,7 +236,8 @@ const Renderer = struct {
                 .margin = .{},
                 .data_out = &wd,
             })) dvui.clipboardTextSet(c.body);
-            hint.hover(self.src, &wd, "Copy code");
+            // Not self.src: the hint's wrapper takes the button's id_extra, so the same src gives it the button's id.
+            hint.hover(@src(), &wd, "Copy code");
         }
 
         var tl = dvui.textLayout(self.src, .{}, .{

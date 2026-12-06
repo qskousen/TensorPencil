@@ -1176,6 +1176,67 @@ test "greedy generation produces valid tokens" {
     for (ids.items[prompt_len..]) |id| try std.testing.expect(id < qwen3.vocab_size);
 }
 
+// Beers' language model through the chat route (its template, tokenizer and the CPU
+// stepper) against the reference's own greedy text chat, fp32 on the CPU.
+test "Beers chats greedily as the reference does" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const tp_core = @import("tp_core");
+    const model_file = @import("model_file.zig");
+    const beers = @import("../models/beers.zig").testing;
+    const path = build_options.model_root ++ "/checkpoints/beers/beers_sft_bf16.safetensors";
+    try test_gate.requireModelFile(io, path);
+
+    var c = try tp_core.container.Container.open(gpa, io, path);
+    defer c.deinit();
+    var lm = try qwen3.CausalLM.load(gpa, c.store());
+    defer lm.deinit();
+    var tok = try model_file.tokenizer(gpa, &c);
+    defer tok.deinit();
+    var ct = (try model_file.template(gpa, &c)).?;
+    defer ct.deinit();
+    var fx = try tp_core.safetensors.SafeTensors.initFromSlice(gpa, beers.chat_fixture);
+    defer fx.deinit();
+
+    const logits = try gpa.alloc(f32, lm.cfg.vocab);
+    defer gpa.free(logits);
+    var name: [64]u8 = undefined;
+    for (beers.chat_cases) |case| {
+        errdefer std.debug.print("case {s}\n", .{case.name});
+        var ids: std.ArrayList(u32) = .empty;
+        defer ids.deinit(gpa);
+        const msgs = [_]@import("chat_template.zig").Message{.{ .role = .user, .content = case.prompt }};
+        try ct.renderIds(&tok, gpa, .{ .messages = &msgs, .enable_thinking = case.think }, &ids);
+        const prompt_len = ids.items.len;
+
+        // The first step's logits, at the reference's top 8.
+        {
+            var m = try CpuModel.init(gpa, io, &lm, .fixed(prompt_len));
+            defer m.deinit();
+            try m.step(io, ids.items, logits);
+            const top_ids = try beers.u32s(gpa, &fx, try std.fmt.bufPrint(&name, "{s}.top_ids", .{case.name}));
+            defer gpa.free(top_ids);
+            const top = try beers.f32s(gpa, &fx, try std.fmt.bufPrint(&name, "{s}.top_logits", .{case.name}));
+            defer gpa.free(top);
+            for (top_ids, top) |id, want| {
+                errdefer std.debug.print("token {d}: reference logit {d}, ours {d}\n", .{ id, want, logits[id] });
+                try std.testing.expectApproxEqAbs(want, logits[id], 2e-2);
+            }
+        }
+
+        const want = try beers.u32s(gpa, &fx, try std.fmt.bufPrint(&name, "{s}.greedy_ids", .{case.name}));
+        defer gpa.free(want);
+        const stopped = want.len < case.new_tokens;
+        const text_ids = if (stopped) want[0 .. want.len - 1] else want;
+        const opts: Options = .{ .max_new_tokens = case.new_tokens, .sampling = .{ .temperature = 0 } };
+        var m = try CpuModel.init(gpa, io, &lm, try capacityPlanFor(opts, prompt_len));
+        defer m.deinit();
+        const n = try generate(&m, &tok, io, gpa, &ids, opts, null);
+        try std.testing.expectEqualSlices(u32, text_ids, ids.items[prompt_len..][0..@min(n, text_ids.len)]);
+        try std.testing.expectEqual(text_ids.len, n);
+    }
+}
+
 test "prefillBatchOf honours a stepper's declared batch, else the gate constant" {
     // The bug this pins: a prefill loop that hardcodes `prefill_gate_chunk` silently
     // caps a stepper's own `prefill_chunk`, so raising that only inflates buffers

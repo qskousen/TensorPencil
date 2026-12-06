@@ -21,6 +21,10 @@ Needs jinja2 (e.g. /home/qt/genai/ai-toolkit/venv/bin/python).
 `--text-only` is for a template with no image or Bonsai-style variants (Qwen3's
 own): it skips the image cases and the two variant checks, and checks instead
 that thinking on and off render differently and that the tools reach the prompt.
+
+`--vl` is for a Qwen3-VL-style template: image cases kept, the two variant checks
+skipped, and the tools and the image placeholder must reach the prompt.
+`--primes-think` adds that thinking on and off render differently.
 """
 
 import json
@@ -247,8 +251,11 @@ def env():
 
 
 def main():
-    args = [a for a in sys.argv[1:] if a != "--text-only"]
-    text_only = len(args) != len(sys.argv) - 1
+    flags = {"--text-only", "--vl", "--primes-think"}
+    args = [a for a in sys.argv[1:] if a not in flags]
+    text_only = "--text-only" in sys.argv
+    vl = "--vl" in sys.argv
+    primes_think = "--primes-think" in sys.argv
     if len(args) != 2:
         raise SystemExit(__doc__)
     src_path, name = Path(args[0]), args[1]
@@ -288,6 +295,16 @@ def main():
     # default where the official Qwen 3.6 one drops them); what the corpus must
     # do is tell the settings apart at all.
     by_key = {c["key"]: c["expected"] for c in data["cases"]}
+    if primes_think and by_key[f"{name}__user_only__think_on"] == by_key[f"{name}__user_only__think_off"]:
+        raise SystemExit(f"no teeth: {name} renders the same with thinking on and off")
+    if vl:
+        if "get_weather" not in by_key[f"{name}__tools_decl"]:
+            raise SystemExit(f"no teeth: {name} drops the tool declarations")
+        if by_key[f"{name}__img_two"].count("<|image_pad|>") != 2:
+            raise SystemExit(f"no teeth: {name} does not place one image placeholder per image")
+        FIXTURES.write_text(json.dumps(data, indent=1, ensure_ascii=False) + "\n")
+        print(f"wrote {added} '{name}' cases to {FIXTURES.relative_to(REPO)} ({len(data['cases'])} total)")
+        return
     if text_only:
         if by_key[f"{name}__user_only__think_on"] == by_key[f"{name}__user_only__think_off"]:
             raise SystemExit(f"no teeth: {name} renders the same with thinking on and off")

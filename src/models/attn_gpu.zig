@@ -229,6 +229,112 @@ pub fn run(ctx: *gpu.Context, sc: *const Scratch, q: Buf, k: Buf, v: Buf, out: B
     }, null);
 }
 
+/// The head width the tensor-core pipeline tiles; narrower heads are zero-padded to it.
+pub const tile_hd = 128;
+
+/// What `runAny` runs: `q_rows` queries against `kv_rows` keys, each K/V head shared by
+/// `heads / kv_heads` queries, any head width up to `tile_hd`, no mask.
+pub const AnyShape = struct { q_rows: usize, kv_rows: usize, heads: usize, kv_heads: usize, hd: usize, scale: f32 };
+
+/// `runAny`'s scratch: `core`'s operands at the tile width, and when the head is
+/// narrower, the f32 planes it is padded through.
+pub const AnyScratch = struct {
+    core: Scratch,
+    qp: Buf = .none,
+    kp: Buf = .none,
+    vp: Buf = .none,
+    op: Buf = .none,
+    /// The shape it was sized for: `runAny` refuses a larger one.
+    q_cap: usize = 0,
+    kv_cap: usize = 0,
+    heads: usize = 0,
+    kv_heads: usize = 0,
+
+    pub const none: AnyScratch = .{ .core = .none };
+
+    pub fn init(ctx: *gpu.Context, q_cap: usize, kv_cap: usize, heads: usize, kv_heads: usize, hd: usize, cap: usize) !AnyScratch {
+        std.debug.assert(hd <= tile_hd);
+        if (!tensorCores(ctx)) return none;
+        var self: AnyScratch = .{
+            .core = try Scratch.initRect(ctx, q_cap, kv_cap, heads, kv_heads, tile_hd, cap),
+            .q_cap = q_cap,
+            .kv_cap = kv_cap,
+            .heads = heads,
+            .kv_heads = kv_heads,
+        };
+        errdefer self.deinit(ctx);
+        if (hd == tile_hd) return self;
+        const q_pad = std.mem.alignForward(usize, q_cap, 128);
+        const kv_pad = std.mem.alignForward(usize, kv_cap, 128);
+        self.qp = try ctx.tensorCreate(q_pad * heads * tile_hd * 4);
+        self.kp = try ctx.tensorCreate(kv_pad * kv_heads * tile_hd * 4);
+        self.vp = try ctx.tensorCreate(kv_pad * kv_heads * tile_hd * 4);
+        self.op = try ctx.tensorCreate(q_pad * heads * tile_hd * 4);
+        return self;
+    }
+
+    pub fn deinit(self: *AnyScratch, ctx: *gpu.Context) void {
+        self.core.deinit(ctx);
+        inline for (.{ &self.qp, &self.kp, &self.vp, &self.op }) |b| ctx.tensorDestroy(b);
+        self.* = none;
+    }
+};
+
+/// f32 q `[q_rows][heads * hd]` and k, v `[kv_rows][kv_heads * hd]` into `out`, which
+/// must hold `align(q_rows, 128)` rows. Without tensor cores, or with `scalar`, one
+/// thread per query and head (`attn_full` / `attn_cross`), which is no fit for a
+/// large image (see the module doc).
+pub fn runAny(ctx: *gpu.Context, sc: *const AnyScratch, q: Buf, k: Buf, v: Buf, out: Buf, sh: AnyShape, scalar: bool) !void {
+    if (scalar or !tensorCores(ctx)) {
+        if (sh.q_rows == sh.kv_rows) return ctx.opElt(.attn_full, q, k, v, out, .{
+            .u0 = @intCast(sh.q_rows),
+            .u1 = @intCast(sh.heads),
+            .u2 = @intCast(sh.kv_heads),
+            .u3 = @intCast(sh.hd),
+            .f0 = sh.scale,
+        }, sh.q_rows * sh.heads, 1, 1);
+        return ctx.opElt(.attn_cross, q, k, v, out, .{
+            .u0 = @intCast(sh.q_rows),
+            .u1 = @intCast(sh.heads),
+            .u2 = @intCast(sh.hd),
+            .u3 = @intCast(sh.kv_rows),
+            .u4 = @intCast(sh.kv_heads),
+            .f0 = sh.scale,
+        }, sh.q_rows * sh.heads, 1, 1);
+    }
+    // Past the sizing, the staging would write out of bounds with no error.
+    if (sh.q_rows > sc.q_cap or sh.kv_rows > sc.kv_cap or sh.heads != sc.heads or sh.kv_heads != sc.kv_heads) return error.ScratchTooSmall;
+    const c = &sc.core;
+    const core_shape: Core = .{ .q_rows = sh.q_rows, .kv_rows = sh.kv_rows, .heads = sh.heads, .kv_heads = sh.kv_heads, .hd = tile_hd };
+    if (sh.hd == tile_hd) {
+        try stageRect(ctx, q, k, v, c.qh, c.kh, c.v16, sh.q_rows, sh.kv_rows, sh.heads, sh.kv_heads, tile_hd, sh.scale);
+        return core(ctx, c.bufs(), c.qh, c.kh, c.v16, out, core_shape, null);
+    }
+    // Zero pads score nothing and add zero output columns, which the unpad drops.
+    const pads = [_]struct { src: Buf, dst: Buf, rows: usize, heads: usize }{
+        .{ .src = q, .dst = sc.qp, .rows = sh.q_rows, .heads = sh.heads },
+        .{ .src = k, .dst = sc.kp, .rows = sh.kv_rows, .heads = sh.kv_heads },
+        .{ .src = v, .dst = sc.vp, .rows = sh.kv_rows, .heads = sh.kv_heads },
+    };
+    for (pads) |p| try ctx.opElt(.head_pad, p.src, p.dst, null, null, .{
+        .u0 = @intCast(p.rows * p.heads * tile_hd),
+        .u1 = tile_hd,
+        .u2 = @intCast(sh.hd),
+        .u3 = @intCast(p.heads * sh.hd),
+        .u4 = 0,
+        .u5 = @intCast(p.heads),
+    }, p.rows * p.heads * tile_hd, 1, 1);
+    try stageRect(ctx, sc.qp, sc.kp, sc.vp, c.qh, c.kh, c.v16, sh.q_rows, sh.kv_rows, sh.heads, sh.kv_heads, tile_hd, sh.scale);
+    try core(ctx, c.bufs(), c.qh, c.kh, c.v16, sc.op, core_shape, null);
+    // `head_unpad` takes the head count in u4, where `head_pad` takes it in u5.
+    try ctx.opElt(.head_unpad, sc.op, out, null, null, .{
+        .u0 = @intCast(sh.q_rows * sh.heads * sh.hd),
+        .u1 = @intCast(sh.hd),
+        .u2 = tile_hd,
+        .u4 = @intCast(sh.heads),
+    }, sh.q_rows * sh.heads * sh.hd, 1, 1);
+}
+
 // --- tests -----------------------------------------------------------------
 
 const testing = std.testing;
@@ -253,6 +359,78 @@ test "gpu rectangular attention and the offset causal kernel match the CPU op" {
     // Qwen-Image 2.1's target pass: 256 queries after a prefix, 32 heads of 128. The
     // prefix lengths: none (square), a whole tile, and one that leaves the keys unaligned.
     for ([_]usize{ 0, 128, 20 }) |pre| try rectCase(gpa, ctx, pre);
+}
+
+test "gpu runAny matches the CPU op at narrow and grouped heads, both paths" {
+    const gpa = testing.allocator;
+    const ctx = try test_device.vulkanContext(gpa, testing.io);
+    defer ctx.deinit();
+    // Beers' head shapes: the low head (GQA 32/8 at 80), the high head and the tower
+    // (64), the post stack (48), and the LM at the tile width against a longer prefix.
+    const cases = [_]AnyShape{
+        .{ .q_rows = 130, .kv_rows = 130, .heads = 8, .kv_heads = 2, .hd = 80, .scale = 0 },
+        .{ .q_rows = 200, .kv_rows = 200, .heads = 4, .kv_heads = 4, .hd = 64, .scale = 0 },
+        .{ .q_rows = 96, .kv_rows = 96, .heads = 4, .kv_heads = 4, .hd = 48, .scale = 0 },
+        .{ .q_rows = 129, .kv_rows = 170, .heads = 8, .kv_heads = 2, .hd = 128, .scale = 0 },
+        .{ .q_rows = 1, .kv_rows = 41, .heads = 8, .kv_heads = 2, .hd = 128, .scale = 0 },
+    };
+    for (cases) |c0| {
+        var c = c0;
+        c.scale = 1.0 / @sqrt(@as(f32, @floatFromInt(c.hd)));
+        try anyCase(gpa, ctx, c);
+    }
+}
+
+fn anyCase(gpa: std.mem.Allocator, ctx: *gpu.Context, sh: AnyShape) !void {
+    const q_dim = sh.heads * sh.hd;
+    const kv_dim = sh.kv_heads * sh.hd;
+    const q_pad = std.mem.alignForward(usize, sh.q_rows, 128);
+    var prng = std.Random.DefaultPrng.init(sh.hd + sh.q_rows);
+    const rand = prng.random();
+    const q = try gpa.alloc(f32, sh.q_rows * q_dim);
+    defer gpa.free(q);
+    const k = try gpa.alloc(f32, sh.kv_rows * kv_dim);
+    defer gpa.free(k);
+    const v = try gpa.alloc(f32, sh.kv_rows * kv_dim);
+    defer gpa.free(v);
+    for (q) |*x| x.* = rand.floatNorm(f32);
+    for (k) |*x| x.* = rand.floatNorm(f32);
+    for (v) |*x| x.* = rand.floatNorm(f32);
+    const want = try gpa.alloc(f32, sh.q_rows * q_dim);
+    defer gpa.free(want);
+    try ops.attention.attention(testing.io, gpa, want, q, k, v, .{
+        .seq_q = sh.q_rows,
+        .seq_kv = sh.kv_rows,
+        .n_heads = sh.heads,
+        .n_kv_heads = sh.kv_heads,
+        .head_dim = sh.hd,
+        .causal = false,
+    });
+
+    var bufs: [4]Buf = @splat(.none);
+    defer for (&bufs) |*b| ctx.tensorDestroy(b);
+    bufs[0] = try ctx.tensorCreate(q_pad * q_dim * 4);
+    bufs[1] = try ctx.tensorCreate(sh.kv_rows * kv_dim * 4);
+    bufs[2] = try ctx.tensorCreate(sh.kv_rows * kv_dim * 4);
+    bufs[3] = try ctx.tensorCreate(q_pad * q_dim * 4);
+    try ctx.tensorUpload(bufs[0], std.mem.sliceAsBytes(q));
+    try ctx.tensorUpload(bufs[1], std.mem.sliceAsBytes(k));
+    try ctx.tensorUpload(bufs[2], std.mem.sliceAsBytes(v));
+    var sc = try AnyScratch.init(ctx, sh.q_rows, sh.kv_rows, sh.heads, sh.kv_heads, sh.hd, s_bytes_cap);
+    defer sc.deinit(ctx);
+    for ([_]bool{ true, false }) |scalar| {
+        if (!scalar and !tensorCores(ctx)) continue;
+        try ctx.beginBatch();
+        try runAny(ctx, &sc, bufs[0], bufs[1], bufs[2], bufs[3], sh, scalar);
+        try ctx.endBatch();
+        const got = try gpa.alloc(f32, sh.q_rows * q_dim);
+        defer gpa.free(got);
+        try ctx.tensorDownload(try ctx.view(bufs[3], 0, got.len * 4), std.mem.sliceAsBytes(got));
+        const rel = relL2(want, got);
+        errdefer std.debug.print("{any}, scalar {}: rel L2 {e:.3}\n", .{ sh, scalar, rel });
+        const bound: f64 = if (scalar) 1e-5 else 5e-3;
+        try testing.expect(rel < bound);
+    }
 }
 
 fn rectCase(gpa: std.mem.Allocator, ctx: *gpu.Context, pre: usize) !void {

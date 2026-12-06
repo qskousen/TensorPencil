@@ -146,6 +146,8 @@ pub fn componentFits(view: tp.weights.TensorView, fam: Family, comp: Component) 
             .sensenova => dims.len == 2 and dims[1] == models.sensenova.u15_8b.dim,
             // The language model's first Mamba input projection; widths are the GGUF's.
             .nemotron_image => dims.len == 2,
+            // Its own LM, in the same file.
+            .beers => dims.len == 2 and dims[1] == models.beers.Config.sft.lm.hidden,
             // The probe is a DeltaNet `A_log`, `[v_heads]`; `storeFits` checks the width.
             .moss_image => dims.len == 1,
             .sd15, .sdxl => dims.len == 1 and dims[0] == models.clip_text.clip_l.hidden,
@@ -175,7 +177,7 @@ pub fn componentFits(view: tp.weights.TensorView, fam: Family, comp: Component) 
             // release's single-frame decoder is the 1024-wide one.
             .minimax_h3 => dims.len == 2 and dims[1] != models.minimax_h3_vae.Config.image_decoder_dim,
             .minimax_h3_image => dims.len == 2 and dims[1] == models.minimax_h3_vae.Config.image_decoder_dim,
-            .sensenova => true,
+            .sensenova, .beers => true,
             // The codebook, `[codes][embed_dim]`.
             .nemotron_image => dims.len == 2,
         },
@@ -286,7 +288,7 @@ fn encoderConfig(fam: Family) ?tp.models.qwen3.Config {
         .minimax_h3, .minimax_h3_image => C.qwen3vl_32b_h3,
         // Not a Qwen3 encoder file: the depth check below is about a SIDE
         // encoder's layer count, and SenseNova has no side encoder to check.
-        .sd15, .sdxl, .sensenova, .moss_image, .nemotron_image => null,
+        .sd15, .sdxl, .sensenova, .moss_image, .nemotron_image, .beers => null,
     };
 }
 
@@ -522,7 +524,7 @@ fn loraSpec(fam: Family) ?LoraSpec {
             const t = m.minimax_h3.release_trunk;
             break :blk .{ .probe = "blocks.0.attn.qkv_proj", .in_dim = t.hidden, .out_dim = t.qkvDim(), .layers = @intCast(t.n_layers) };
         },
-        .sd15, .sdxl, .nemotron_image => null,
+        .sd15, .sdxl, .nemotron_image, .beers => null,
     };
 }
 
@@ -696,6 +698,17 @@ pub fn traits(fam: Family) Traits {
             .height = 1024,
             .steps = 1,
             .cfg = 1.0,
+        },
+        // The reference's own defaults: a 128x128 cell grid, 75 steps, cfg 4.
+        .beers => .{
+            .label = "Beers (pixel-space chat model)",
+            .short = "Beers",
+            .backends = &all_backends,
+            .no_decoder = true,
+            .width = 2048,
+            .height = 2048,
+            .steps = tp.models.beers.default_steps,
+            .cfg = tp.models.beers.default_cfg,
         },
         .sensenova => .{
             .label = "SenseNova U1.5 (pixel-space MoT)",

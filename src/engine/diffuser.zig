@@ -538,7 +538,9 @@ pub fn parseGenAttrs(attrs: []const u8, gi: *GenImage) void {
     }
 }
 
-fn applyGenAttr(key: []const u8, val: []const u8, gi: *GenImage) void {
+/// One `key=value` image-tool attribute onto `gi`, clamped; an unknown key or an
+/// unparsable value is ignored.
+pub fn applyGenAttr(key: []const u8, val: []const u8, gi: *GenImage) void {
     if (std.mem.eql(u8, key, "width")) {
         if (std.fmt.parseInt(usize, val, 10)) |n| gi.req_width = pipeline_map.clampDim(n) else |_| {}
     } else if (std.mem.eql(u8, key, "height")) {

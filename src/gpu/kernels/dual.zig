@@ -1114,6 +1114,7 @@ const bodies = .{
     .{ "mamba2_conv_step", elt.mamba2ConvStep },
     .{ "mamba2_step", rows.mamba2Step },
     .{ "tanh", elt.tanh },
+    .{ "add_row_scaled", elt.addRowScaled },
 };
 
 fn hasBody(comptime name: []const u8) bool {

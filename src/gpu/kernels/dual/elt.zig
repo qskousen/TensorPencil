@@ -456,6 +456,13 @@ pub inline fn tanh(e: Env) void {
     e.st(.a, i, 1.0 - 2.0 / (k.exp(2.0 * e.ld(.a, i)) + 1.0));
 }
 
+/// a += c[(i / u1) * u2] * b, one scalar per row read from a strided column. u0 = rows *
+/// u1, u1 = width, u2 = the scalar's row stride.
+pub inline fn addRowScaled(e: Env) void {
+    const i = k.elem(e) orelse return;
+    e.st(.a, i, e.ld(.a, i) + e.ld(.c, (i / e.u(1)) * e.u(2)) * e.ld(.b, i));
+}
+
 /// relu(a)^2 in place. u0 = n.
 pub inline fn relu2(e: Env) void {
     const i = k.elem(e) orelse return;

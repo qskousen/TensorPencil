@@ -20,6 +20,7 @@ const std = @import("std");
 const build_options = @import("build_options");
 const dtypes = @import("dtype.zig");
 const filemap = @import("filemap.zig");
+const file_origin = @import("file_origin.zig");
 const tensors = @import("tensor.zig");
 const safetensors = @import("safetensors.zig");
 
@@ -280,6 +281,7 @@ pub const Gguf = struct {
             if (try file.readPositionalAll(io, buf, 0) != buf.len) return error.ShortRead;
             var g = try initFromSlice(gpa, buf);
             g.owned = buf;
+            file_origin.registerFile(buf, file, io);
             return g;
         }
 
@@ -288,6 +290,7 @@ pub const Gguf = struct {
         filemap.willNeed(mapping);
         var g = try initFromSlice(gpa, mapping);
         g.mapping = mapping;
+        file_origin.registerFile(mapping, file, io);
         g.file = file;
         g.io = io;
         keep_file = true;
@@ -552,9 +555,15 @@ pub const Gguf = struct {
     }
 
     pub fn deinit(self: *Gguf) void {
-        if (self.owned) |b| self.gpa.free(b);
+        if (self.owned) |b| {
+            file_origin.unregister(b);
+            self.gpa.free(b);
+        }
         self.arena.deinit();
-        if (self.mapping) |m| filemap.unmap(m);
+        if (self.mapping) |m| {
+            file_origin.unregister(m);
+            filemap.unmap(m);
+        }
         if (self.file) |f| f.close(self.io.?);
         self.* = undefined;
     }

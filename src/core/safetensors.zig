@@ -10,6 +10,7 @@ const build_options = @import("build_options");
 const builtin = @import("builtin");
 const dtypes = @import("dtype.zig");
 const filemap = @import("filemap.zig");
+const file_origin = @import("file_origin.zig");
 const quants = @import("quants.zig");
 const tensors = @import("tensor.zig");
 
@@ -154,6 +155,7 @@ pub const SafeTensors = struct {
             if (try file.readPositionalAll(io, buf, 0) != buf.len) return error.ShortRead;
             var st = try initFromSlice(gpa, buf);
             st.owned = buf;
+            file_origin.registerFile(buf, file, io);
             return st;
         }
 
@@ -168,6 +170,7 @@ pub const SafeTensors = struct {
         filemap.willNeed(mapping);
         var st = try initFromSlice(gpa, mapping);
         st.mapping = mapping;
+        file_origin.registerFile(mapping, file, io);
         st.file = file;
         st.io = io;
         keep_file = true;
@@ -311,9 +314,15 @@ pub const SafeTensors = struct {
     }
 
     pub fn deinit(self: *SafeTensors) void {
-        if (self.owned) |b| self.gpa.free(b);
+        if (self.owned) |b| {
+            file_origin.unregister(b);
+            self.gpa.free(b);
+        }
         self.arena.deinit();
-        if (self.mapping) |m| filemap.unmap(m);
+        if (self.mapping) |m| {
+            file_origin.unregister(m);
+            filemap.unmap(m);
+        }
         if (self.file) |f| f.close(self.io.?);
         self.* = undefined;
     }
@@ -412,6 +421,65 @@ pub fn convertToF32(dt: DType, bytes: []const u8, out: []f32) ConvertError!void 
 // --- tests ---------------------------------------------------------------
 
 /// Build a minimal in-memory safetensors file for tests.
+/// One f32 tensor for `encodeF32`.
+pub const F32Entry = struct {
+    name: []const u8,
+    shape: []const usize,
+    data: []const f32,
+};
+
+/// The bytes of a safetensors file holding `entries` as F32, in order, for a test
+/// that builds weights in memory and loads them through the ordinary path.
+pub fn encodeF32(gpa: std.mem.Allocator, entries: []const F32Entry) ![]u8 {
+    var header: std.Io.Writer.Allocating = .init(gpa);
+    defer header.deinit();
+    const w = &header.writer;
+    try w.writeByte('{');
+    var off: usize = 0;
+    for (entries, 0..) |e, i| {
+        var n: usize = 1;
+        for (e.shape) |d| n *= d;
+        if (n != e.data.len) return error.ShapeMismatch;
+        if (i > 0) try w.writeByte(',');
+        try std.json.Stringify.value(e.name, .{}, w);
+        try w.writeAll(":{\"dtype\":\"F32\",\"shape\":[");
+        for (e.shape, 0..) |d, j| try w.print("{s}{d}", .{ if (j > 0) "," else "", d });
+        try w.print("],\"data_offsets\":[{d},{d}]}}", .{ off, off + n * 4 });
+        off += n * 4;
+    }
+    try w.writeByte('}');
+    const head = header.written();
+    const buf = try gpa.alloc(u8, 8 + head.len + off);
+    std.mem.writeInt(u64, buf[0..8], head.len, .little);
+    @memcpy(buf[8..][0..head.len], head);
+    var at: usize = 8 + head.len;
+    for (entries) |e| {
+        const b = std.mem.sliceAsBytes(e.data);
+        @memcpy(buf[at..][0..b.len], b);
+        at += b.len;
+    }
+    return buf;
+}
+
+test "encodeF32 round-trips through the parser" {
+    const gpa = std.testing.allocator;
+    const a = [_]f32{ 1, 2, 3, 4, 5, 6 };
+    const b = [_]f32{-0.5};
+    const bytes = try encodeF32(gpa, &.{
+        .{ .name = "x.\"q\"", .shape = &.{ 2, 3 }, .data = &a },
+        .{ .name = "y", .shape = &.{1}, .data = &b },
+    });
+    defer gpa.free(bytes);
+    var st = try SafeTensors.initFromSlice(gpa, bytes);
+    defer st.deinit();
+    const got = try st.get("x.\"q\"").?.toF32Alloc(gpa);
+    defer gpa.free(got);
+    try std.testing.expectEqualSlices(f32, &a, got);
+    try std.testing.expectEqualSlices(usize, &.{ 2, 3 }, st.get("x.\"q\"").?.info.shape.slice());
+    try std.testing.expectEqual(@as(f32, -0.5), try st.get("y").?.asScalarF32());
+    try std.testing.expectError(error.ShapeMismatch, encodeF32(gpa, &.{.{ .name = "z", .shape = &.{2}, .data = &b }}));
+}
+
 fn buildTestFile(gpa: std.mem.Allocator, header_json: []const u8, payload: []const u8) ![]u8 {
     const buf = try gpa.alloc(u8, 8 + header_json.len + payload.len);
     std.mem.writeInt(u64, buf[0..8], header_json.len, .little);

@@ -13,6 +13,9 @@
 //! follows the setting, and a reopened transcript runs under its last recorded
 //! prompt.
 //!
+//! `--no-share-weights` gives the chat model and the image model their own device
+//! copies of a checkpoint both load, the A/B for `gpu/cuda/shared_weights.zig`.
+//!
 //! `--step m:<text>` and `--step i:<prompt>` (repeatable) run after any
 //! `--message`/`--image`, one at a time in order, each posted only once the one
 //! before it has finished: the chat-then-image handover tp-gui users drive by
@@ -83,13 +86,15 @@ pub fn main(init: std.process.Init) !void {
             concurrent = true;
         } else if (std.mem.eql(u8, args[i], "--system-scenario")) {
             system_scenario = true;
+        } else if (std.mem.eql(u8, args[i], "--no-share-weights")) {
+            @import("TensorPencil").gpu.cuda.backend.share_weights = false;
         } else if (std.mem.eql(u8, args[i], "--step") and i + 1 < args.len and
             (std.mem.startsWith(u8, args[i + 1], "m:") or std.mem.startsWith(u8, args[i + 1], "i:")))
         {
             i += 1;
             try steps.append(arena, args[i]);
         } else {
-            std.debug.print("usage: driver-probe --config <file> [--message <text>] [--image <prompt>] [--step m:<text>|i:<prompt>]... [--timeout <s>] [--concurrent]\n", .{});
+            std.debug.print("usage: driver-probe --config <file> [--message <text>] [--image <prompt>] [--step m:<text>|i:<prompt>]... [--timeout <s>] [--concurrent] [--no-share-weights]\n", .{});
             return error.BadArgs;
         }
     }

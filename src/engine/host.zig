@@ -756,7 +756,7 @@ pub const Host = struct {
     /// time; the client refuses a call it already placed.
     fn reportImageCalls(self: *Host, s: *chat.Session, again: bool) void {
         var calls: std.ArrayList(chat.ImageCall) = .empty;
-        defer calls.deinit(self.gpa);
+        defer chat.freeCalls(self.gpa, &calls);
         const cfg = &self.drv.settings;
         const defaults: chat.CallDefaults = .{ .width = cfg.width, .height = cfg.height, .steps = cfg.steps };
         if (again) s.rescanImages(self.gpa, defaults, &calls) else s.scanNewImages(self.gpa, defaults, &calls);
@@ -1271,7 +1271,8 @@ pub const Host = struct {
         if (self.drv.diffuser) |*d| {
             const b = d.vramBreakdown();
             t.diff_te = b.te;
-            t.diff_dit = b.dit;
+            // A weight the chat model also holds is drawn once, on the chat side.
+            t.diff_dit = b.dit -| tp.gpu.cuda.shared_weights.doubleCounted();
             t.diff_latent = b.latent;
             t.diff_vae = b.vae;
             t.diff_off = d.streamedBytes();

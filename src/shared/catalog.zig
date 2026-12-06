@@ -752,6 +752,7 @@ pub fn probe(a: std.mem.Allocator, gpa: std.mem.Allocator, io: std.Io, path: []c
         const d = tp.llm.model_file.hfDims(store).?;
         const label = tp.llm.model_file.sizeLabel(arch, d) orelse try paramLabel(a, store);
         e.llm = try llmEntry(a, arch, d.width, d.blocks, label);
+        if (tp.llm.model_file.hfName(store)) |name| e.llm.?.class = try a.print("{s} {s}", .{ name, label });
     };
 
     if (pipeline.detectFamily(store)) |fam| {

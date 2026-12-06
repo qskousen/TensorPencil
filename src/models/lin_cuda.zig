@@ -110,6 +110,25 @@ pub fn actQuant(be: *Backend, p: Plan, w: Weight, m: usize) ops.matmul.ActQuant 
     };
 }
 
+/// `actQuant`, and for a dense route that stages an f32 input at 16 bits, that width:
+/// the reference for a device check holding dense weights to an exact CPU forward. Only
+/// f32 activation buffers, and only the routes below; any other is taken as exact.
+pub fn actRounding(be: *Backend, p: Plan, w: Weight, m: usize) ops.matmul.ActQuant {
+    const q = actQuant(be, p, w, m);
+    if (q.bits != 0) return q;
+    return .{ .half = switch (routeOn(be, p, w, m) orelse return q) {
+        .gemm_bf16 => if (bf16Tiles(be, w)) .bf16 else .f16,
+        // `Backend.operand16` of an f32 source and destination.
+        .h16_f16, .h16_bf16 => .f16,
+        else => .none,
+    } };
+}
+
+/// Whether a dense bf16 GEMM runs at bf16 operands; otherwise it converts to f16.
+fn bf16Tiles(be: *const Backend, w: Weight) bool {
+    return be.ctx.cc_major >= 8 and w.rows % 128 == 0 and w.cols % 32 == 0;
+}
+
 /// The route `w` takes as a batch; what a DiT plan takes at every row count.
 pub fn route(p: Plan, w: Weight) ?Route {
     return routeAt(p, w, 1);
@@ -584,7 +603,7 @@ pub fn exec(be: *Backend, r: dual_lin.Route, o: Opts, y: Buf, x: Buf, m: usize, 
         .gemm_f16 => try be.opMatmulF16(y, x, m, w.bytes, w.rows, w.cols, bias),
         // Ampere+ feeds raw bf16 straight to the tensor cores; older cards and shapes
         // off the tile take the f16 GEMM.
-        .gemm_bf16 => if (be.ctx.cc_major >= 8 and w.rows % 128 == 0 and w.cols % 32 == 0)
+        .gemm_bf16 => if (bf16Tiles(be, w))
             try be.opGemmBf16(y, x, m, w.bytes, w.rows, w.cols, bias)
         else
             try be.opMatmulBf16(y, x, m, w.bytes, w.rows, w.cols, zb),

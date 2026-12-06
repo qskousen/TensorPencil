@@ -16,6 +16,7 @@ const wire = @import("serve").wire;
 const link = @import("serve").link;
 const config = @import("shared").config;
 const catalog = @import("shared").catalog;
+const model_spec = @import("shared").model_spec;
 const remote = @import("remote.zig");
 const mirror = @import("mirror.zig");
 const sched = @import("sched.zig");
@@ -1158,7 +1159,7 @@ pub const Hosts = struct {
             self.takeAnswers(s);
             self.measure(s);
             self.cancelStrays(s);
-            self.takeModelCalls(s);
+            self.takeModelCalls(s, cfg);
             // A remote host's ids come from THIS machine's catalog, so a move
             // there is as much a reason to re-send as a move in its own.
             if (s.up() and s.entry != null and s.entry.?.remote() and s.settings_local_seq != local_seq) {
@@ -1536,7 +1537,7 @@ pub const Hosts = struct {
     /// the reply that asked. The host parses its own tool calls and queues
     /// none of them, so these are placed like any other render and can run on
     /// a machine other than the one carrying the conversation.
-    fn takeModelCalls(self: *Hosts, s: *Slot) void {
+    fn takeModelCalls(self: *Hosts, s: *Slot, cfg: *const config.Config) void {
         s.mirror.takeCalls(&self.calls);
         for (self.calls.items) |*c| {
             defer c.deinit(self.gpa);
@@ -1544,11 +1545,39 @@ pub const Hosts = struct {
             // A host says again what it has not seen answered, so the same call
             // arrives more than once; this client knows what it already took.
             if (self.alreadyTook(bind)) continue;
+            c.req.cfg = self.callCfg(cfg);
+            if (self.imageFamily(cfg)) |fam| {
+                const m: u32 = @intCast(fam.pixelMultiple(fam.spatialScale()));
+                c.req.width = snapTo(c.req.width, m);
+                c.req.height = snapTo(c.req.height, m);
+            }
             const ref = self.remember(c.req);
             const a = self.askedOf(ref) orelse continue;
             a.bind = bind;
         }
         self.calls.clearRetainingCapacity();
+    }
+
+    /// The guidance a render the chat model asked for runs at: the settings'
+    /// scale, or the image model's own when that is 0, as the Studio reads it.
+    /// The host cannot fill it: `cfg_scale` is not a host setting.
+    fn callCfg(self: *Hosts, cfg: *const config.Config) f32 {
+        if (cfg.cfg_scale > 0) return cfg.cfg_scale;
+        const fam = self.imageFamily(cfg) orelse return 1;
+        return model_spec.traits(fam).cfg;
+    }
+
+    /// The configured image model's family, from this machine's catalog.
+    fn imageFamily(self: *Hosts, cfg: *const config.Config) ?model_spec.Family {
+        const ref = cfg.diffusion_model.opt() orelse return null;
+        const e = self.local().mirror.catalog.resolve(ref) orelse return null;
+        return (e.ckpt orelse return null).family;
+    }
+
+    /// `v` to the nearest multiple of `m`, at least `m`: the model picks sizes
+    /// to 16 px, and a patch-2 family on 16 px cells takes 32.
+    fn snapTo(v: u32, m: u32) u32 {
+        return @max(m, (v + m / 2) / m * m);
     }
 
     /// Has this exact call already been placed by this client.
@@ -2318,6 +2347,26 @@ fn setCatalog(s: *Slot, entries: []const catalog.Entry) !void {
     s.mirror.catalog = c;
     s.mirror.catalog_rev = 1;
     s.mirror.catalog_seq += 1;
+}
+
+test "a render the chat model asks for takes the image model's own guidance unless the settings set one" {
+    var env: std.process.Environ.Map = .init(testing.allocator);
+    defer env.deinit();
+    var h = try newHosts(&env);
+    defer h.deinit();
+    var cfg: config.Config = .{};
+    try testing.expectEqual(@as(f32, 1), h.callCfg(&cfg));
+    try setCatalog(h.local(), &.{.{ .path = "/m/beers.safetensors", .size = 1, .mtime_ns = 1, .ckpt = .{ .family = .beers, .contents = .{} } }});
+    cfg.diffusion_model.set("/m/beers.safetensors");
+    try testing.expectEqual(model_spec.traits(.beers).cfg, h.callCfg(&cfg));
+    try testing.expect(h.callCfg(&cfg) != 1);
+    cfg.cfg_scale = 2.5;
+    try testing.expectEqual(@as(f32, 2.5), h.callCfg(&cfg));
+    try testing.expectEqual(model_spec.Family.beers, h.imageFamily(&cfg).?);
+    // 720 px is 45 Beers cells; it needs an even count.
+    try testing.expectEqual(@as(u32, 736), Hosts.snapTo(720, 32));
+    try testing.expectEqual(@as(u32, 1280), Hosts.snapTo(1280, 32));
+    try testing.expectEqual(@as(u32, 32), Hosts.snapTo(8, 32));
 }
 
 test "a remote host is not told settings until this machine's own catalog can name the files" {
@@ -3248,6 +3297,7 @@ test "a render the model asks for is placed like any other and reported back to 
     // The chat host is busy, so the model's render goes to the other machine.
     // That is the whole point: it used to be stuck on whoever held the chat.
     a.mirror.state.diff_busy = true;
+    cfg.cfg_scale = 3;
 
     try feedEvent(a, .{ .img_requested = .{ .calls = &.{
         .{ .msg = 1, .variant = 0, .index = 0, .req = .{ .prompt = .of("a lighthouse"), .width = 512, .height = 512, .steps = 8 } },
@@ -3267,6 +3317,8 @@ test "a render the model asks for is placed like any other and reported back to 
     const sent = (try sentRequest(&rb, arena.allocator(), 0)).img_enqueue;
     try testing.expectEqualStrings("a lighthouse", sent.prompt.reveal());
     try testing.expect(sent.client_ref != 0);
+    // The settings' guidance, which the host could not have filled.
+    try testing.expectEqual(@as(f32, 3), sent.cfg);
     // No recipe, so the host that renders it stamps its own saved settings
     // (sampler, conditioning noise and steering) at enqueue.
     try testing.expectEqual(@as(?wire.RenderParams, null), sent.params);

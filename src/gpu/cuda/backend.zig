@@ -17,6 +17,8 @@ const host_stamp = @import("../host_stamp.zig");
 const host_keyed = @import("../host_keyed.zig");
 const weight_pin = @import("../weight_pin.zig");
 const static_data = @import("tp_core").static_data;
+const file_origin = @import("tp_core").file_origin;
+const shared_weights = @import("shared_weights.zig");
 const kernels = @import("kernels.zig");
 const n_igemm_kinds = @typeInfo(kernels.IgemmKind).@"enum".field_names.len;
 const sage = @import("sage.zig");
@@ -104,6 +106,15 @@ pub var i8_route_force: ?I8Route = null;
 /// bottleneck" claim: `zimage-cuda-bench` times the op with this off and on, so
 /// the difference IS the two streaming passes' cost rather than an estimate.
 pub var bench_gemm_only: bool = false;
+
+/// A/B knob: the hand-PTX kernel `opGemm16LdDev` runs a 16-bit linear on. `pipe` is
+/// the cp.async-pipelined GEMM (sm_80 and `co % 128 == 0`, else `epi`), `epi` the
+/// older 128x128 GEMM with the store fused, `hgemm` that GEMM storing a padded plane
+/// `bias_compact` re-reads. Every one sums in the same order and stores the same bytes.
+pub const Gemm16Path = enum { pipe, epi, hgemm };
+pub var gemm16_path: Gemm16Path = .pipe;
+/// A/B knob: the pipe's tile, or null for `Backend.gemm16Tile`'s pick.
+pub var gemm16_tile: ?kernels.IgemmTile = null;
 
 /// Numeric kind of a cuBLASLt matmul plan: int8 A/B -> s32 D (32I compute) or
 /// f16 A/B -> f32 D (32F compute, HMMA). Both are the TN case with the same
@@ -352,6 +363,9 @@ pub const WeightNoise = @import("../weight_noise.zig").WeightNoise;
 /// block-per-row kernel that `qkNorm` otherwise keeps for a few wide rows.
 /// `dual-cuda-test` measures the two.
 pub var rms_dual: bool = true;
+/// Whether a raw checkpoint weight may share one device copy with the other
+/// backends in this process that load it (`shared_weights.zig`). Off for an A/B.
+pub var share_weights: bool = true;
 
 /// A/B knob for attention: true sends f32 operands `flash_attn` takes to the three-pass
 /// scores / softmax-stats / P@V pipeline instead, at the head widths that pipeline runs
@@ -680,6 +694,10 @@ pub const Backend = struct {
     prep_mods: std.AutoHashMapUnmanaged(usize, cu.CUfunction) = .empty, // keyed by cols
     /// `kernels.buildConvPipe` per (operand, output) dtype pair, built on first use.
     conv_pipe_fns: std.AutoHashMapUnmanaged(usize, cu.CUfunction) = .empty,
+    /// The 16-bit linear form of the same kernel per (operand, output, tile).
+    gemm16_pipe_fns: std.AutoHashMapUnmanaged(usize, cu.CUfunction) = .empty,
+    /// CTAs of the 128x128 pipe the device runs at once, 0 until first asked.
+    gemm16_slots: usize = 0,
     prep_owned: std.ArrayList(ctxmod.Module) = .empty,
     /// The hand-PTX GEMMs with the rescale fused, per `kernels.IgemmKind` and output dtype.
     fused_mods: [n_igemm_kinds]std.EnumArray(Dt, ?ctxmod.Module) = @splat(.initFill(null)),
@@ -977,6 +995,7 @@ pub const Backend = struct {
         inline for (host_keyed_fields) |f| @field(self, f).deinit(self, self.gpa);
         self.prep_mods.deinit(self.gpa);
         self.conv_pipe_fns.deinit(self.gpa);
+        self.gemm16_pipe_fns.deinit(self.gpa);
         for (self.prep_owned.items) |m| m.unload(self.ctx);
         self.prep_owned.deinit(self.gpa);
         self.bq_prep_mods.deinit(self.gpa);
@@ -1175,6 +1194,19 @@ pub const Backend = struct {
     /// `tensorCreate` without the working-set note, for a weight's buffer: its bytes join
     /// `streamed_bytes` only once this returns.
     fn allocBuffer(self: *Backend, size: u64) Error!DeviceBuffer {
+        return self.allocLadder(size, DeviceBuffer, plainAlloc);
+    }
+
+    fn plainAlloc(self: *Backend, size: u64) ctxmod.Error!DeviceBuffer {
+        const b = try self.ctx.alloc(@intCast(size));
+        var db = dbFromPtr(b.ptr, size);
+        db.tag = b.tag; // carry the component tag for accurate free-time accounting
+        return db;
+    }
+
+    /// Run `raw` under the budget and the reclaim ladder: what every weight and
+    /// activation allocation goes through.
+    fn allocLadder(self: *Backend, size: u64, comptime R: type, comptime raw: fn (*Backend, u64) ctxmod.Error!R) Error!R {
         // High-water the largest single allocation this model has ever asked for.
         // The residency planner needs it: a promote loop that fills to the ceiling
         // and leaves only a fixed margin will OOM the moment a forward pass wants a
@@ -1198,10 +1230,8 @@ pub const Backend = struct {
                 if (self.reclaimRung(size, true)) continue;
                 return self.allocFailed(size, true);
             }
-            if (self.ctx.alloc(@intCast(size))) |b| {
-                var db = dbFromPtr(b.ptr, size);
-                db.tag = b.tag; // carry the component tag for accurate free-time accounting
-                return db;
+            if (raw(self, size)) |r| {
+                return r;
             } else |err| {
                 if (err != error.DeviceOutOfMemory) return error.CudaError;
                 if (self.reclaimRung(size, false)) continue;
@@ -1544,7 +1574,7 @@ pub const Backend = struct {
         "mdq_plans",     "i8_routes",    "fa_fns",        "sage_fns",     "prep_mods",
         "conv_pipe_fns", "prep_owned",   "lt_plans",      "bq_prep_mods", "bq_dec_mods",
         "bq_mods_owned", "i4_prep_mods", "i4_prep_owned", "elt_fns",      "elt_mods",
-        "dual_fns",
+        "dual_fns",      "gemm16_pipe_fns",
     });
 
     /// Free the device copy of every weight, and everything derived from one (a
@@ -1582,7 +1612,16 @@ pub const Backend = struct {
         self.retireUpload(e);
         _ = self.ctx.api.cuStreamSynchronize(self.ctx.stream);
         if (e.pinned) self.pinned_bytes -|= e.db.size else self.streamed_bytes -|= e.db.size;
-        self.tensorDestroy(&e.db);
+        if (e.db.buf == .null_handle) return;
+        switch (shared_weights.table.drop(e.db.ptr())) {
+            .not_shared => self.tensorDestroy(&e.db),
+            .held => self.ctx.uncharge(@intCast(e.db.size), e.db.tag),
+            .last => |a| {
+                self.ctx.uncharge(@intCast(e.db.size), e.db.tag);
+                shared_weights.destroy(self.ctx, a);
+            },
+        }
+        e.db = .{};
     }
 
     /// Wait until the prefetch thread has issued every request up to `gen`: it no
@@ -2465,6 +2504,7 @@ pub const Backend = struct {
         // upload. The staging ring is used ONLY by the prefetch thread, so the main
         // thread never touches it here (no race).
         self.reserveForWeights(bytes.len);
+        if (self.shareKey(key, bytes)) |sk| if (try self.sharedWeight(key, bytes, sk)) |db| return db;
         self.weight_upload_bytes += bytes.len;
         const pin = self.pinNew(bytes.len);
         // Refund the pin claim if the alloc/upload below fails: an OOM-retry
@@ -2490,6 +2530,64 @@ pub const Backend = struct {
         }
         self.weights.putAssumeCapacity(key, bytes, .{ .db = db, .last_use = self.use_counter, .fetch_seq = self.ctx.launch_seq, .pinned = pin, .scoped = self.weight_scope, .noise_id = self.nextNoiseId() });
         return db;
+    }
+
+    /// The key another backend in this process would upload `bytes` under, when
+    /// they are a raw weight from a checkpoint file at least one VMM granule long.
+    fn shareKey(self: *const Backend, key: usize, bytes: []const u8) ?shared_weights.Key {
+        if (!share_weights or key != @intFromPtr(bytes.ptr)) return null;
+        const g = self.ctx.vmm_granularity;
+        if (g == 0 or bytes.len < g) return null;
+        const at = file_origin.locate(bytes) orelse return null;
+        return .{ .file = at.file, .offset = at.offset, .len = bytes.len, .dev = self.ctx.dev };
+    }
+
+    /// `cachedWeightAt`'s miss for a shareable weight: adopt the copy another
+    /// backend uploaded, else upload one and publish it if it pins. Charged and
+    /// pinned exactly like a private weight. Null for a streamed weight nobody
+    /// holds, which takes the recycle pool instead.
+    fn sharedWeight(self: *Backend, key: usize, bytes: []const u8, sk: shared_weights.Key) Error!?DeviceBuffer {
+        try self.weights.ensureUnusedCapacity(self.gpa, 1);
+        const adopted = shared_weights.table.adopt(sk);
+        errdefer if (adopted) |p| switch (shared_weights.table.drop(p)) {
+            .last => |a| shared_weights.destroy(self.ctx, a),
+            else => {},
+        };
+        const pin = self.pinNew(bytes.len);
+        if (adopted == null and !pin) return null;
+        errdefer if (pin) {
+            self.pinned_bytes -|= bytes.len;
+        };
+        const ts = if (self.weight_tag) |t| self.tagScope(t) else null;
+        defer if (ts) |s| s.end();
+        const ptr = adopted orelse try self.publishWeight(bytes, sk);
+        // Charged here even when published, so every holder charges the same way.
+        self.ctx.charge(bytes.len, self.ctx.mem_tag);
+        if (!pin) self.streamed_bytes += bytes.len;
+        var db = dbFromPtr(ptr, bytes.len);
+        db.tag = self.ctx.mem_tag;
+        self.weights.putAssumeCapacity(key, bytes, .{ .db = db, .last_use = self.use_counter, .fetch_seq = self.ctx.launch_seq, .pinned = pin, .scoped = self.weight_scope, .noise_id = self.nextNoiseId() });
+        return db;
+    }
+
+    /// Upload `bytes` into a new VMM buffer and publish it, holding one reference.
+    fn publishWeight(self: *Backend, bytes: []const u8, sk: shared_weights.Key) Error!cu.CUdeviceptr {
+        self.max_weight_bytes = @max(self.max_weight_bytes, bytes.len);
+        self.weight_upload_bytes += bytes.len;
+        const a = try self.allocLadder(bytes.len, shared_weights.Alloc, sharedAlloc);
+        var a_owned = true;
+        defer if (a_owned) shared_weights.destroy(self.ctx, a);
+        self.ctx.uploadWeight(.{ .ptr = a.ptr, .bytes = a.va }, bytes) catch return error.CudaError;
+        // Another context may read it as soon as it is published, and a pageable
+        // HtoD can return with its DMA still in flight.
+        if (self.ctx.api.cuCtxSynchronize() != cu.CUDA_SUCCESS) return error.CudaError;
+        const ptr = shared_weights.table.publish(sk, a) orelse return error.OutOfMemory;
+        a_owned = ptr != a.ptr;
+        return ptr;
+    }
+
+    fn sharedAlloc(self: *Backend, size: u64) ctxmod.Error!shared_weights.Alloc {
+        return shared_weights.create(self.ctx, @intCast(size));
     }
 
     fn touch(self: *Backend, e: *WeightEntry) void {
@@ -2665,9 +2763,6 @@ pub const Backend = struct {
         self.ctx.launch(f, .{ @intCast(rows / 128), @intCast(tiles), 1 }, .{ 128, 1, 1 }, 0, &params) catch return error.CudaError;
     }
 
-    /// Native bf16 tensor-core GEMM (dense bf16 DiT): same tiling as hgemmFn but
-    /// the MMA consumes bf16 A/B directly (f32 accumulate), no f16 round trip.
-    /// Ampere+ (sm_80) only; callers must gate on cc_major >= 8.
     fn hgemmEpiFn(self: *Backend, op: Dt, out: Dt) Error!cu.CUfunction {
         const slot = @intFromBool(op == .bf16);
         if (self.hgemm_epi_mods[slot].get(out) != null) return self.hgemm_epi_fns[slot].get(out);
@@ -2704,6 +2799,9 @@ pub const Backend = struct {
         self.ctx.launch(f, .{ @intCast(co_pad / 128), @intCast(m_pad / 128), 1 }, .{ 128, 1, 1 }, 0, &params) catch return error.CudaError;
     }
 
+    /// Native bf16 tensor-core GEMM (dense bf16 DiT): same tiling as hgemmFn but
+    /// the MMA consumes bf16 A/B directly (f32 accumulate), no f16 round trip.
+    /// Ampere+ (sm_80) only; callers must gate on cc_major >= 8.
     fn hgemmBf16Fn(self: *Backend) Error!cu.CUfunction {
         if (self.hgemm_bf16_mod != null) return self.hgemm_bf16_fn;
         const ptx = kernels.buildHgemm(self.gpa, false, false, false, true, true, false) catch return error.OutOfMemory;
@@ -4575,6 +4673,62 @@ pub const Backend = struct {
         return f;
     }
 
+    fn gemm16PipeFn(self: *Backend, op: Dt, out: Dt, t: kernels.IgemmTile) Error!cu.CUfunction {
+        const key = (((@as(usize, @intFromEnum(op)) * 8 + @intFromEnum(out)) * 8 + t.bm / 64) * 8 + t.bn / 64) * 8 + t.stages;
+        if (self.gemm16_pipe_fns.get(key)) |f| return f;
+        const kind: kernels.IgemmKind = if (op == .bf16) .bf16 else .f16;
+        const ptx = kernels.buildIgemmPipeTiled(self.gpa, 64, true, kind, true, out, t) catch return error.OutOfMemory;
+        defer self.gpa.free(ptx);
+        var mod = self.ctx.loadModule(ptx) catch return error.CudaError;
+        const f = mod.getFunction(self.ctx, kind.entry(true, false)) catch return error.CudaError;
+        self.prep_owned.append(self.gpa, mod) catch return error.OutOfMemory;
+        if (t.dynamicShared(64)) self.ctx.setMaxDynamicShared(f, t.sharedBytes(64)) catch return error.CudaError;
+        self.gemm16_pipe_fns.put(self.gpa, key, f) catch return error.OutOfMemory;
+        self.logOccupancy(kind.entry(true, false), f, t.threads());
+        return f;
+    }
+
+    /// The pipe tile for `m` rows by `co` outputs: 64x128 when the 128x128 grid fills
+    /// at most one wave of the device's CTA slots (twice the CTAs, each half the work),
+    /// else 128x128, whose larger tile wins once there are waves to fill.
+    fn gemm16Tile(self: *Backend, op: Dt, out: Dt, m: usize, co: usize) Error!kernels.IgemmTile {
+        if (gemm16_tile) |t| return t;
+        const big: kernels.IgemmTile = .{};
+        if (self.gemm16_slots == 0) {
+            const f = try self.gemm16PipeFn(op, out, big);
+            const occ = self.ctx.kernelOccupancy(f, big.threads()) catch return error.CudaError;
+            self.gemm16_slots = @max(1, occ.blocks_per_sm) * @as(usize, @intCast(self.ctx.sm_count));
+        }
+        const ctas = (m + big.bm - 1) / big.bm * (co / big.bn);
+        return if (ctas <= self.gemm16_slots) .{ .bm = 64, .bn = 128 } else big;
+    }
+
+    /// `dst[m][co]` = `a16[m][k]` @ `w16[co][k]`ᵀ + bias on the pipelined tensor-core
+    /// GEMM at tile `t`, the store fused and bounded to `m` rows. `a16` needs whole
+    /// `t.bm` tiles of readable rows; `co % t.bn == 0`, `k % 32 == 0`.
+    fn launchGemm16Pipe(self: *Backend, dst: DeviceBuffer, a16: DeviceBuffer, m: usize, w16: DeviceBuffer, co: usize, k: usize, bias_ptr: u64, t: kernels.IgemmTile) Error!void {
+        std.debug.assert(a16.dt == w16.dt and co % t.bn == 0 and k % 32 == 0);
+        const tiles_m = (m + t.bm - 1) / t.bm;
+        std.debug.assert(tiles_m <= 65535);
+        const f = try self.gemm16PipeFn(w16.dt, dst.dt, t);
+        var pa = a16.ptr();
+        var pb = w16.ptr();
+        var pc = dst.ptr();
+        var pn: u32 = @intCast(co);
+        var pk: u32 = @intCast(k);
+        var pnull: u64 = 0;
+        var pbias = bias_ptr;
+        var pm: u32 = @intCast(m);
+        var pwsc: f32 = 1.0;
+        var pg = [_]?*anyopaque{
+            @ptrCast(&pa),    @ptrCast(&pb),    @ptrCast(&pc),    @ptrCast(&pn), @ptrCast(&pk),
+            @ptrCast(&pnull), @ptrCast(&pnull), @ptrCast(&pbias), @ptrCast(&pm), @ptrCast(&pwsc),
+            @ptrCast(&pc),    @ptrCast(&pc),    @ptrCast(&pn),
+        };
+        const shared: u32 = if (t.dynamicShared(64)) @intCast(t.sharedBytes(64)) else 0;
+        self.ctx.launch(f, .{ @intCast(co / t.bn), @intCast(tiles_m), 1 }, .{ @intCast(t.threads()), 1, 1 }, shared, &pg) catch return error.CudaError;
+    }
+
     /// `m` output positions of a 3x3 convolution from `taps.first`, as an implicit GEMM
     /// (`kernels.buildConvPipe`): `dst[p][co]` (from element `dst_off_elems`) =
     /// conv(src) + bias, plus `res` at the same offset when set, then relu when `relu`. `w16` is the `[co][3][3][ci]` weight at `op`. Callers check
@@ -4711,6 +4865,15 @@ pub const Backend = struct {
             try self.ltRun(plan, dst, w, self.conv_a16, @ptrCast(&alpha), @ptrCast(&beta), bias_ptr);
             return;
         }
+        if (gemm16_path == .pipe and self.ctx.cc_major >= 8 and co % 128 == 0) {
+            const t = try self.gemm16Tile(op, dst.dt, m, co);
+            const m_pad = std.mem.alignForward(usize, m, t.bm);
+            try self.ensureDeviceBuffer(&self.conv_a16, m_pad * k * 2);
+            if (!bench_gemm_only) try self.pad2dTo(op, src, self.conv_a16, m_pad * k, k, m, k, src_ld, 1.0);
+            var bias_ptr: u64 = 0;
+            if (bias) |bv| bias_ptr = (try self.cachedWeight(std.mem.sliceAsBytes(bv[0..co]))).ptr();
+            return self.launchGemm16Pipe(dst, self.conv_a16.as(op), m, w, co, k, bias_ptr, t);
+        }
         // `bias.len >= co`, not `== co`: `sd_unet_cuda.gemm` passes its whole
         // `sess.zeros` for a null bias, and the kernels read only `co` entries.
         const bias_s = bias orelse try self.zeroBias(co);
@@ -4732,6 +4895,7 @@ pub const Backend = struct {
         if (!bench_gemm_only) {
             try self.pad2dTo(op, src, self.conv_a16, m_pad * k, k, m, k, src_ld, 1.0);
         }
+        if (gemm16_path != .hgemm) return self.hgemmInto(dst, 0, self.conv_a16.as(op), w_db, m, m_pad, co, co_pad, k, bias_s, 1.0, op);
         try self.launchHgemm(if (op == .bf16) try self.hgemmBf16Fn() else try self.hgemmFn(), self.conv_a16, w_db, self.conv_c, m_pad, co_pad, k);
         if (bench_gemm_only) return;
         try self.dualElems("bias_compact", self.conv_c, b_db, null, dst, .{ @intCast(m * co), @intCast(co), @intCast(co_pad), 0, 0, 0, 0 }, .{ 1.0, 0 }, m * co);
@@ -4907,7 +5071,8 @@ pub const Backend = struct {
                 return self.conv_wk.as(out);
             },
         };
-        std.debug.assert(@intFromPtr(bytes.ptr) % 2 == 0 and bytes.len == dt.storageBytes(n * kt));
+        // Any alignment: safetensors promises none, and the bytes only go to an upload.
+        std.debug.assert(bytes.len == dt.storageBytes(n * kt));
         if (!torch_order and ((dt == .f16 and out == .f16) or (dt == .bf16 and out == .bf16))) return (try self.cachedWeight(bytes)).as(out);
         const key = derivedKey(bytes, out);
         self.use_counter += 1;
@@ -6931,6 +7096,14 @@ pub const Backend = struct {
         try self.dualElems("tanh", a, null, null, null, .{ @intCast(total), 0, 0, 0, 0, 0, 0 }, .{ 0, 0 }, total);
     }
 
+    /// `x[r][j] += s[r * stride] * y[r][j]` over `rows` rows of `width`.
+    pub fn opAddRowScaled(self: *Backend, x: DeviceBuffer, y: DeviceBuffer, s: DeviceBuffer, rows: usize, width: usize, stride: usize) Error!void {
+        self.ptic();
+        defer self.ptoc(.elt);
+        const total = rows * width;
+        try self.dualElems("add_row_scaled", x, y, s, null, .{ @intCast(total), @intCast(width), @intCast(stride), 0, 0, 0, 0 }, .{ 0, 0 }, total);
+    }
+
     /// a = relu(a)^2.
     pub fn opRelu2(self: *Backend, a: DeviceBuffer, total: usize) Error!void {
         self.ptic();
@@ -7304,23 +7477,40 @@ pub const Backend = struct {
         hd: usize,
         scale: f32,
     ) Error!void {
+        return self.opAttnCrossGqa(q, k, v, out, seq_q, seq_kv, heads, heads, hd, scale);
+    }
+
+    /// `opAttnCross` with `kv_heads` K/V heads, each shared by `heads / kv_heads` queries.
+    pub fn opAttnCrossGqa(
+        self: *Backend,
+        q: DeviceBuffer,
+        k: DeviceBuffer,
+        v: DeviceBuffer,
+        out: DeviceBuffer,
+        seq_q: usize,
+        seq_kv: usize,
+        heads: usize,
+        kv_heads: usize,
+        hd: usize,
+        scale: f32,
+    ) Error!void {
+        std.debug.assert(heads % kv_heads == 0);
         if (self.kernels == .libs) {
             self.ptic();
             defer self.ptoc(.attn);
-            return self.opAttnCudnn(q, k, v, out, seq_q, seq_kv, heads, heads, hd, scale);
+            return self.opAttnCudnn(q, k, v, out, seq_q, seq_kv, heads, kv_heads, hd, scale);
         }
         const hp = self.attnWidth(hd);
-        if (hp == hd) return self.opAttnTCRect(q, k, v, out, seq_q, seq_kv, heads, heads, hd, scale);
+        if (hp == hd) return self.opAttnTCRect(q, k, v, out, seq_q, seq_kv, heads, kv_heads, hd, scale);
 
-        const stride = heads * hd;
         try self.ensureDeviceBuffer(&self.xattn_qp, seq_q * heads * hp * 4);
-        try self.ensureDeviceBuffer(&self.xattn_kp, seq_kv * heads * hp * 4);
-        try self.ensureDeviceBuffer(&self.xattn_vp, seq_kv * heads * hp * 4);
+        try self.ensureDeviceBuffer(&self.xattn_kp, seq_kv * kv_heads * hp * 4);
+        try self.ensureDeviceBuffer(&self.xattn_vp, seq_kv * kv_heads * hp * 4);
         try self.ensureDeviceBuffer(&self.xattn_op, seq_q * heads * hp * 4);
-        try self.opHeadPad(self.xattn_qp, q, seq_q, heads, hp, hd, stride, 0);
-        try self.opHeadPad(self.xattn_kp, k, seq_kv, heads, hp, hd, stride, 0);
-        try self.opHeadPad(self.xattn_vp, v, seq_kv, heads, hp, hd, stride, 0);
-        try self.opAttnTCRect(self.xattn_qp, self.xattn_kp, self.xattn_vp, self.xattn_op, seq_q, seq_kv, heads, heads, hp, scale);
+        try self.opHeadPad(self.xattn_qp, q, seq_q, heads, hp, hd, heads * hd, 0);
+        try self.opHeadPad(self.xattn_kp, k, seq_kv, kv_heads, hp, hd, kv_heads * hd, 0);
+        try self.opHeadPad(self.xattn_vp, v, seq_kv, kv_heads, hp, hd, kv_heads * hd, 0);
+        try self.opAttnTCRect(self.xattn_qp, self.xattn_kp, self.xattn_vp, self.xattn_op, seq_q, seq_kv, heads, kv_heads, hp, scale);
         try self.opHeadUnpad(self.xattn_op, out, seq_q, heads, hd, hp);
     }
 
@@ -11415,4 +11605,71 @@ test "tree flash-decode attention matches CPU reference" {
     defer gpa.free(out);
     try be.tensorDownload(out_d, std.mem.sliceAsBytes(out));
     for (expected, out) |e, a| try std.testing.expectApproxEqAbs(e, a, 2e-4);
+}
+
+test "two backends share one device copy of a checkpoint weight, which outlives its uploader" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const filemap = @import("tp_core").filemap;
+    const a = try test_device.cudaBackend(gpa);
+    var a_live = true;
+    defer if (a_live) a.deinit();
+    const b = try test_device.cudaBackend(gpa);
+    defer b.deinit();
+    const g = a.ctx.vmm_granularity;
+    if (g == 0) return error.SkipZigTest;
+    // Only a weight that pins is published; an LLM backend pins everything.
+    a.pinAllWeights();
+    b.pinAllWeights();
+
+    // Two engines' images of one checkpoint, as two readers would map it.
+    const body = try gpa.alloc(u8, 3 * g + 4096);
+    defer gpa.free(body);
+    for (body, 0..) |*v, i| v.* = @truncate(i *% 2654435761 >> 7);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "w.safetensors", .data = body });
+    var maps: [2]filemap.Mapping = undefined;
+    for (&maps) |*m| {
+        const f = try tmp.dir.openFile(io, "w.safetensors", .{});
+        defer f.close(io);
+        m.* = try filemap.map(f.handle, body.len);
+        file_origin.registerFile(m.*, f, io);
+    }
+    defer for (maps) |m| {
+        file_origin.unregister(m);
+        filemap.unmap(m);
+    };
+    const w_a = maps[0][4096..];
+    const w_b = maps[1][4096..];
+
+    const twice0 = shared_weights.doubleCounted();
+    const entries0 = shared_weights.table.entries.items.len;
+    a.bindThread();
+    const used_a = a.ctx.device_used;
+    const da = try a.cachedWeight(w_a);
+    try std.testing.expectEqual(used_a + w_a.len, a.ctx.device_used);
+    b.bindThread();
+    const used_b = b.ctx.device_used;
+    const db = try b.cachedWeight(w_b);
+    errdefer std.debug.print("a {x} b {x} twice {d}->{d}\n", .{ da.ptr(), db.ptr(), twice0, shared_weights.doubleCounted() });
+    try std.testing.expectEqual(da.ptr(), db.ptr());
+    try std.testing.expectEqual(used_b + w_b.len, b.ctx.device_used);
+    try std.testing.expectEqual(twice0 + w_a.len, shared_weights.doubleCounted());
+
+    // Destroying the uploader's context must leave the buffer readable from b.
+    a.bindThread();
+    a.deinit();
+    a_live = false;
+    b.bindThread();
+    try std.testing.expectEqual(twice0, shared_weights.doubleCounted());
+    const got = try gpa.alloc(u8, w_b.len);
+    defer gpa.free(got);
+    try b.tensorDownload(db, got);
+    try std.testing.expect(std.mem.eql(u8, got, w_b));
+
+    // The last holder frees it.
+    b.evictWeights();
+    try std.testing.expectEqual(used_b, b.ctx.device_used);
+    try std.testing.expectEqual(entries0, shared_weights.table.entries.items.len);
 }

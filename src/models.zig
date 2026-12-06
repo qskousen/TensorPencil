@@ -103,6 +103,11 @@ pub const dit_dev = @import("models/dit_dev.zig");
 pub const sensenova = @import("models/sensenova.zig");
 pub const sensenova_gpu = @import("models/sensenova_gpu.zig");
 pub const sensenova_cuda = @import("models/sensenova_cuda.zig");
+/// Beers, Qwen3-VL-4B retrained to denoise pixels: one model that chats and draws.
+pub const beers = @import("models/beers.zig");
+pub const beers_dev = @import("models/beers_dev.zig");
+pub const beers_cuda = @import("models/beers_cuda.zig");
+pub const beers_gpu = @import("models/beers_gpu.zig");
 /// Z-Image (`NextDiT`) denoiser, the architecture "zit" checkpoints use.
 pub const zimage = @import("models/zimage.zig");
 pub const zimage_text = @import("models/zimage_text.zig");
@@ -162,6 +167,7 @@ pub const minimax_h3_vae_encode_cuda = @import("models/minimax_h3_vae_encode_cud
 /// H3's vision tower: Qwen3-VL-32B's ViT with DeepStack. NOT `vit35.zig`, which
 /// is the same tower from llama.cpp's lineage and diverges in two conventions.
 pub const minimax_h3_vit = @import("models/minimax_h3_vit.zig");
+pub const minimax_h3_vit_dev = @import("models/minimax_h3_vit_dev.zig");
 /// That tower on the CUDA backend. Its own file rather than `vit35_cuda`, which
 /// refuses DeepStack and flattens its merger into the `Vit`.
 pub const minimax_h3_vit_cuda = @import("models/minimax_h3_vit_cuda.zig");
@@ -211,6 +217,7 @@ test {
     _ = minimax_h3_vae_encode;
     _ = minimax_h3_vae_encode_cuda;
     _ = minimax_h3_vit;
+    _ = minimax_h3_vit_dev;
     _ = minimax_h3_vit_cuda;
     _ = minimax_h3_present;
     _ = quant_weight;
@@ -299,6 +306,10 @@ test {
     _ = sensenova;
     _ = sensenova_gpu;
     _ = sensenova_cuda;
+    _ = beers;
+    _ = beers_dev;
+    _ = beers_cuda;
+    _ = beers_gpu;
     _ = zimage;
     _ = zimage_text;
     _ = zimage_gpu;

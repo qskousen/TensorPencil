@@ -186,6 +186,7 @@ const RawImage = struct { rgb: []u8, width: usize, height: usize };
 /// Diffusion helpers live in diffuser.zig; aliased so consumers keep their
 /// `chat.*` references.
 const parseGenAttrs = diffuser.parseGenAttrs;
+const applyGenAttr = diffuser.applyGenAttr;
 const rgbToRgba = tp.image.rgbToRgba;
 const freeGenImage = diffuser.freeGenImage;
 
@@ -215,11 +216,16 @@ const image_tool_decl = [_]chat_template.Tool{.{
     ,
 }};
 
-/// Whether the active family calls tools through its own template-rendered
-/// format, so the image tool is declared (`imageTools`) instead of described.
+/// Whether the loaded model calls tools through its own template-rendered
+/// format, so the image tool is declared (`imageTools`) instead of described:
+/// K2 Horizon, and Beers, which calls a declared tool far more reliably than it
+/// writes the tag (it drops the `<tool_call>` tags; `toolcall` reads it bare).
 fn nativeImageTool() bool {
-    return chat.family == .k2_horizon;
+    return chat.family == .k2_horizon or native_tool_model;
 }
+
+/// Set on every load; see `nativeImageTool`.
+var native_tool_model: bool = false;
 
 fn imageTools(images_enabled: bool) ?[]const chat_template.Tool {
     return if (images_enabled and nativeImageTool()) &image_tool_decl else null;
@@ -1072,6 +1078,7 @@ pub const Session = struct {
         // source of truth the GUI also uses to probe a configured-but-unloaded
         // model, so keep the mapping there, not duplicated per branch.
         chat.setFamily(chat.familyForArch(arch_str) orelse return error.UnsupportedArchitecture);
+        native_tool_model = tp.models.beers.isCheckpoint(self.file.store());
 
         // Architecture dispatch: each variant bundles {lm, model, vit}. The
         // model retains a `*const lm` into the union, which is stable (self is
@@ -3570,12 +3577,14 @@ fn flushNotes(gpa: std.mem.Allocator, msgs: *std.ArrayList(Message), notes: *std
 /// must still report the call.
 pub const CallDefaults = struct { width: usize = 1024, height: usize = 1024, steps: usize = 20 };
 
-/// One `<image>` tool call a finished reply made. `prompt` borrows the
-/// variant's text, which stands until that variant is regenerated or freed.
+/// One image tool call a finished reply made. `prompt` borrows the variant's
+/// text, which stands until that variant is regenerated or freed, unless
+/// `owned` (a JSON call's decoded string): free a list with `freeCalls`.
 pub const ImageCall = struct {
     msg: usize = 0,
     variant: usize = 0,
     prompt: []const u8 = "",
+    owned: bool = false,
     width: usize = 1024,
     height: usize = 1024,
     steps: usize = 20,
@@ -3583,9 +3592,15 @@ pub const ImageCall = struct {
     seed: u64 = 0,
 };
 
-/// Extract `<image ...>PROMPT</image>` tool calls from a finished assistant
-/// variant into `out`. Optional tag attributes (width/height/steps/seed)
-/// override `defaults`. A free function so the scan is testable with no session.
+/// Free the prompts `parseImageCalls` decoded, then the list.
+pub fn freeCalls(gpa: std.mem.Allocator, calls: *std.ArrayList(ImageCall)) void {
+    for (calls.items) |c| if (c.owned) gpa.free(c.prompt);
+    calls.deinit(gpa);
+}
+
+/// Extract image tool calls from a finished assistant variant into `out`.
+/// Optional attributes (width/height/steps/seed) override `defaults`. A free
+/// function so the scan is testable with no session.
 pub fn parseImageCalls(
     gpa: std.mem.Allocator,
     v: *const Variant,
@@ -3604,8 +3619,8 @@ pub fn parseImageCalls(
             .call => |c| c,
         };
         if (c.prompt.len > 0) {
-            // parseGenAttrs writes into a GenImage; that is the only reason
-            // one exists here.
+            // The attribute parsers write into a GenImage; that is the only
+            // reason one exists here.
             var attrs: GenImage = .{
                 .prompt = "",
                 .wake = undefined,
@@ -3615,11 +3630,21 @@ pub fn parseImageCalls(
                 .req_steps = defaults.steps,
                 .req_seed = 0,
             };
-            parseGenAttrs(c.attrs, &attrs);
+            var prompt = c.prompt;
+            var owned = false;
+            if (c.json) {
+                prompt = try jsonCallArgs(gpa, c.attrs, &attrs) orelse {
+                    rest = c.after;
+                    continue;
+                };
+                owned = true;
+            } else parseGenAttrs(c.attrs, &attrs);
+            errdefer if (owned) gpa.free(prompt);
             try out.append(gpa, .{
                 .msg = msg,
                 .variant = variant,
-                .prompt = c.prompt,
+                .prompt = prompt,
+                .owned = owned,
                 .width = attrs.req_width,
                 .height = attrs.req_height,
                 .steps = attrs.req_steps,
@@ -3628,6 +3653,53 @@ pub fn parseImageCalls(
         }
         rest = c.after;
     }
+}
+
+/// A JSON call object's decoded prompt (gpa-owned; null when empty or not
+/// parseable) and its numeric arguments onto `gi`. Arguments are read from the
+/// arguments member (`toolcall.jsonImageCall` names the keys), falling back to the
+/// top level, where models also put them. String arguments are the prompt, or a
+/// JSON object encoded in a string as OpenAI's format sends them.
+fn jsonCallArgs(gpa: std.mem.Allocator, obj: []const u8, gi: *GenImage) !?[]u8 {
+    const parsed = std.json.parseFromSlice(std.json.Value, gpa, obj, .{}) catch return null;
+    defer parsed.deinit();
+    if (parsed.value != .object) return null;
+    const top = parsed.value.object;
+    const raw_args = top.get("arguments") orelse top.get("parameters") orelse top.get("args") orelse top.get("input");
+    var encoded: ?std.json.Parsed(std.json.Value) = null;
+    defer if (encoded) |e| e.deinit();
+    var args: ?std.json.ObjectMap = null;
+    if (raw_args) |a| switch (a) {
+        .object => |o| args = o,
+        .string => |str| {
+            const t = std.mem.trim(u8, str, " \t\r\n");
+            if (t.len > 0 and t[0] == '{') {
+                encoded = std.json.parseFromSlice(std.json.Value, gpa, t, .{}) catch null;
+                if (encoded) |e| if (e.value == .object) {
+                    args = e.value.object;
+                };
+            }
+            if (args == null) {
+                if (t.len == 0) return null;
+                return try gpa.dupe(u8, t);
+            }
+        },
+        else => {},
+    };
+    var num: [24]u8 = undefined;
+    for ([_][]const u8{ "width", "height", "steps", "seed" }) |key| {
+        const v = (if (args) |a| a.get(key) else null) orelse top.get(key) orelse continue;
+        switch (v) {
+            .integer => |n| if (n >= 0) applyGenAttr(key, std.fmt.bufPrint(&num, "{d}", .{n}) catch continue, gi),
+            .string => |t| applyGenAttr(key, t, gi),
+            else => {},
+        }
+    }
+    const p = (if (args) |a| a.get("prompt") else null) orelse top.get("prompt") orelse return null;
+    if (p != .string) return null;
+    const text = std.mem.trim(u8, p.string, " \t\r\n");
+    if (text.len == 0) return null;
+    return try gpa.dupe(u8, text);
 }
 
 // ── Tests (pure, CPU-only; run via `zig build gui-test`) ─────────────────────
@@ -3715,11 +3787,18 @@ test "composeSystemText: an empty base stays empty, or is the image-tool text al
     const both = try composeSystemText(gpa, true, "be brief");
     defer gpa.free(both);
     try std.testing.expect(std.mem.startsWith(u8, both, "be brief\n\n"));
-    // K2 declares the tool natively, so nothing is appended.
+    // K2 and Beers declare the tool natively, so nothing is appended.
     chat.setFamily(.k2_horizon);
     const native = try composeSystemText(gpa, true, "");
     defer gpa.free(native);
     try std.testing.expectEqualStrings("", native);
+    chat.setFamily(.chatml);
+    native_tool_model = true;
+    defer native_tool_model = false;
+    const beers_native = try composeSystemText(gpa, true, "be brief");
+    defer gpa.free(beers_native);
+    try std.testing.expectEqualStrings("be brief", beers_native);
+    try std.testing.expect(imageTools(true) != null);
 }
 
 test "resolveMaxNew: 0 means the context ceiling, any other value passes through" {
@@ -3823,6 +3902,57 @@ test "a file with no chat model in it fails with the error the GUI explains" {
         fn f() void {}
     }.f;
     try std.testing.expectError(error.NotAChatModel, Session.init(arena.allocator(), std.testing.allocator, io, noWake, .{ .model_path = buf[0 .. dir_len + path.len] }));
+}
+
+test "a JSON image call is decoded, its numeric arguments read wherever the model put them" {
+    const gpa = std.testing.allocator;
+    var v: Variant = .{};
+    defer v.deinit(gpa);
+    v.reason_open = try gpa.dupe(u8, "<think>");
+    v.reason_close = try gpa.dupe(u8, "</think>");
+    // Beers' shape: the call is the whole answer, its size keys at the top level
+    // and a steps value that is not a number.
+    try v.text.appendSlice(gpa,
+        \\<think>
+        \\{"name": "generate_image", "arguments": {"prompt": "only considering"}}
+        \\</think>
+        \\{"name": "generate_image", "arguments": {"prompt": "a \"Bean There\" logo\nmuted"}, "width": 1280, "height": 720, "steps": "omit", "seed": 0}
+    );
+    var out: std.ArrayList(ImageCall) = .empty;
+    defer freeCalls(gpa, &out);
+    try parseImageCalls(gpa, &v, 2, 0, .{ .width = 1024, .height = 768, .steps = 20 }, &out);
+    errdefer std.debug.print("{d} calls parsed\n", .{out.items.len});
+    try std.testing.expectEqual(@as(usize, 1), out.items.len);
+    try std.testing.expectEqualStrings("a \"Bean There\" logo\nmuted", out.items[0].prompt);
+    try std.testing.expect(out.items[0].owned);
+    try std.testing.expectEqual(@as(usize, 1280), out.items[0].width);
+    try std.testing.expectEqual(@as(usize, 720), out.items[0].height);
+    try std.testing.expectEqual(@as(usize, 20), out.items[0].steps);
+    try std.testing.expectEqual(@as(u64, 0), out.items[0].seed);
+}
+
+test "every call shape Beers was measured writing reaches the image queue" {
+    const gpa = std.testing.allocator;
+    const Case = struct { answer: []const u8, prompt: []const u8, width: usize = 1024 };
+    const cases = [_]Case{
+        // From a tp-gui chat: the tool under `action`, the prompt as plain string arguments.
+        .{ .answer = "{\n\"action\": \"generate_image\",\n\"arguments\": \"A red apple kicking a unicorn\"\n}", .prompt = "A red apple kicking a unicorn" },
+        .{ .answer = "```json\n{\n  \"function_name\": \"generate_image\",\n  \"arguments\": {\n    \"prompt\": \"a fox\"\n  }\n}\n```", .prompt = "a fox" },
+        .{ .answer = "{\"arguments\": {\"prompt\": \"args first\", \"width\": 512}, \"name\": \"generate_image\"}", .prompt = "args first", .width = 512 },
+        .{ .answer = "{\"name\": \"generate_image\", \"arguments\": \"{\\\"prompt\\\": \\\"encoded\\\", \\\"width\\\": 640}\"}", .prompt = "encoded", .width = 640 },
+    };
+    for (cases) |c| {
+        errdefer std.debug.print("answer: {s}\n", .{c.answer});
+        var v: Variant = .{};
+        defer v.deinit(gpa);
+        try v.text.appendSlice(gpa, c.answer);
+        var out: std.ArrayList(ImageCall) = .empty;
+        defer freeCalls(gpa, &out);
+        try parseImageCalls(gpa, &v, 2, 0, .{ .width = 1024, .height = 768, .steps = 20 }, &out);
+        try std.testing.expectEqual(@as(usize, 1), out.items.len);
+        try std.testing.expectEqualStrings(c.prompt, out.items[0].prompt);
+        try std.testing.expectEqual(c.width, out.items[0].width);
+    }
 }
 
 test "an image tool call is parsed and nothing is queued for it" {

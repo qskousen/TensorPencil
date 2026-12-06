@@ -17,6 +17,7 @@ pub const quants_fixtures = @import("quants_fixtures.zig");
 /// Whole-file mapping and runtime library loading, the two places the checkpoint
 /// readers and the GPU backends touch OS APIs that differ per platform.
 pub const filemap = @import("filemap.zig");
+pub const file_origin = @import("file_origin.zig");
 pub const diskspace = @import("diskspace.zig");
 pub const dynlib = @import("dynlib.zig");
 pub const rawtty = @import("rawtty.zig");
@@ -77,6 +78,7 @@ test {
     _ = quants;
     _ = quants_fixtures;
     _ = filemap;
+    _ = file_origin;
     _ = diskspace;
     _ = dynlib;
     _ = rawtty;

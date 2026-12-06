@@ -1,3 +1,62 @@
+- Beers (`models/beers.zig`) renders on the CPU, CUDA and Vulkan. What is left, in order:
+  - Shared device weights (`gpu/cuda/shared_weights.zig`) are CUDA only; Vulkan still
+    holds two copies. The arbiter plans a queue start before the image model has adopted
+    anything, so on a card where both engines fit only when counted once it reads
+    contention and moves LLM layers it would then share. An LLM offloading a layer the
+    image model also holds frees no VRAM, so its settle loop may offload more than needed.
+  - The denoiser setup drops the trunk weights the device prefill just uploaded (as
+    unpinned encoder weights), and step 1 uploads them again (~0.35 s at 2 MP).
+  - A GUI render at 2 MP ran 2.95 s/step; the same host path here (`driver-probe`, chat
+    LLM resident) runs 1.68. Unexplained, likely GPU contention on that run.
+  - SenseNova's stochastic samplers now inject noise at `Session.noiseUnit` too (4 at
+    1024 px, unit before); no render receipt for them yet.
+  - The Normal schedule leaves cell-sized speckles at 2 MP (Euler, cfg 4, shift 3) where
+    the reference schedule renders clean. Unchecked whether the reference's own loop
+    on those sigmas does the same.
+  - An activation dial (bf16 storage): at 512 px a zig-cuda forward is ~99 ms, 70 of it
+    GEMMs at ~40 TFLOP/s, the rest `pad_bf16` (an f32 to bf16 copy per GEMM), norms and
+    attention; bf16 activations remove the copies and halve the elementwise traffic.
+  - Vulkan runs the same forward in ~139 ms, 0.31 s/step at cfg 4. At Beers' shapes the
+    bf16 coop GEMM is 78 ms a forward (~37 TFLOP/s) against zig-cuda's 66 (`vk-gemm16-bench`
+    against `gemm16-bench`). The kernel stages through registers two sub-slabs deep with a
+    barrier every 32 of k; zig-cuda's pipe is cp.async 3-4 stages deep at k 64. With the
+    padded slabs a third stage needs 56 KiB and k 64 per barrier 70, past NVIDIA's 48; a
+    narrower wg tile (128x64) would fit either, at more A traffic. Measure before choosing.
+  - The 8-warp fp8 coop GEMM keeps unpadded slabs at 48 KiB (the padded ones need 53).
+    Unmeasured whether the 4-warp padded kernel beats it on the fp8 DiTs.
+  - The quad-typed shared memory and the dense row-bounded store are spec-legal and pass
+    `spirv-val`, but have only run on NVIDIA: run `lin-vk-test` and `vk-gemm16-bench` on
+    the AMD and Intel boxes.
+  - zig-cuda's narrow GEMMs (`co` 640 to 1024 at k 2560) leave SMs idle on any tile;
+    a split-K arm would take them from ~14 to cuBLASLt's ~25 TFLOP/s.
+  - `minimax_h3_vit_cuda.encode` still has its own tower; move it onto
+    `minimax_h3_vit_dev` like Beers.
+  - ggufy's GGUF (bf16, q4_k) and W4A8 conversions: name mapping, then `cond-diff` /
+    `velocity-diff` against the bf16 file, since a quantized prefix can lose the prompt.
+  - Images in chat: on the CPU an image is read (`forwardChat`), and a render after a chat
+    turn, with or without history images, matches the reference's `chat(force_image)`.
+    Left: the GUI route, a device prefill of image blocks (mRoPE plus bidirectional pad
+    runs) in the Qwen3 chat steppers, and the processor's antialiased bicubic resize for
+    an upload that is not a multiple of 32 px. The model does not write `boi` on its own:
+    the trained routes are a forced block after the assistant header, or think mode, where
+    the reference itself appends `boi` after `</think>`.
+  - tp-gui's image tool is declared natively for Beers, which calls it as bare JSON;
+    the call renders on Settings' image model. With the tool declared, Beers answers
+    plain questions as JSON (`{"answer": "Paris"}`) and now and then calls it for a
+    question; a system-prompt line asking for prose made both worse. Unmeasured: whether
+    sampling (the reference's defaults, which are tp-gui's) instead of greedy changes
+    either.
+  - Beers' think mode can run away under greedy decoding with no repeat penalty (a
+    pancake recipe thought past 3000 tokens, with the tool on or off).
+  - The catalog offers Beers' LM as krea2's, Mage-Flow's and Fibo 2's Qwen3-VL-4B text
+    encoder. It was retrained to draw; what it does to their conditioning is unmeasured
+    (`cond-diff` against the stock encoder tells).
+  - Thinking defaults on for every reasoning-capable model, so Beers thinks unless told
+    not to; the reference defaults it off.
+  - Studio: the size picker in cells of 16 px, kappa as a control, the 2048 px default.
+  - Vulkan, editing (dual CFG at shift 6, cfg 6), think mode (the model writes a caption
+    before the image) and SSG.
+  - A LoRA sidecar, once a Beers LoRA exists to test against.
 - MiniMax H3 / H3-Image, what is left:
   - The H3-Image trunk at 1024² int8 is 0.27 s/step against ComfyUI's 0.28. The GPU is
     busy 99% of a forward; what is left:

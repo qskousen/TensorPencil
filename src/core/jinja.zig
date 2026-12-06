@@ -181,6 +181,31 @@ pub const qwen35_fixed_template: []const u8 = @embedFile("assets/jinja/qwen35_fi
 /// (fixtures).
 pub const qwen3_template: []const u8 = @embedFile("assets/jinja/qwen3.jinja");
 
+/// Qwen3-VL Instruct's chat template (Apache-2.0), byte-identical to the one Beers-SFT
+/// and other Qwen3-VL repos ship (sha256 3636d0f0bd6bef02654cdffdc447b79cb2cef8ab02cc75267345946291a489e4),
+/// for a Qwen3-VL safetensors export. It has no thinking switch. Verified byte-exact vs
+/// jinja2 (fixtures).
+pub const qwen3vl_template: []const u8 = @embedFile("assets/jinja/qwen3vl.jinja");
+
+/// Beers' chat turn: Qwen3-VL's, with the assistant turn primed by `<think>\n` when
+/// thinking is on, as the reference's `generate_chat_text(enable_think=True)` does, and
+/// a past assistant turn cut after its last `</think>`, Qwen3's convention (a primed
+/// reply has no opening marker to match).
+pub const beers_template: []const u8 = blk: {
+    @setEvalBranchQuota(1 << 20);
+    const reply = "{%- elif message.role == \"assistant\" %}\n        {{- '<|im_start|>' + message.role + '\\n' }}\n" ++
+        "        {%- if message.content is string %}\n            {{- message.content";
+    const gen = "{%- if add_generation_prompt %}\n    {{- '<|im_start|>assistant\\n' }}\n{%- endif %}\n";
+    const primed = "{%- if add_generation_prompt %}\n    {{- '<|im_start|>assistant\\n' }}\n" ++
+        "    {%- if enable_thinking %}\n        {{- '<think>\\n' }}\n    {%- endif %}\n{%- endif %}\n";
+    const t = qwen3vl_template;
+    const at = std.mem.find(u8, t, reply) orelse @compileError("qwen3vl.jinja's assistant turn moved");
+    if (std.mem.findPos(u8, t, at + 1, reply) != null) @compileError("qwen3vl.jinja has two assistant turns");
+    if (!std.mem.endsWith(u8, t, gen)) @compileError("qwen3vl.jinja no longer ends with its generation prompt");
+    const cut = at + reply.len;
+    break :blk t[0..cut] ++ ".split('</think>')[-1].lstrip('\\n')" ++ t[cut .. t.len - gen.len] ++ primed;
+};
+
 pub const Template = struct {
     arena: std.heap.ArenaAllocator,
     nodes: []Node,
@@ -2048,4 +2073,22 @@ test "jinja: golden fixtures render byte-exact vs jinja2" {
     }
     errdefer std.debug.print("jinja goldens: {d}/{d} failed (first: {s})\n", .{ failures, cases.items.len, first_fail });
     try std.testing.expectEqual(@as(usize, 0), failures);
+}
+
+test "jinja: every embedded template is the one its goldens render" {
+    var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, fixtures_json, .{});
+    defer parsed.deinit();
+    const templates = parsed.value.object.get("templates").?.object;
+    const embedded = [_]struct { []const u8, []const u8 }{
+        .{ "qwen3_embedded", qwen3_template },
+        .{ "qwen35_fixed", qwen35_fixed_template },
+        .{ "gemma4_canonical", gemma4_canonical_template },
+        .{ "qwen3vl", qwen3vl_template },
+        .{ "beers", beers_template },
+    };
+    for (embedded) |e| {
+        errdefer std.debug.print("embedded template {s} differs from its fixture copy\n", .{e[0]});
+        const fx = templates.get(e[0]) orelse return error.MissingFixture;
+        try std.testing.expectEqualStrings(fx.string, e[1]);
+    }
 }

@@ -650,19 +650,29 @@ const FillPool = struct {
         const r = self.api.cuMemAlloc(&ptr, bytes);
         if (r == cu.CUDA_ERROR_OUT_OF_MEMORY) return error.DeviceOutOfMemory;
         try self.check(r, "cuMemAlloc");
-        self.device_used += bytes;
-        self.device_used_peak = @max(self.device_used_peak, self.device_used);
-        if (self.track_tags) self.mem_tag_used[@backingInt(self.mem_tag)] += bytes;
+        self.charge(bytes, self.mem_tag);
         return .{ .ptr = ptr, .bytes = bytes, .tag = self.mem_tag };
     }
 
     pub fn free(self: *Context, buf: *Buffer) void {
         if (buf.ptr != 0) {
             _ = self.api.cuMemFree(buf.ptr);
-            self.device_used -|= buf.bytes;
-            if (self.track_tags) self.mem_tag_used[@backingInt(buf.tag)] -|= buf.bytes;
+            self.uncharge(buf.bytes, buf.tag);
         }
         buf.* = .{};
+    }
+
+    /// Count `bytes` as held by this context, including memory it holds but did not
+    /// allocate (a weight another context shares with it, `shared_weights.zig`).
+    pub fn charge(self: *Context, bytes: usize, tag: MemTag) void {
+        self.device_used += bytes;
+        self.device_used_peak = @max(self.device_used_peak, self.device_used);
+        if (self.track_tags) self.mem_tag_used[@backingInt(tag)] += bytes;
+    }
+
+    pub fn uncharge(self: *Context, bytes: usize, tag: MemTag) void {
+        self.device_used -|= bytes;
+        if (self.track_tags) self.mem_tag_used[@backingInt(tag)] -|= bytes;
     }
 
     /// Set the tag applied to subsequent allocations (the pipeline brackets each
@@ -744,6 +754,16 @@ const FillPool = struct {
     /// from `self.mem_tag`, because a buffer grows long after it was created and
     /// whatever phase happens to be current then is not what owns these bytes.
     pub fn vmmCommit(self: *Context, base: cu.CUdeviceptr, offset: usize, size: usize, tag: MemTag) Error!cu.CUmemGenericAllocationHandle {
+        const h = try self.vmmMap(base, offset, size);
+        // Without this the KV cache is the one big allocation NOT in the tag
+        // breakdown: it bypasses `alloc`, so its bytes would sit inside
+        // `device_used` under no tag at all and read as unattributed overhead.
+        self.charge(size, tag);
+        return h;
+    }
+
+    /// `vmmCommit` without charging the bytes to this context.
+    pub fn vmmMap(self: *Context, base: cu.CUdeviceptr, offset: usize, size: usize) Error!cu.CUmemGenericAllocationHandle {
         const prop = self.vmmProp();
         var h: cu.CUmemGenericAllocationHandle = 0;
         const r = self.api.cuMemCreate.?(&h, size, &prop, 0);
@@ -757,12 +777,6 @@ const FillPool = struct {
             .flags = cu.CU_MEM_ACCESS_FLAGS_PROT_READWRITE,
         }};
         try self.check(self.api.cuMemSetAccess.?(base + offset, size, &desc, 1), "cuMemSetAccess");
-        self.device_used += size;
-        self.device_used_peak = @max(self.device_used_peak, self.device_used);
-        // Without this the KV cache is the one big allocation NOT in the tag
-        // breakdown: it bypasses `alloc`, so its bytes would sit inside
-        // `device_used` under no tag at all and read as unattributed overhead.
-        if (self.track_tags) self.mem_tag_used[@backingInt(tag)] += size;
         return h;
     }
 
@@ -770,11 +784,16 @@ const FillPool = struct {
     /// then free the VA reservation. All device work reading the range must
     /// have completed (callers sync the stream first).
     pub fn vmmFree(self: *Context, base: cu.CUdeviceptr, va_size: usize, committed: usize, handles: []const cu.CUmemGenericAllocationHandle, tag: MemTag) void {
+        self.vmmUnmap(base, va_size, committed, handles);
+        self.uncharge(committed, tag);
+    }
+
+    /// `vmmFree` without uncharging. Process-wide, so any context may call it on a
+    /// range another context mapped.
+    pub fn vmmUnmap(self: *Context, base: cu.CUdeviceptr, va_size: usize, committed: usize, handles: []const cu.CUmemGenericAllocationHandle) void {
         if (committed != 0) _ = self.api.cuMemUnmap.?(base, committed);
         for (handles) |h| _ = self.api.cuMemRelease.?(h);
         _ = self.api.cuMemAddressFree.?(base, va_size);
-        self.device_used -|= committed;
-        if (self.track_tags) self.mem_tag_used[@backingInt(tag)] -|= committed;
     }
 
     pub fn upload(self: *Context, buf: Buffer, data: []const u8) Error!void {

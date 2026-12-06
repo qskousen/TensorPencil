@@ -189,6 +189,10 @@ fn runCommand(arena: std.mem.Allocator, io: Io, args: []const [:0]const u8, gpa:
         try prepVecTest(arena, stdout);
     } else if (args.len >= 2 and std.mem.eql(u8, args[1], "i8-shape-bench")) {
         try i8ShapeBench(arena, stdout, args[2..]);
+    } else if (args.len >= 2 and std.mem.eql(u8, args[1], "gemm16-bench")) {
+        try gemm16Bench(arena, stdout, args[2..]);
+    } else if (args.len >= 2 and std.mem.eql(u8, args[1], "vk-gemm16-bench")) {
+        try vkGemm16Bench(arena, io, stdout, args[2..]);
     } else if (args.len >= 2 and std.mem.eql(u8, args[1], "lt16-bench")) {
         try lt16Bench(gpa, arena, stdout, args[2..]);
     } else if (args.len >= 2 and std.mem.eql(u8, args[1], "cuda-libs-f16-test")) {
@@ -626,6 +630,32 @@ fn runCommand(arena: std.mem.Allocator, io: Io, args: []const [:0]const u8, gpa:
             } else ckpt = args[i];
         }
         try qwenImage21DevTest(arena, io, stdout, ckpt, if (vk) .vulkan else if (libs) .cuda else .zig_cuda, layers, lat_arg, cap_arg, sigma_arg);
+    } else if (args.len >= 2 and (std.mem.eql(u8, args[1], "beers-cuda-test") or std.mem.eql(u8, args[1], "beers-vk-test"))) {
+        const vk = std.mem.eql(u8, args[1], "beers-vk-test");
+        var ckpt: []const u8 = TensorPencil.model_root ++ "/checkpoints/beers/beers_sft_bf16.safetensors";
+        var libs = false;
+        var layers: usize = 0;
+        var gh: usize = 8;
+        var gw: usize = 12;
+        var sigma: f32 = 0.6;
+        var i: usize = 2;
+        while (i < args.len) : (i += 1) {
+            if (std.mem.eql(u8, args[i], "libs")) {
+                libs = true;
+            } else if (std.mem.eql(u8, args[i], "--layers") and i + 1 < args.len) {
+                i += 1;
+                layers = std.fmt.parseInt(usize, args[i], 10) catch layers;
+            } else if (std.mem.eql(u8, args[i], "--grid") and i + 1 < args.len) {
+                i += 1;
+                var it = std.mem.splitScalar(u8, args[i], 'x');
+                gh = std.fmt.parseInt(usize, it.first(), 10) catch gh;
+                gw = std.fmt.parseInt(usize, it.next() orelse "", 10) catch gw;
+            } else if (std.mem.eql(u8, args[i], "--sigma") and i + 1 < args.len) {
+                i += 1;
+                sigma = std.fmt.parseFloat(f32, args[i]) catch sigma;
+            } else ckpt = args[i];
+        }
+        try beersDevTest(arena, io, stdout, ckpt, if (vk) .vulkan else if (libs) .cuda else .zig_cuda, layers, gh, gw, sigma);
     } else if (args.len >= 2 and std.mem.eql(u8, args[1], "mageflow-cuda-test")) {
         var ckpt: []const u8 = TensorPencil.model_root ++ "/diffusion_models/mageflow/mageFlow_mageFlow4B.safetensors";
         var libs = false;
@@ -2426,6 +2456,250 @@ fn lt16Bench(gpa: std.mem.Allocator, arena: std.mem.Allocator, stdout: *Io.Write
 }
 
 /// Median ms of 100 calls of `c.run()`, after enough calls to fill 2 s.
+/// `gemm16-bench [libs] [--lm-rows N] [--arm NAME]`: a dense bf16 linear (f32 in, f32 out, bias) at
+/// Beers' 512² shapes on each hand-PTX kernel `cuda.backend.gemm16_path` picks between,
+/// or on cuBLASLt with `libs`, as sustained medians, with each arm's largest difference
+/// from the first and the per-forward total weighted by how often the shape runs.
+/// `--lm-rows` sets the language model's and low head's row count (257: the time token
+/// and 256 image rows). `--arm` (repeatable) times only the hand-PTX arms named.
+const GemmShape = struct { name: []const u8, m: usize, co: usize, k: usize, per: usize };
+
+/// Every dense linear of one Beers step at 512x512, `lm` the LM's row count; `per` is how
+/// many run per forward.
+fn beersGemmShapes(lm: usize) [18]GemmShape {
+    return .{
+        .{ .name = "lm q", .m = lm, .co = 4096, .k = 2560, .per = 36 },
+        .{ .name = "lm k|v", .m = lm, .co = 1024, .k = 2560, .per = 72 },
+        .{ .name = "lm o", .m = lm, .co = 2560, .k = 4096, .per = 36 },
+        .{ .name = "lm gate|up", .m = lm, .co = 9728, .k = 2560, .per = 72 },
+        .{ .name = "lm down", .m = lm, .co = 2560, .k = 9728, .per = 36 },
+        .{ .name = "vit qkv|proj", .m = 1024, .co = 1024, .k = 1024, .per = 96 },
+        .{ .name = "vit fc1", .m = 1024, .co = 4096, .k = 1024, .per = 24 },
+        .{ .name = "vit fc2", .m = 1024, .co = 1024, .k = 4096, .per = 24 },
+        .{ .name = "low q|o", .m = lm, .co = 2560, .k = 2560, .per = 8 },
+        .{ .name = "low k|v", .m = lm, .co = 640, .k = 2560, .per = 8 },
+        .{ .name = "low gate|up", .m = lm, .co = 10240, .k = 2560, .per = 8 },
+        .{ .name = "low down", .m = lm, .co = 2560, .k = 10240, .per = 4 },
+        .{ .name = "high qkvo", .m = 1025, .co = 1024, .k = 1024, .per = 24 },
+        .{ .name = "high gate|up", .m = 1025, .co = 4096, .k = 1024, .per = 12 },
+        .{ .name = "high down", .m = 1025, .co = 1024, .k = 4096, .per = 6 },
+        .{ .name = "post qkvo", .m = 1024, .co = 768, .k = 768, .per = 12 },
+        .{ .name = "post gate|up", .m = 1024, .co = 3072, .k = 768, .per = 6 },
+        .{ .name = "post down", .m = 1024, .co = 768, .k = 3072, .per = 3 },
+    };
+}
+
+/// The Vulkan coop GEMM at Beers' shapes, fused and through the pad + GEMM + bias path,
+/// timed by wall clock over a batch of repeats (one submit, the throughput regime a
+/// forward runs in). The two arms' outputs are compared, and the first output row
+/// against an f64 dot product.
+fn vkGemm16Bench(arena: std.mem.Allocator, io: Io, stdout: *Io.Writer, args: []const []const u8) !void {
+    const gpu = TensorPencil.gpu.context;
+    var lm: usize = 256;
+    var half = false;
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        if (std.mem.eql(u8, args[i], "--f16")) {
+            half = true;
+        } else if (std.mem.eql(u8, args[i], "--lm-rows") and i + 1 < args.len) {
+            lm = try std.fmt.parseInt(usize, args[i + 1], 10);
+            i += 1;
+        } else return error.InvalidArgs;
+    }
+    const ctx = try gpu.Context.init(arena, io);
+    defer ctx.deinit();
+    defer gpu.Context.disable_dense_fused = false;
+    if (!half and !ctx.coopBf16()) {
+        try stdout.print("no bf16 coop GEMM on this device; try --f16\n", .{});
+        return;
+    }
+    try stdout.print("{s}, {s} operands; fused = one kernel, padded = pad + GEMM + bias pass\n", .{ ctx.device_name[0..ctx.device_name_len], if (half) "f16" else "bf16" });
+    const shapes = beersGemmShapes(lm);
+    var prng = std.Random.DefaultPrng.init(0x16B);
+    const rnd = prng.random();
+    const arm_names = [_][]const u8{ "fused", "padded" };
+    const n_arms = arm_names.len;
+    var total_ms: [n_arms]f64 = @splat(0);
+    var flop_total: f64 = 0;
+    for (shapes, 0..) |sh, si| {
+        const x = try arena.alloc(f32, sh.m * sh.k);
+        for (x) |*v| v.* = rnd.floatNorm(f32);
+        const w = try arena.alloc(u16, sh.co * sh.k);
+        for (w) |*v| v.* = @truncate(@as(u32, @bitCast(rnd.floatNorm(f32) * 0.02)) >> 16);
+        const bias = try arena.alloc(f32, sh.co);
+        for (bias) |*v| v.* = rnd.floatNorm(f32);
+        var dx = try ctx.tensorCreate(x.len * 4);
+        defer ctx.tensorDestroy(&dx);
+        try ctx.tensorUpload(dx, std.mem.sliceAsBytes(x));
+        // A guard band of rows past the output, which no arm may write.
+        const guard = 128 * sh.co;
+        var dy = try ctx.tensorCreate((sh.m * sh.co + guard) * 4);
+        defer ctx.tensorDestroy(&dy);
+        const wb = std.mem.sliceAsBytes(w);
+        const Run = struct {
+            fn one(c: *gpu.Context, use_f16: bool, y: gpu.DeviceBuffer, xd: gpu.DeviceBuffer, s: GemmShape, wbytes: []const u8, b: []const f32) !void {
+                if (use_f16)
+                    try c.opMatmulCoopF16Wb(y, 0, xd, s.m, wbytes, s.co, s.k, b)
+                else
+                    try c.opMatmulCoopBf16(y, 0, xd, s.m, wbytes, s.co, s.k, b);
+            }
+        };
+        const flop = 2 * @as(f64, @floatFromInt(sh.m * sh.co * sh.k));
+        const reps: usize = @max(4, @as(usize, @intFromFloat(2e11 / flop)));
+        var best: [n_arms]f64 = @splat(std.math.inf(f64));
+        var out: [n_arms][]f32 = undefined;
+        const zeros = try arena.alloc(u8, (sh.m * sh.co + guard) * 4);
+        @memset(zeros, 0);
+        // Arms alternate, the first arm swapping per shape, against order bias.
+        for (0..8) |it| for (0..n_arms) |slot| {
+            const arm = (slot + si + it) % n_arms;
+            gpu.Context.disable_dense_fused = arm == 1;
+            const t0 = std.Io.Clock.real.now(io);
+            try ctx.beginBatch();
+            for (0..reps) |_| try Run.one(ctx, half, dy, dx, sh, wb, bias);
+            try ctx.endBatch();
+            const el = @as(f64, @floatFromInt(std.Io.Clock.real.now(io).nanoseconds - t0.nanoseconds)) / 1e6;
+            if (it >= 2) best[arm] = @min(best[arm], el / @as(f64, @floatFromInt(reps)));
+        };
+        for (0..n_arms) |arm| {
+            gpu.Context.disable_dense_fused = arm == 1;
+            try ctx.tensorUpload(dy, zeros);
+            try Run.one(ctx, half, dy, dx, sh, wb, bias);
+            const all = try arena.alloc(f32, sh.m * sh.co + guard);
+            try ctx.tensorDownload(dy, std.mem.sliceAsBytes(all));
+            for (all[sh.m * sh.co ..]) |v| if (v != 0) {
+                try stdout.print("{s}: {s} wrote past row {d}\n", .{ sh.name, arm_names[arm], sh.m });
+                return error.TestFailed;
+            };
+            out[arm] = all[0 .. sh.m * sh.co];
+        }
+        var arm_diff: f32 = 0;
+        for (out[0], out[1]) |p, q| arm_diff = @max(arm_diff, @abs(p - q));
+        var err: f64 = 0;
+        var big: f64 = 0;
+        for (0..sh.co) |o| {
+            var acc: f64 = bias[o];
+            for (0..sh.k) |kk| acc += @as(f64, x[kk]) * @as(f64, @as(f32, @bitCast(@as(u32, w[o * sh.k + kk]) << 16)));
+            err = @max(err, @abs(acc - out[0][o]));
+            big = @max(big, @abs(acc));
+        }
+        flop_total += flop * @as(f64, @floatFromInt(sh.per));
+        try stdout.print("{s:<13} m={d:<5} {d:>5}<-{d:<5} x{d:<3}", .{ sh.name, sh.m, sh.co, sh.k, sh.per });
+        for (0..n_arms) |arm| {
+            total_ms[arm] += best[arm] * @as(f64, @floatFromInt(sh.per));
+            try stdout.print(" {s} {d:5.3}", .{ arm_names[arm], best[arm] });
+        }
+        try stdout.print("  arms differ {e:.2}, row 0 err {e:.2} of {d:.2}\n", .{ arm_diff, err, big });
+    }
+    try stdout.print("per forward ({d:.2} TFLOP):", .{flop_total / 1e12});
+    for (0..n_arms) |arm| try stdout.print("  {s} {d:.1} ms {d:.1} TFLOP/s", .{ arm_names[arm], total_ms[arm], flop_total / total_ms[arm] / 1e9 });
+    try stdout.print("\n", .{});
+}
+
+fn gemm16Bench(arena: std.mem.Allocator, stdout: *Io.Writer, args: []const []const u8) !void {
+    const cuda = TensorPencil.gpu.cuda;
+    const kernels = cuda.kernels;
+    var libs = false;
+    var lm: usize = 256;
+    var only: std.ArrayList([]const u8) = .empty;
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        if (std.mem.eql(u8, args[i], "libs")) {
+            libs = true;
+        } else if (std.mem.eql(u8, args[i], "--arm") and i + 1 < args.len) {
+            try only.append(arena, args[i + 1]);
+            i += 1;
+        } else if (std.mem.eql(u8, args[i], "--lm-rows") and i + 1 < args.len) {
+            lm = try std.fmt.parseInt(usize, args[i + 1], 10);
+            i += 1;
+        } else return error.InvalidArgs;
+    }
+    const be = try if (libs) cuda.Backend.initLibs(arena) else cuda.Backend.init(arena);
+    defer be.deinit();
+    defer cuda.backend.gemm16_path = .pipe;
+    defer cuda.backend.gemm16_tile = null;
+    try stdout.print("{s}, kernels {t}\n", .{ be.deviceName(), be.kernels });
+
+    const shapes = beersGemmShapes(lm);
+    const Arm = struct { name: []const u8, path: cuda.backend.Gemm16Path, tile: ?kernels.IgemmTile = null };
+    const hand = [_]Arm{
+        .{ .name = "pipe picked", .path = .pipe },
+        .{ .name = "hgemm", .path = .hgemm },
+        .{ .name = "epi", .path = .epi },
+        .{ .name = "pipe128x128s3", .path = .pipe, .tile = .{ .bm = 128, .bn = 128, .stages = 3 } },
+        .{ .name = "pipe64x128s3", .path = .pipe, .tile = .{ .bm = 64, .bn = 128, .stages = 3 } },
+        .{ .name = "pipe128x64s3", .path = .pipe, .tile = .{ .bm = 128, .bn = 64, .stages = 3 } },
+        .{ .name = "pipe64x64s3", .path = .pipe, .tile = .{ .bm = 64, .bn = 64, .stages = 3 } },
+        .{ .name = "pipe64x64s4", .path = .pipe, .tile = .{ .bm = 64, .bn = 64, .stages = 4 } },
+    };
+    const lt = [_]Arm{.{ .name = "cuBLASLt", .path = .hgemm }};
+    var picked: std.ArrayList(Arm) = .empty;
+    for (only.items) |name| for (hand) |a| {
+        if (std.mem.eql(u8, a.name, name)) try picked.append(arena, a);
+    };
+    if (picked.items.len != only.items.len) return error.InvalidArgs;
+    const arms: []const Arm = if (libs) &lt else if (only.items.len > 0) picked.items else &hand;
+
+    var prng = std.Random.DefaultPrng.init(0x16B);
+    const rnd = prng.random();
+    const timer = try be.ctx.timerCreate();
+    defer be.ctx.timerDestroy(timer);
+    const totals = try arena.alloc(f64, arms.len);
+    @memset(totals, 0);
+    var flop_total: f64 = 0;
+    for (shapes) |sh| {
+        const x = try arena.alloc(f32, sh.m * sh.k);
+        for (x) |*v| v.* = rnd.floatNorm(f32);
+        const w = try arena.alloc(u16, sh.co * sh.k);
+        for (w) |*v| v.* = @truncate(@as(u32, @bitCast(rnd.floatNorm(f32) * 0.02)) >> 16);
+        const bias = try arena.alloc(f32, sh.co);
+        for (bias) |*v| v.* = rnd.floatNorm(f32);
+        var dx = try be.tensorCreate(x.len * 4);
+        defer be.tensorDestroy(&dx);
+        try be.tensorUpload(dx, std.mem.sliceAsBytes(x));
+        var dy = try be.tensorCreate(sh.m * sh.co * 4);
+        defer be.tensorDestroy(&dy);
+        const flop = 2 * @as(f64, @floatFromInt(sh.m * sh.co * sh.k));
+        flop_total += flop * @as(f64, @floatFromInt(sh.per));
+        try stdout.print("{s:<13} m={d:<5} {d}<-{d} x{d}\n", .{ sh.name, sh.m, sh.co, sh.k, sh.per });
+        var first: ?[]f32 = null;
+        for (arms, 0..) |a, ai| {
+            cuda.backend.gemm16_path = a.path;
+            cuda.backend.gemm16_tile = a.tile;
+            const ms = try sustainedMs(be.ctx, timer, struct {
+                be: *cuda.Backend,
+                dy: cuda.backend.DeviceBuffer,
+                dx: cuda.backend.DeviceBuffer,
+                m: usize,
+                w: []const u8,
+                co: usize,
+                k: usize,
+                bias: []const f32,
+                fn run(c: @This()) !void {
+                    try c.be.opGemmBf16(c.dy, c.dx, c.m, c.w, c.co, c.k, c.bias);
+                }
+            }{ .be = be, .dy = dy, .dx = dx, .m = sh.m, .w = std.mem.sliceAsBytes(w), .co = sh.co, .k = sh.k, .bias = bias });
+            // A fresh output, so an arm that stores nothing cannot match the last one.
+            try be.tensorZero(dy, sh.m * sh.co * 4);
+            try be.opGemmBf16(dy, dx, sh.m, std.mem.sliceAsBytes(w), sh.co, sh.k, bias);
+            const y = try arena.alloc(f32, sh.m * sh.co);
+            try be.tensorDownload(dy, std.mem.sliceAsBytes(y));
+            var diff: f32 = 0;
+            var big: f32 = 0;
+            if (first) |f| {
+                for (f, y) |p, q| {
+                    diff = @max(diff, @abs(p - q));
+                    big = @max(big, @abs(p));
+                }
+            } else first = y;
+            totals[ai] += ms * @as(f64, @floatFromInt(sh.per));
+            try stdout.print("  {s:<14} {d:7.3} ms {d:6.1} TFLOP/s  max diff {e:.2} of {d:.2}\n", .{ a.name, ms, flop / ms / 1e9, diff, big });
+        }
+    }
+    try stdout.print("per forward ({d:.2} TFLOP):\n", .{flop_total / 1e12});
+    for (arms, totals) |a, t| try stdout.print("  {s:<14} {d:7.1} ms {d:6.1} TFLOP/s\n", .{ a.name, t, flop_total / t / 1e9 });
+}
+
 fn sustainedMs(ctx: anytype, timer: anytype, c: anytype) !f64 {
     try ctx.timerBegin(timer);
     try c.run();
@@ -3813,7 +4087,7 @@ fn sdCudaTest(gpa: std.mem.Allocator, io: Io, stdout: *Io.Writer, ckpt: []const 
             },
             // This command is the SD-family kernel gate; other architectures have
             // their own text towers and are not exercised here.
-            .krea2, .zimage, .anima, .minimax_h3, .minimax_h3_image, .sensenova, .mageflow, .moss_image, .qwen_image21, .fibo2, .fibo, .nemotron_image => &.{},
+            .krea2, .zimage, .anima, .minimax_h3, .minimax_h3_image, .sensenova, .mageflow, .moss_image, .qwen_image21, .fibo2, .fibo, .nemotron_image, .beers => &.{},
         };
         for (towers) |tw| {
             var tower_arena: std.heap.ArenaAllocator = .init(gpa);
@@ -5066,7 +5340,7 @@ fn mageflowBench(
 
 /// `diffusion-profile <ckpt> [--text-encoder P] [--text-encoder-2 P] [--vae P] [--vae-2 P]
 /// [--size N] [--frames N] [--reps N] [--lora P] [--backend B] [--dit-act D] [--dit-fp8-gemm M]
-/// [--dit-fp4-gemm M] [--prompt S] [--ab split-bias|act:D|perturb|prep3|convpatch|fullbar|tcattn|attn32|fp8|fp4:M|s4|silu|scalarprep|hostmod|lt16:P]
+/// [--dit-fp4-gemm M] [--prompt S] [--ab split-bias|act:D|perturb|prep3|padded|convpatch|fullbar|tcattn|attn32|fp8|fp4:M|s4|silu|scalarprep|hostmod|lt16:P|gemm16:P]
 /// [--dump P]`: one denoiser forward of any family,
 /// through the same `Session` a render uses. The batched best-of-N is the steady-state
 /// s/step; on CUDA the sync-per-op pass after it attributes the time, but its rows can
@@ -5093,10 +5367,12 @@ fn diffusionProfile(arena: std.mem.Allocator, io: Io, stdout: *Io.Writer, args: 
     const Toggle = struct {
         flag: ?*bool = null,
         lt16: ?cuda.backend.Lt16Pick = null,
+        gemm16: ?cuda.backend.Gemm16Path = null,
         what: []const u8,
         fn set(t: @This(), on: bool) void {
             if (t.flag) |f| f.* = on;
             if (t.lt16) |p| cuda.backend.lt16_pick = if (on) p else .timed;
+            if (t.gemm16) |p| cuda.backend.gemm16_path = if (on) p else .pipe;
         }
     };
     var toggle: ?Toggle = null;
@@ -5149,6 +5425,9 @@ fn diffusionProfile(arena: std.mem.Allocator, io: Io, stdout: *Io.Writer, args: 
             } else if (std.mem.eql(u8, v, "prep3")) {
                 // Vulkan's fused int8 prep against the 3-pass chain it replaces.
                 toggle = .{ .flag = &TensorPencil.gpu.context.force_i8_prep_3pass, .what = "3-pass int8 prep" };
+            } else if (std.mem.eql(u8, v, "padded")) {
+                // Vulkan's fused dense coop GEMM against pad + GEMM + bias pass.
+                toggle = .{ .flag = &TensorPencil.gpu.context.Context.disable_dense_fused, .what = "padded coop GEMM" };
             } else if (std.mem.eql(u8, v, "fullbar")) {
                 // Vulkan's hazard-tracked barriers against one after every dispatch.
                 toggle = .{ .flag = &TensorPencil.gpu.context.Context.full_barriers, .what = "full barriers" };
@@ -5167,6 +5446,9 @@ fn diffusionProfile(arena: std.mem.Allocator, io: Io, stdout: *Io.Writer, args: 
             } else if (std.mem.eql(u8, v, "scalarprep")) {
                 // CUDA's prep loading 16 bytes a thread against one element.
                 toggle = .{ .flag = &cuda.backend.Backend.force_scalar_prep, .what = "scalar prep loads" };
+            } else if (std.mem.startsWith(u8, v, "gemm16:")) {
+                // zig-cuda's pipelined 16-bit linear against another `Gemm16Path`.
+                toggle = .{ .gemm16 = std.meta.stringToEnum(cuda.backend.Gemm16Path, v[7..]) orelse return error.InvalidArgs, .what = v };
             } else if (std.mem.startsWith(u8, v, "lt16:")) {
                 // cuBLASLt's timed pick for a 16-bit D against another `Lt16Pick`.
                 toggle = .{ .lt16 = std.meta.stringToEnum(cuda.backend.Lt16Pick, v[5..]) orelse return error.InvalidArgs, .what = v };
@@ -6079,6 +6361,224 @@ fn qwenImage21Checks(comptime arm: type, device: anytype, emu: anytype, stdout: 
     try stdout.print("emulated activation quant vs f32  rel L2 {e:.4}  (the format's own error)\n", .{relL2f(in.exact[0], q)});
     const got = try run(in.model, device, io, arena, in.lat, in.ctxv, in.seq_txt, in.sigmas, in.x_lat);
     try checkQuantNoise(stdout, failures, "first step (W8A8)", in.exact[0], q, wog[0], got[0]);
+}
+
+/// Beers' device step against the CPU forward on the real checkpoint, stage by stage,
+/// with f32 attention and then the backend's own. `layers` cuts the LM for both sides.
+fn beersDevTest(
+    arena: std.mem.Allocator,
+    io: Io,
+    stdout: *Io.Writer,
+    ckpt: []const u8,
+    backend: enum { cuda, zig_cuda, vulkan },
+    layers: usize,
+    gh: usize,
+    gw: usize,
+    sigma: f32,
+) !void {
+    const beers = TensorPencil.models.beers;
+    const bdev = TensorPencil.models.beers_dev;
+    std.Io.Dir.cwd().access(io, ckpt, .{}) catch {
+        try stdout.print("beers device test needs the Beers checkpoint ({s})\n", .{ckpt});
+        return;
+    };
+    var ck = try TensorPencil.pipeline.Container.open(arena, io, ckpt);
+    defer ck.deinit();
+    var model = try beers.Model.load(arena, ck.store(), beers.Config.sft);
+    defer model.deinit();
+    if (layers != 0) model.lm.layers = model.lm.layers[0..@min(layers, model.lm.layers.len)];
+    const cfg = model.cfg;
+    const g: bdev.Grid = .{ .gh = gh, .gw = gw };
+    if (gh % 2 != 0 or gw % 2 != 0) return error.UnsupportedShape;
+
+    // A fixed prefix ending at the image block: what the step sees is its K/V, not its text.
+    var prefix: [24]u32 = undefined;
+    for (prefix[0 .. prefix.len - 1], 0..) |*p, k| p.* = @intCast(1000 + 37 * k);
+    prefix[prefix.len - 1] = cfg.ids.boi;
+    const kv = try beers.prefill(&model, io, arena, &prefix);
+
+    var prng = std.Random.DefaultPrng.init(31);
+    const rnd = prng.random();
+    const cells = g.cells();
+    const n = cells * beers.cell_dim;
+    const z = try arena.alloc(f32, n);
+    for (z) |*v| v.* = rnd.floatNorm(f32);
+    const t = beers.timeOf(sigma);
+
+    var cond = try beers.Cond.fromPrefill(&model, arena, kv, prefix.len, prefix.len, gh, gw);
+    defer cond.deinit(arena);
+    const x = try arena.alloc(f32, n);
+    beers.cellsFromPlanar(x, z, cells);
+    const in: BeersIn = .{ .model = &model, .g = g, .prefix = &prefix, .kv = kv, .n_prefix = prefix.len, .z = z, .x = x, .t = t, .cond = &cond };
+    var failures: usize = 0;
+
+    if (backend == .vulkan) {
+        const arm = TensorPencil.models.beers_gpu;
+        const ctx = TensorPencil.gpu.context.Context.init(arena, io) catch |err| {
+            try stdout.print("vulkan unavailable: {t}\n", .{err});
+            return;
+        };
+        defer ctx.deinit();
+        try stdout.print("== beers-vk-test ==\nvulkan device: {s}\nlm depth {d}, grid {d}x{d} cells, prefix {d}, sigma {d}\n", .{ ctx.deviceName(), model.lm.layers.len, gh, gw, prefix.len, sigma });
+        if (!arm.supported(arena, ctx, &model)) {
+            try stdout.print("checkpoint dtype unsupported on this device\n", .{});
+            return;
+        }
+        const lins = try bdev.deviceLins(arena, &model);
+        const emu: ActEmu(*TensorPencil.gpu.context.Context, TensorPencil.models.lin_gpu.actRounding) = .{ .dev = ctx, .plan = try arm.linPlan(arena, ctx, &model), .lins = lins };
+        try beersChecks(arm, ctx, emu, stdout, &failures, io, arena, in);
+        return summarize(stdout, failures);
+    }
+    const arm = TensorPencil.models.beers_cuda;
+    const cuda = TensorPencil.gpu.cuda;
+    var be = (if (backend == .cuda) cuda.Backend.initLibs(arena) else cuda.Backend.init(arena)) catch |err| {
+        try stdout.print("cuda unavailable: {t}\n", .{err});
+        return;
+    };
+    defer be.deinit();
+    try stdout.print("== beers-cuda-test ==\ncuda device: {s} (kernels: {t})\nlm depth {d}, grid {d}x{d} cells, prefix {d}, sigma {d}\n", .{ be.deviceName(), be.kernels, model.lm.layers.len, gh, gw, prefix.len, sigma });
+    if (!arm.supported(arena, &model)) {
+        try stdout.print("checkpoint dtype unsupported on this backend\n", .{});
+        return;
+    }
+    const lins = try bdev.deviceLins(arena, &model);
+    const emu: ActEmu(*cuda.Backend, TensorPencil.models.lin_cuda.actRounding) = .{ .dev = be, .plan = try arm.linPlan(arena, &model), .lins = lins };
+    try beersChecks(arm, be, emu, stdout, &failures, io, arena, in);
+    try summarize(stdout, failures);
+}
+
+const BeersIn = struct {
+    model: *const TensorPencil.models.beers.Model,
+    g: TensorPencil.models.beers_dev.Grid,
+    prefix: []const u32,
+    kv: []const f32,
+    n_prefix: usize,
+    /// The planar latent, and the same as cells.
+    z: []const f32,
+    x: []const f32,
+    t: f32,
+    cond: *TensorPencil.models.beers.Cond,
+};
+
+/// The CPU forward's stages, traced: what one arm of `beersChecks` holds the device to.
+const BeersRef = struct {
+    tr: TensorPencil.models.beers.Trace,
+    /// Planar x0.
+    x0: []f32,
+
+    fn run(arena: std.mem.Allocator, io: Io, in: BeersIn) !BeersRef {
+        const beers = TensorPencil.models.beers;
+        const cfg = in.model.cfg;
+        const cells = in.g.cells();
+        const n = cells * beers.cell_dim;
+        const tr: beers.Trace = .{
+            .vit_merged = try arena.alloc(f32, in.g.merged() * cfg.lm.hidden),
+            .vit_patch = try arena.alloc(f32, cells * cfg.vit.dim),
+            .lm_img = try arena.alloc(f32, in.g.merged() * cfg.lm.hidden),
+            .low = try arena.alloc(f32, in.g.merged() * cfg.low.out),
+            .gate_low = try arena.alloc(f32, cells * cfg.high.dim),
+            .gated = try arena.alloc(f32, cells * cfg.high.dim),
+            .high = try arena.alloc(f32, n),
+        };
+        const x0 = try arena.alloc(f32, n);
+        try in.model.predictX0(io, arena, in.cond, in.x, in.t, x0, &tr);
+        const planar = try arena.alloc(f32, n);
+        beers.planarFromCells(planar, x0, cells);
+        return .{ .tr = tr, .x0 = planar };
+    }
+
+    /// The stages a check compares, in forward order; x0 last.
+    const names = [_][]const u8{ "vit_merged", "vit_patch", "lm_img", "low", "gate_low", "gated", "high", "x0" };
+
+    /// Each of `names`, the gate and high stages raster as the CPU traces them.
+    fn stages(self: BeersRef) [names.len][]const f32 {
+        const t = self.tr;
+        return .{ t.vit_merged.?, t.vit_patch.?, t.lm_img.?, t.low.?, t.gate_low.?, t.gated.?, t.high.?, self.x0 };
+    }
+
+    /// The device's traced stage `name`, in the CPU trace's row order.
+    fn fromDevice(arena: std.mem.Allocator, trace: *const TensorPencil.models.beers_dev.Trace, name: []const u8, in: BeersIn) ![]const f32 {
+        const got = trace.get(name).?;
+        const cfg = in.model.cfg;
+        const width: usize = if (std.mem.eql(u8, name, "high")) TensorPencil.models.beers.cell_dim else cfg.high.dim;
+        const blocked = std.mem.eql(u8, name, "gate_low") or std.mem.eql(u8, name, "gated") or std.mem.eql(u8, name, "high");
+        return if (blocked) TensorPencil.models.beers_dev.rasterFromBlock(arena, got, in.g, width) else got;
+    }
+};
+
+/// Two arms. f32 attention against a CPU forward that rounds each GEMM input as the
+/// device route does; then the device's own attention against the plain CPU forward.
+///
+/// The first arm has no fixed bound: rounding to 16 bits turns any last-bit difference
+/// into a whole 16-bit step, and attention scales that by its logits, so two exact
+/// forwards a 1e-6 nudge apart already differ by ~1e-3. Each stage is held to a few
+/// times that control instead.
+fn beersChecks(comptime arm: type, device: anytype, emu: anytype, stdout: *Io.Writer, failures: *usize, io: Io, arena: std.mem.Allocator, in: BeersIn) !void {
+    const bdev = TensorPencil.models.beers_dev;
+    const beers = TensorPencil.models.beers;
+    const g = in.g;
+
+    // The prefix prefill, at the step's prefix and at one past a 128-row tile.
+    const long = try arena.alloc(u32, 150);
+    for (long[0 .. long.len - 1], 0..) |*p, k| p.* = @intCast(2000 + 53 * k);
+    long[long.len - 1] = in.model.cfg.ids.boi;
+    for ([_][]const u32{ in.prefix, long }) |ids| {
+        const rounded = blk: {
+            emu.install();
+            defer TensorPencil.ops.matmul.act_quant = null;
+            break :blk try beers.prefill(in.model, io, arena, ids);
+        };
+        const plain = try beers.prefill(in.model, io, arena, ids);
+        const got = try arm.prefill(in.model, device, arena, ids, null);
+        // The layers that ran: `--layers` leaves the rest of the config's depth unwritten.
+        const run = in.model.lm.layers.len * 2 * ids.len * in.model.cfg.lm.kvDim();
+        const floor = relL2f(plain[0..run], rounded[0..run]);
+        try stdout.print("  control prefix K/V, {d} tokens: rel L2 {e:.4} (the CPU at the device's activation rounding)\n", .{ ids.len, floor });
+        try checkRel(stdout, failures, try arena.print("prefix K/V, {d} tokens (rounding emulated)", .{ids.len}), rounded[0..run], got[0..run], checkTol(@max(3 * floor, 1e-3)));
+        try checkRel(stdout, failures, try arena.print("prefix K/V, {d} tokens", .{ids.len}), plain[0..run], got[0..run], checkTol(@max(3 * floor, 1e-3)));
+    }
+
+    var sess = try arm.Session.init(arena, device, in.model, in.kv, in.n_prefix, in.n_prefix, g.gh, g.gw, bdev.timeSlots(1));
+    defer sess.deinit(arena, device);
+    var ws = try arm.Workspace.init(device, in.model, in.n_prefix, g);
+    defer ws.deinit(device);
+
+    const rounded, const nudged = blk: {
+        emu.install();
+        defer TensorPencil.ops.matmul.act_quant = null;
+        var nin = in;
+        const xn = try arena.dupe(f32, in.x);
+        var prng = std.Random.DefaultPrng.init(5);
+        for (xn) |*e| e.* *= 1 + 1e-6 * prng.random().floatNorm(f32);
+        nin.x = xn;
+        break :blk .{ try BeersRef.run(arena, io, in), try BeersRef.run(arena, io, nin) };
+    };
+    const plain = try BeersRef.run(arena, io, in);
+    const want_r = rounded.stages();
+    const ctrl = nudged.stages();
+    const want_p = plain.stages();
+
+    const got = try arena.alloc(f32, plain.x0.len);
+    for ([_]bool{ true, false }) |exact| {
+        arm.force_attn_f32 = exact;
+        defer arm.force_attn_f32 = false;
+        const tag: []const u8 = if (exact) "f32 attention, rounding emulated" else "device attention";
+        const least: f64 = if (exact) 1e-5 else 3e-2;
+        var trace: bdev.Trace = .{ .gpa = arena };
+        try arm.forward(in.model, device, &sess, &ws, io, arena, got, in.z, in.t, &trace, null);
+        const batched = try arena.alloc(f32, got.len);
+        try arm.forward(in.model, device, &sess, &ws, io, arena, batched, in.z, in.t, null, null);
+        // The stages compound: a late stage's error includes every earlier one's.
+        for (BeersRef.names, 0..) |name, i| {
+            const dev_stage: []const f32 = if (i == BeersRef.names.len - 1) got else try BeersRef.fromDevice(arena, &trace, name, in);
+            const want = if (exact) want_r[i] else want_p[i];
+            const floor = relL2f(want_r[i], ctrl[i]);
+            const tol = checkTol(@max(3 * floor, least));
+            if (exact) try stdout.print("  control {s}: rel L2 {e:.4} (the same forward 1e-6 apart)\n", .{ name, floor });
+            try checkRel(stdout, failures, try arena.print("{s} ({s})", .{ name, tag }), want, dev_stage, tol);
+        }
+        try checkRel(stdout, failures, try arena.print("x0 batched ({s})", .{tag}), if (exact) rounded.x0 else plain.x0, batched, checkTol(@max(3 * relL2f(rounded.x0, nudged.x0), least)));
+    }
 }
 
 /// MOSS-Image's Qwen3.5 encoder on a device against the fixture's exact conditioning.
@@ -9469,10 +9969,13 @@ fn dumpCoopSpv(arena: std.mem.Allocator, io: Io, stdout: *Io.Writer, dir: []cons
     }
     const Shader = struct { name: []const u8, code: []align(4) const u8 };
     const shaders = [_]Shader{
-        .{ .name = "coop", .code = try cm.buildGemmShared(arena, false, cm.coop_warps8, cm.coop_acc_h16, false, false, frag, frag, 64, 64, null) },
-        .{ .name = "coop_f16w", .code = try cm.buildGemmShared(arena, true, false, false, false, false, frag, frag, tile, tile, null) },
-        .{ .name = "coop_c16", .code = try cm.buildGemmShared(arena, false, cm.coop_warps8, true, true, false, frag, frag, 64, 64, null) },
-        .{ .name = "coop_bf16w", .code = try cm.buildGemmShared(arena, true, false, false, false, true, frag, frag, tile, tile, null) },
+        .{ .name = "coop", .code = try cm.buildGemmShared(arena, false, cm.coop_warps8, cm.coop_acc_h16, false, false, frag, frag, 64, 64, cm.reference_shared, null) },
+        .{ .name = "coop_f16w", .code = try cm.buildGemmShared(arena, true, false, false, false, false, frag, frag, tile, tile, cm.reference_shared, null) },
+        .{ .name = "coop_c16", .code = try cm.buildGemmShared(arena, false, cm.coop_warps8, true, true, false, frag, frag, 64, 64, cm.reference_shared, null) },
+        .{ .name = "coop_bf16w", .code = try cm.buildGemmShared(arena, true, false, false, false, true, frag, frag, tile, tile, cm.reference_shared, null) },
+        .{ .name = "coop_dense_bf16", .code = try cm.buildGemmShared(arena, true, false, false, false, true, frag, frag, tile, tile, cm.reference_shared, .{ .out_f32 = true, .dense = true }) },
+        .{ .name = "coop_dense_f16", .code = try cm.buildGemmShared(arena, true, false, false, false, false, frag, frag, tile, tile, cm.reference_shared, .{ .out_f32 = true, .dense = true }) },
+        .{ .name = "coop_dense_f16_out16", .code = try cm.buildGemmShared(arena, true, false, false, false, false, frag, frag, tile, tile, cm.reference_shared, .{ .out_f32 = false, .dense = true }) },
         .{ .name = "coop_i8", .code = try cm.buildGemmI8(arena, cm.i8_mt, cm.i8_nt) },
         .{ .name = "scores", .code = try cm.buildGemmScores(arena, 128, cm.scores_stage_k) },
         .{ .name = "attn_out", .code = try cm.buildGemmAttnOut(arena) },

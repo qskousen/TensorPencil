@@ -319,7 +319,22 @@ pub fn materializeF32(alloc: std.mem.Allocator, w: Weight) !Weight {
 /// `regrid`: the weight too as the device runs it, an svdq weight on its per-row int8 grid.
 /// `nvfp4` quantizes the activation to NVFP4 (`ops.nvfp4.quantizeActRow`); `w_e4m3`
 /// multiplies an NVFP4 weight as its e4m3 decode (`ops.nvfp4.decodeE4m3`).
-pub const ActQuant = struct { bits: u4 = 0, rotate: bool = false, regrid: bool = false, fp8: bool = false, nvfp4: bool = false, w_e4m3: bool = false };
+pub const ActQuant = struct {
+    bits: u4 = 0,
+    rotate: bool = false,
+    regrid: bool = false,
+    fp8: bool = false,
+    nvfp4: bool = false,
+    w_e4m3: bool = false,
+    /// A dense route that stages its f32 activation at 16 bits, with `bits` 0.
+    half: Half = .none,
+
+    pub const Half = enum { none, f16, bf16 };
+
+    fn any(q: ActQuant) bool {
+        return q.bits != 0 or q.half != .none;
+    }
+};
 
 /// A device check's reference: called per linear, so the CPU carries the activation
 /// quantization of the route the device takes for that weight, and the check measures
@@ -331,6 +346,19 @@ pub var act_quant: ?ActQuantHook = null;
 /// away (to the nearest e4m3, ties even, for `fp8`), the device's clamp, dequantized and
 /// rotated back. NVFP4 is `ops.nvfp4.emulateActRow`.
 pub fn emulateActQuant(row: []f32, q: ActQuant) void {
+    switch (q.half) {
+        .none => {},
+        .f16 => {
+            std.debug.assert(q.bits == 0);
+            for (row) |*v| v.* = @floatCast(@as(f16, @floatCast(v.*)));
+            return;
+        },
+        .bf16 => {
+            std.debug.assert(q.bits == 0);
+            for (row) |*v| v.* = dtypes.bf16ToF32(dtypes.f32ToBf16(v.*));
+            return;
+        },
+    }
     std.debug.assert(q.bits == 8 or q.bits == 4);
     std.debug.assert(!q.nvfp4);
     if (q.fp8) {
@@ -362,7 +390,7 @@ pub fn matmul(
 ) Error!void {
     if (act_quant) |h| {
         const q = h.of(h.ctx, w, m);
-        if (q.bits != 0) {
+        if (q.any()) {
             std.debug.assert(x.len == m * w.cols);
             const xq = try gpa.dupe(f32, x);
             defer gpa.free(xq);

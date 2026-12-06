@@ -36,7 +36,9 @@ pub const answerText = tool_call.answerText;
 pub const ScanResult = union(enum) {
     none,
     partial: struct { text_before: []const u8 },
-    call: struct { text_before: []const u8, attrs: []const u8, prompt: []const u8, after: []const u8 },
+    /// `json`: `attrs` is the whole call object and `prompt` its raw JSON string
+    /// contents, escapes and all (`chat.parseImageCalls` decodes them).
+    call: struct { text_before: []const u8, attrs: []const u8, prompt: []const u8, after: []const u8, json: bool = false },
 };
 
 /// True if `idx` sits at the start of a line in `buf` (only whitespace precedes
@@ -68,6 +70,8 @@ pub const image_tool_name = "generate_image";
 /// tag, or a native tool-call block naming `image_tool_name`, whichever comes
 /// first. For the native form `attrs` is the block body (see `parseGenAttrs`).
 pub fn nextImageCall(buf: []const u8) ScanResult {
+    const bare = nextBareJsonCall(buf);
+    if (bare != .none) return bare;
     const tag = nextImageTag(buf);
     const native = nextNativeImageCall(buf);
     return switch (native) {
@@ -94,6 +98,18 @@ fn nextNativeImageCall(buf: []const u8) ScanResult {
             .none => return .none,
             .partial => |p| return .{ .partial = .{ .text_before = buf[0 .. buf.len - rest.len + p.text_before.len] } },
             .block => |b| {
+                if (!b.k2) {
+                    const body = std.mem.trim(u8, b.body, " \t\r\n");
+                    if (jsonImageCall(body)) |prompt| return .{ .call = .{
+                        .text_before = buf[0 .. buf.len - rest.len + b.text_before.len],
+                        .attrs = body,
+                        .prompt = prompt,
+                        .after = b.after,
+                        .json = true,
+                    } };
+                    rest = b.after;
+                    continue;
+                }
                 const name = tool_call.k2Name(b.body) orelse "";
                 if (std.mem.eql(u8, name, image_tool_name)) {
                     var prompt: []const u8 = "";
@@ -111,6 +127,163 @@ fn nextNativeImageCall(buf: []const u8) ScanResult {
                 rest = b.after;
             },
         }
+    }
+}
+
+/// A reply whose answer opens with the call object itself, the Hermes body with
+/// no `<tool_call>` around it, optionally in a ```json fence: Beers writes its
+/// calls this way. Only at the start of `buf`, so JSON further into an answer
+/// stays text. While the object streams it is pending only as long as its
+/// opening still reads as an image call.
+fn nextBareJsonCall(buf: []const u8) ScanResult {
+    var t = std.mem.trimStart(u8, buf, " \t\r\n");
+    // Slices of `buf`: `segments` measures a call's span by pointer.
+    const before = buf[0 .. buf.len - t.len];
+    const pending: ScanResult = .{ .partial = .{ .text_before = before } };
+    const fenced = std.mem.startsWith(u8, t, "```");
+    if (fenced) {
+        const nl = std.mem.findScalar(u8, t, '\n') orelse
+            return if (std.mem.startsWith(u8, "```json", t) or std.mem.startsWith(u8, t, "```json")) pending else .none;
+        const lang = std.mem.trim(u8, t[3..nl], " \t\r");
+        if (lang.len != 0 and !std.mem.eql(u8, lang, "json")) return .none;
+        t = std.mem.trimStart(u8, t[nl + 1 ..], " \t\r\n");
+        if (t.len == 0) return pending;
+    }
+    if (t.len == 0 or t[0] != '{') return .none;
+    const end = jsonValueEnd(t, 0) orelse
+        return if (opensImageCall(t)) pending else .none;
+    const obj = t[0..end];
+    const prompt = jsonImageCall(obj) orelse return .none;
+    var after = t[end..];
+    if (fenced) {
+        const tail = std.mem.trimStart(u8, after, " \t\r\n");
+        if (std.mem.startsWith(u8, tail, "```")) after = tail[3..];
+    }
+    return .{ .call = .{ .text_before = before, .attrs = obj, .prompt = prompt, .after = after, .json = true } };
+}
+
+/// Whether an unfinished object can still turn out to be an image call: no member
+/// is complete yet, one names the image tool, or every complete member is its
+/// arguments (models write those first too).
+fn opensImageCall(t: []const u8) bool {
+    var it: JsonMembers = .{ .s = t, .i = 1 };
+    while (it.next()) |m| {
+        if (namesImageTool(m.key, m.value)) return true;
+        if (!isArgsKey(m.key)) return false;
+    }
+    return true;
+}
+
+/// Whether one member names the image tool. The key varies (`name`, `function`,
+/// `function_name`, `action` are all measured from Beers), so any key but the
+/// arguments' own fields counts.
+fn namesImageTool(key: []const u8, value: []const u8) bool {
+    if (std.mem.eql(u8, key, "prompt") or isArgsKey(key)) return false;
+    const v = jsonString(value) orelse return false;
+    return std.mem.eql(u8, v, image_tool_name);
+}
+
+fn isArgsKey(key: []const u8) bool {
+    for ([_][]const u8{ "arguments", "parameters", "args", "input" }) |k| if (std.mem.eql(u8, key, k)) return true;
+    return false;
+}
+
+/// The raw prompt of a complete call object naming the image tool
+/// (`namesImageTool`): `prompt` in its arguments object, its arguments when they
+/// are a string, or a top-level `prompt`. Null for any other object.
+/// `jsonCallArgs` in chat.zig decodes the same three places.
+fn jsonImageCall(obj: []const u8) ?[]const u8 {
+    if (obj.len == 0 or obj[0] != '{') return null;
+    var is_image = false;
+    var prompt: ?[]const u8 = null;
+    var top_prompt: ?[]const u8 = null;
+    var it: JsonMembers = .{ .s = obj, .i = 1 };
+    while (it.next()) |m| {
+        if (namesImageTool(m.key, m.value)) {
+            is_image = true;
+        } else if (isArgsKey(m.key) and m.value.len > 0) {
+            if (m.value[0] == '{') {
+                var args: JsonMembers = .{ .s = m.value, .i = 1 };
+                while (args.next()) |a| if (std.mem.eql(u8, a.key, "prompt")) {
+                    if (jsonString(a.value)) |v| prompt = v;
+                };
+            } else if (jsonString(m.value)) |v| prompt = v;
+        } else if (std.mem.eql(u8, m.key, "prompt")) {
+            top_prompt = jsonString(m.value);
+        }
+    }
+    if (!is_image) return null;
+    return prompt orelse top_prompt orelse "";
+}
+
+/// A string value's raw contents, or null when `v` is not a string.
+fn jsonString(v: []const u8) ?[]const u8 {
+    if (v.len < 2 or v[0] != '"' or v[v.len - 1] != '"') return null;
+    return v[1 .. v.len - 1];
+}
+
+/// The members of one object, keys raw (escapes kept) and values as their raw
+/// spans. Stops at the first thing that is not well-formed.
+const JsonMembers = struct {
+    s: []const u8,
+    i: usize,
+
+    fn next(self: *JsonMembers) ?struct { key: []const u8, value: []const u8 } {
+        self.skipWs();
+        if (self.i < self.s.len and self.s[self.i] == ',') self.i += 1;
+        self.skipWs();
+        if (self.i >= self.s.len or self.s[self.i] != '"') return null;
+        const key_end = jsonValueEnd(self.s, self.i) orelse return null;
+        const key = self.s[self.i + 1 .. key_end - 1];
+        self.i = key_end;
+        self.skipWs();
+        if (self.i >= self.s.len or self.s[self.i] != ':') return null;
+        self.i += 1;
+        self.skipWs();
+        const v_end = jsonValueEnd(self.s, self.i) orelse return null;
+        const value = std.mem.trimEnd(u8, self.s[self.i..v_end], " \t\r\n");
+        self.i = v_end;
+        return .{ .key = key, .value = value };
+    }
+
+    fn skipWs(self: *JsonMembers) void {
+        while (self.i < self.s.len and std.mem.findScalar(u8, " \t\r\n", self.s[self.i]) != null) self.i += 1;
+    }
+};
+
+/// One past the end of the JSON value starting at `s[at]`: a string, an object
+/// or array (brackets matched outside strings), or a bare literal up to the next
+/// delimiter. Null while it is unfinished.
+fn jsonValueEnd(s: []const u8, at: usize) ?usize {
+    if (at >= s.len) return null;
+    switch (s[at]) {
+        '"' => {
+            var i = at + 1;
+            while (i < s.len) : (i += 1) switch (s[i]) {
+                '\\' => i += 1,
+                '"' => return i + 1,
+                else => {},
+            };
+            return null;
+        },
+        '{', '[' => {
+            var depth: usize = 0;
+            var i = at;
+            while (i < s.len) : (i += 1) switch (s[i]) {
+                '"' => i = (jsonValueEnd(s, i) orelse return null) - 1,
+                '{', '[' => depth += 1,
+                '}', ']' => {
+                    depth -= 1;
+                    if (depth == 0) return i + 1;
+                },
+                else => {},
+            };
+            return null;
+        },
+        else => {
+            const e = std.mem.findAnyPos(u8, s, at, ",}] \t\r\n") orelse return null;
+            return if (e == at) null else e;
+        },
     }
 }
 
@@ -376,6 +549,69 @@ test "a run still reports its calls when no image survived" {
     try std.testing.expectEqual(@as(usize, 0), s[1].calls.len);
     try std.testing.expectEqual(@as(usize, 2), s[1].calls.n_calls);
     try std.testing.expectEqualStrings("<image>a</image>\n<image>b</image>", s[1].calls.text);
+}
+
+test "nextImageCall: an answer that is a bare JSON image call is a call" {
+    const r = nextImageCall("\n{\"name\": \"generate_image\", \"arguments\": {\"prompt\": \"a \\\"red\\\" fox\"}}");
+    try testing.expect(r.call.json);
+    try testing.expectEqualStrings("\n", r.call.text_before);
+    try testing.expectEqualStrings("a \\\"red\\\" fox", r.call.prompt);
+    try testing.expectEqualStrings("", r.call.after);
+
+    const fenced = nextImageCall("```json\n{\n  \"name\": \"generate_image\",\n  \"arguments\": {\n    \"prompt\": \"雪山\"\n  }\n}\n```\nMore.");
+    try testing.expectEqualStrings("雪山", fenced.call.prompt);
+    try testing.expectEqualStrings("\nMore.", fenced.call.after);
+
+    // `function` in place of `name`, and the prompt at the top level.
+    try testing.expectEqualStrings("x", nextImageCall("{\"function\": \"generate_image\", \"prompt\": \"x\"}").call.prompt);
+}
+
+test "nextImageCall: other JSON is text, and JSON after prose is not a call" {
+    try testing.expectEqual(ScanResult.none, nextImageCall("{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Paris\"}}"));
+    try testing.expectEqual(ScanResult.none, nextImageCall("{\"answer\": 4}"));
+    try testing.expectEqual(ScanResult.none, nextImageCall("Like this: {\"name\": \"generate_image\", \"arguments\": {\"prompt\": \"x\"}}"));
+    try testing.expectEqual(ScanResult.none, nextImageCall("```python\nprint(1)\n```"));
+}
+
+test "nextImageCall: a JSON call is pending while it streams, other JSON is not" {
+    for ([_][]const u8{ "{", "{\"na", "{\n  \"name\": \"generate_im", "```json\n{\"name\": \"generate_image\", \"arguments\": {\"prompt\": \"a fo", "```js" }) |t| {
+        errdefer std.debug.print("pending? {s}\n", .{t});
+        try testing.expect(nextImageCall(t) == .partial);
+    }
+    try testing.expectEqual(ScanResult.none, nextImageCall("{\"answer\": 4, \"more"));
+    try testing.expectEqual(ScanResult.none, nextImageCall("{\"name\": \"get_weather\", \"argu"));
+}
+
+test "nextImageCall: the tool may be named under any key, its arguments a string" {
+    const action = nextImageCall("{\n\"action\": \"generate_image\",\n\"arguments\": \"an apple\"\n}");
+    try testing.expectEqualStrings("an apple", action.call.prompt);
+    try testing.expectEqualStrings("a", nextImageCall("{\"function_name\": \"generate_image\", \"arguments\": {\"prompt\": \"a\"}}").call.prompt);
+    try testing.expectEqualStrings("b", nextImageCall("{\"arguments\": {\"prompt\": \"b\"}, \"tool\": \"generate_image\"}").call.prompt);
+    // The tool's name as a prompt is not a call.
+    try testing.expectEqual(ScanResult.none, nextImageCall("{\"prompt\": \"generate_image\"}"));
+    // Still pending while it streams, whichever key comes first.
+    for ([_][]const u8{ "{\"function_name\": \"generate_im", "{\"action\": \"generate_image\", \"argu", "{\"arguments\": {\"prompt\": \"a fo", "{\"arguments\": \"x\", \"na" }) |t| {
+        errdefer std.debug.print("pending? {s}\n", .{t});
+        try testing.expect(nextImageCall(t) == .partial);
+    }
+}
+
+test "nextImageCall: a Hermes <tool_call> JSON body naming the image tool is a call" {
+    const r = nextImageCall("Sure.\n<tool_call>\n{\"name\": \"generate_image\", \"arguments\": {\"prompt\": \"a fox\"}}\n</tool_call>\nDone.");
+    try testing.expect(r.call.json);
+    try testing.expectEqualStrings("Sure.\n", r.call.text_before);
+    try testing.expectEqualStrings("a fox", r.call.prompt);
+    try testing.expectEqualStrings("\nDone.", r.call.after);
+    try testing.expectEqual(ScanResult.none, nextImageCall("<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {}}\n</tool_call>"));
+}
+
+test "a bare JSON call is one call run" {
+    var buf: [4]Segment = undefined;
+    const reply = "{\"name\": \"generate_image\", \"arguments\": {\"prompt\": \"a\"}}";
+    const s = segments(reply, 1, &buf);
+    try testing.expectEqual(@as(usize, 1), s.len);
+    try testing.expectEqual(@as(usize, 1), s[0].calls.len);
+    try testing.expectEqualStrings(reply, s[0].calls.text);
 }
 
 test "nextImageCall: a native K2 generate_image block is a call, other tools are text" {

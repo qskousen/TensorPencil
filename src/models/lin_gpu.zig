@@ -285,7 +285,6 @@ pub fn check(ctx: *const gpu.Context, lins: []const Weight, use: Use) Verdict {
     return dual_lin.check(Caps, Caps.fromContext(ctx), lins, use);
 }
 
-/// `check`, logging the refusal under `who` and returning it as an error.
 /// What the route for `w` at `m` rows does to its activation, for a device check's CPU
 /// reference (`ops.matmul.act_quant`). The integer convrot routes only: a block-quant
 /// int8 decode also re-quantizes the weight, which this does not model.
@@ -298,6 +297,22 @@ pub fn actQuant(ctx: *gpu.Context, p: Plan, w: Weight, m: usize) ops.matmul.ActQ
     };
 }
 
+/// `actQuant`, and for a dense route that stages an f32 input at 16 bits, that width:
+/// the reference for a device check holding dense weights to an exact CPU forward. Only
+/// f32 activation buffers, and only the routes below; any other is taken as exact.
+pub fn actRounding(ctx: *gpu.Context, p: Plan, w: Weight, m: usize) ops.matmul.ActQuant {
+    const q = actQuant(ctx, p, w, m);
+    if (q.bits != 0) return q;
+    const caps = Caps.fromContext(ctx);
+    return .{ .half = switch (dual_lin.routeOf(Caps, caps, w, m, p.policy()) orelse return q) {
+        // The bf16 cooperative GEMM where the device built it, else the weight as f16.
+        .gemm_bf16, .h16_bf16 => if (caps.bf16w) .bf16 else .f16,
+        .gemm_f16, .h16_f16 => .f16,
+        else => .none,
+    } };
+}
+
+/// `check`, logging the refusal under `who` and returning it as an error.
 pub fn plan(ctx: *const gpu.Context, lins: []const Weight, use: Use, who: []const u8) error{UnsupportedCheckpoint}!Plan {
     return dual_lin.plan(Caps, Caps.fromContext(ctx), lins, use, who);
 }

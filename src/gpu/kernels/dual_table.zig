@@ -642,6 +642,7 @@ pub const entries = [_]Entry{
     .{ .name = "mamba2_conv_step", .wg = elem_wg },
     .{ .name = "mamba2_step", .wg = row_wg, .kind = .rows },
     .{ .name = "tanh", .wg = elem_wg },
+    .{ .name = "add_row_scaled", .wg = elem_wg },
 };
 
 pub fn get(comptime name: []const u8) Entry {

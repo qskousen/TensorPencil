@@ -906,9 +906,10 @@ export fn nvfp4_decode_t() callconv(abi.kernel) void {
 // it would build an n×n scores plane where an n×77 one is wanted (16M against
 // 315K entries at a 512² SD1.5 latent). One thread per (query, head); K/V are
 // small enough to stay hot in L2 across the whole launch.
-// a = q [seq_q][n_heads*hd], b = k, c = v (both [seq_kv][n_heads*hd]),
+// a = q [seq_q][n_heads*hd], b = k, c = v (both [seq_kv][n_kv*hd]),
 // d = out [seq_q][n_heads*hd].
-// u0 = seq_q, u1 = n_heads, u2 = head_dim (<=256), u3 = seq_kv, f0 = scale.
+// u0 = seq_q, u1 = n_heads, u2 = head_dim (<=256), u3 = seq_kv, u4 = n_kv (0 for
+// n_heads), f0 = scale.
 export fn attn_cross() callconv(abi.kernel) void {
     const idx = gpu.global_invocation_id[0];
     const n_heads = pc.u1;
@@ -916,9 +917,10 @@ export fn attn_cross() callconv(abi.kernel) void {
     const hd = pc.u2;
     const seq_kv = pc.u3;
     const scale = pc.f0;
+    const n_kv = if (pc.u4 == 0) n_heads else pc.u4;
     const head = idx % n_heads;
     const qb = idx * hd;
-    const dim = n_heads * hd;
+    const dim = n_kv * hd;
     var acc: [256]f32 = undefined;
     var t: u32 = 0;
     while (t < hd) : (t += 1) acc[t] = 0;
@@ -926,7 +928,7 @@ export fn attn_cross() callconv(abi.kernel) void {
     var denom: f32 = 0;
     var j: u32 = 0;
     while (j < seq_kv) : (j += 1) {
-        const kb = j * dim + head * hd;
+        const kb = j * dim + (head / (n_heads / n_kv)) * hd;
         var sc: f32 = 0;
         t = 0;
         while (t < hd) : (t += 1) sc += a.data[qb + t] * b.data[kb + t];

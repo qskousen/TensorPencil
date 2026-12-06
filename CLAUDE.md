@@ -267,6 +267,7 @@ tensor names (`detectFamily`), never from a flag.
 | `fibo` (1.5) | `models/fibo.zig` | SmolLM3 3B, every state | Wan 2.2 TI2V |
 | `minimax_h3_image` | `models/minimax_h3.zig`, no audio, PDD heads | H3's Qwen3-VL 32B | H3's encoder + single-frame ViT |
 | `nemotron_image` | none: a Nemotron-H LM writes codebook tokens (`models/nemotron_image.zig`) | the LM itself | L24SQ ViT |
+| `beers` | `models/beers.zig`: a Qwen3-VL-4B that also chats, its tower and three heads | the LM itself | none (16 px RGB cells) |
 
 Weight formats (`models/quant_weight.zig` reads them all; BACKEND.md §7 has the matrix):
 

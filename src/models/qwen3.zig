@@ -838,7 +838,12 @@ pub const CausalLM = struct {
     final_norm: []const f32,
 
     pub fn load(gpa: std.mem.Allocator, store: WeightStore) !CausalLM {
-        const cfg = try Config.detect(store);
+        return loadConfig(gpa, store, try Config.detect(store));
+    }
+
+    /// `load` with the configuration given rather than detected, for a stack whose
+    /// shape no preset matches (Beers' width-reduced fixture).
+    pub fn loadConfig(gpa: std.mem.Allocator, store: WeightStore, cfg: Config) !CausalLM {
         var arena = std.heap.ArenaAllocator.init(gpa);
         errdefer arena.deinit();
         const alloc = arena.allocator();
@@ -951,14 +956,31 @@ pub const CausalLM = struct {
         freqs: ops.rope.Freqs,
         out: ?[]f32,
     ) !void {
-        const cfg = self.cfg;
-        const seq = ids.len;
-        std.debug.assert(seq > 0 and seq <= cache.remaining());
-        std.debug.assert(cache.n_layers == cfg.n_layers and cache.kv_dim == cfg.kvDim());
-
-        const x = try gpa.alloc(f32, seq * cfg.hidden);
+        const x = try gpa.alloc(f32, ids.len * self.cfg.hidden);
         defer gpa.free(x);
         try embedTokens(self.embed, ids, x);
+        try self.forwardEmbedsCached(io, gpa, x, cache, freqs, false, out);
+    }
+
+    /// `forwardCached` over embedding rows `x` ([seq * hidden], overwritten), for a
+    /// caller that splices rows the embedding table does not hold. `bidirectional`
+    /// makes the whole batch one block that sees itself in full and the cached
+    /// prefix causally (an image block).
+    pub fn forwardEmbedsCached(
+        self: *const CausalLM,
+        io: std.Io,
+        gpa: std.mem.Allocator,
+        x: []f32,
+        cache: *KvCache,
+        freqs: ops.rope.Freqs,
+        bidirectional: bool,
+        out: ?[]f32,
+    ) !void {
+        const cfg = self.cfg;
+        std.debug.assert(x.len % cfg.hidden == 0);
+        const seq = x.len / cfg.hidden;
+        std.debug.assert(seq > 0 and seq <= cache.remaining());
+        std.debug.assert(cache.n_layers == cfg.n_layers and cache.kv_dim == cfg.kvDim());
 
         var scratch = try Scratch.init(gpa, seq, cfg);
         defer scratch.deinit(gpa);
@@ -967,9 +989,9 @@ pub const CausalLM = struct {
         const pos0 = cache.len;
         for (self.layers, 0..) |layer, l| {
             if (cfg.qk_norm) {
-                try transformer.layerForward(transformer.qwen3_spec, .cached, io, gpa, layer, x, seq, dims, freqs, cfg.rms_eps, cache, l, pos0, false, &scratch);
+                try transformer.layerForward(transformer.qwen3_spec, .cached, io, gpa, layer, x, seq, dims, freqs, cfg.rms_eps, cache, l, pos0, bidirectional, &scratch);
             } else {
-                try transformer.layerForward(transformer.llama_spec, .cached, io, gpa, layer, x, seq, dims, freqs, cfg.rms_eps, cache, l, pos0, false, &scratch);
+                try transformer.layerForward(transformer.llama_spec, .cached, io, gpa, layer, x, seq, dims, freqs, cfg.rms_eps, cache, l, pos0, bidirectional, &scratch);
             }
         }
         cache.commit(seq);

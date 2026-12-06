@@ -797,6 +797,8 @@ pub fn run(init: std.process.Init) !void {
     // diffusion thread is still touching a transcript/gallery image as those are
     // freed; then the LLM, then the gallery.
     defer {
+        // Hidden first: waiting for a spawned host to stop can take seconds.
+        _ = SDLBackend.c.SDL_HideWindow(back.window);
         // The last events land in the mirror, which the flush below writes
         // from; then the host goes (a spawned one exits with us).
         pumpHost();

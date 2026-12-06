@@ -65,6 +65,10 @@ const qwen3_gpu = @import("tp_models").models.qwen3_gpu;
 const krea2_text = @import("tp_models").models.krea2_text;
 const dit_mod = @import("tp_models").models.dit;
 const sensenova = @import("tp_models").models.sensenova;
+const beers = @import("tp_models").models.beers;
+const beers_cuda = @import("tp_models").models.beers_cuda;
+const beers_gpu = @import("tp_models").models.beers_gpu;
+const beers_dev = @import("tp_models").models.beers_dev;
 const nemotron_h = @import("tp_models").models.nemotron_h;
 const nemotron_h_cuda = @import("tp_models").models.nemotron_h_cuda;
 const nemotron_image = @import("tp_models").models.nemotron_image;
@@ -949,6 +953,8 @@ pub fn defaultSchedulerFor(fam: Family) sampler.Scheduler {
         .sd15, .sdxl => .normal,
         // Not sampled on a schedule; an answer only because a UI asks every family.
         .nemotron_image => .simple,
+        // Its own kappa schedule, which no ComfyUI scheduler reproduces.
+        .beers => .reference,
     };
 }
 
@@ -1708,16 +1714,16 @@ pub const Cond = struct {
     /// the layout and the payload need it, and deriving it again from a
     /// re-tokenized prompt is how the two would drift apart.
     h3: ?H3Refs = null,
-    /// SenseNova only: the RoPE t index the generated tokens take.
+    /// SenseNova and Beers: the RoPE position the generated block starts at (SenseNova's
+    /// t index, Beers' time token), null for `seq`.
     ///
-    /// It rides on the conditioning because it is NOT derivable from `seq`: a
-    /// reference picture's tokens all share ONE t index, so an edit prompt's t
-    /// runs short of its token count. Reconstructing it as `seq` puts the canvas
-    /// three positions past where the prefix ended, and the sequence axis has
-    /// theta 5e6, whose fastest channel turns a radian per position — so the
-    /// canvas attends against a prefix rotated out from under it and the render is
-    /// structured noise.
-    sn_time: ?u32 = null,
+    /// It rides on the conditioning because it is NOT derivable from `seq`: an image
+    /// in the prefix takes fewer positions than tokens, so the position runs short of
+    /// the token count. Reconstructing it as `seq` puts the canvas past where the
+    /// prefix ended, and at theta 5e6 the fastest channel turns a radian per position,
+    /// so the canvas attends against a prefix rotated out from under it and the render
+    /// is structured noise.
+    gen_pos: ?u32 = null,
     /// SDXL's pooled CLIP-G vector (1280). Null for the families that do not use one.
     ///
     /// It rides on the conditioning rather than being folded into it because the vector
@@ -1873,7 +1879,7 @@ pub const CondNoise = struct {
     pub fn concatSupported(f: Family) bool {
         return switch (f) {
             .krea2, .sd15, .sdxl, .mageflow, .moss_image, .minimax_h3, .minimax_h3_image, .qwen_image21 => true,
-            .zimage, .anima, .sensenova, .fibo2, .fibo, .nemotron_image => false,
+            .zimage, .anima, .sensenova, .fibo2, .fibo, .nemotron_image, .beers => false,
         };
     }
 
@@ -2002,17 +2008,18 @@ pub const EncodeOptions = struct {
 /// Identifies what `encodeTextRaw(text, o)` puts in `Cond.data`, for
 /// `Session.side_encodes`. The encoder's own state is not in it: the session
 /// empties that cache when it changes.
-fn encodeKey(text: []const u8, o: EncodeOptions) u64 {
+fn encodeKey(fam: Family, text: []const u8, o: EncodeOptions) u64 {
     // Each field is hashed below or listed here with why it cannot change `data`.
     // A new field fails this until it is sorted into one or the other.
     const not_hashed = .{
         "cancel",
         // `encodeText`'s perturbation; `encodeTextRaw` never reads it.
         "cond_noise",
-        // Seeds H3's reference rows, which land in `Cond.h3`, not `data`.
-        "render_seed",
     };
     const hashed = .{
+        // Hashed for Beers only, whose instruction it picks. Elsewhere it seeds
+        // H3's reference rows, outside `data`, and hashing it would miss every render.
+        "render_seed",
         "prompt_syntax", "emphasis",        "steps",         "prompt_type",
         "h3_ref_images", "h3_ref_area",     "h3_ref_videos", "h3_ref_audios",
         "h3_target_frames", "h3_keyframes", "h3_canvas_h",   "h3_canvas_w",
@@ -2082,6 +2089,7 @@ fn encodeKey(text: []const u8, o: EncodeOptions) u64 {
     }
     H.int(&h, o.mf_ref_images.len);
     for (o.mf_ref_images) |r| H.img(&h, r);
+    if (fam == .beers) H.int(&h, o.render_seed % beers.instructions.len);
     return h.final();
 }
 
@@ -2089,17 +2097,20 @@ test {
     _ = encode_cache;
 }
 
-test "encodeKey separates every option that reaches the rows, and ignores the seed" {
+test "encodeKey separates every option that reaches the rows, and the seed only where it picks the prompt" {
     const base: EncodeOptions = .{};
-    const k = encodeKey("moon", base);
-    try std.testing.expectEqual(k, encodeKey("moon", .{ .render_seed = 7 }));
-    try std.testing.expect(k != encodeKey("mood", base));
-    try std.testing.expect(k != encodeKey("moon", .{ .prompt_syntax = .a1111 }));
-    try std.testing.expect(k != encodeKey("moon", .{ .prompt_type = .negative }));
+    const k = encodeKey(.krea2, "moon", base);
+    try std.testing.expectEqual(k, encodeKey(.krea2, "moon", .{ .render_seed = 7 }));
+    const kb0 = encodeKey(.beers, "moon", base);
+    try std.testing.expect(kb0 != encodeKey(.beers, "moon", .{ .render_seed = 7 }));
+    try std.testing.expectEqual(kb0, encodeKey(.beers, "moon", .{ .render_seed = beers.instructions.len }));
+    try std.testing.expect(k != encodeKey(.krea2, "mood", base));
+    try std.testing.expect(k != encodeKey(.krea2, "moon", .{ .prompt_syntax = .a1111 }));
+    try std.testing.expect(k != encodeKey(.krea2, "moon", .{ .prompt_type = .negative }));
     const px_a = [_]f32{ 0.1, 0.2, 0.3 };
     const px_b = [_]f32{ 0.1, 0.2, 0.4 };
-    const ka = encodeKey("moon", .{ .mf_ref_images = &.{.{ .rgb = &px_a, .width = 1, .height = 1 }} });
-    const kb = encodeKey("moon", .{ .mf_ref_images = &.{.{ .rgb = &px_b, .width = 1, .height = 1 }} });
+    const ka = encodeKey(.krea2, "moon", .{ .mf_ref_images = &.{.{ .rgb = &px_a, .width = 1, .height = 1 }} });
+    const kb = encodeKey(.krea2, "moon", .{ .mf_ref_images = &.{.{ .rgb = &px_b, .width = 1, .height = 1 }} });
     try std.testing.expect(ka != k);
     try std.testing.expect(ka != kb);
 }
@@ -2628,7 +2639,7 @@ fn senseNovaPrefix(model: *const sensenova.Model, cond: Cond) sensenova.Prefix {
         .seq = cond.seq,
         .kv_dim = kv_dim,
         .n_layers = model.cfg.n_layers,
-        .time = cond.sn_time orelse @intCast(cond.seq),
+        .time = cond.gen_pos orelse @intCast(cond.seq),
     };
 }
 
@@ -2793,6 +2804,16 @@ pub const Denoiser = struct {
     sn_vk: ?sensenova_gpu.Session = null,
     sn_vk_neg: ?sensenova_gpu.Session = null,
     sn_vk_ws: ?sensenova_gpu.Workspace = null,
+    /// Beers' conditioning per branch at this resolution: the prefix caches on the CPU,
+    /// or the device sessions and their shared workspace.
+    bz_pos: ?beers.Cond = null,
+    bz_neg: ?beers.Cond = null,
+    bz_cu: ?beers_cuda.Session = null,
+    bz_cu_neg: ?beers_cuda.Session = null,
+    bz_cu_ws: ?beers_cuda.Workspace = null,
+    bz_vk: ?beers_gpu.Session = null,
+    bz_vk_neg: ?beers_gpu.Session = null,
+    bz_vk_ws: ?beers_gpu.Workspace = null,
     /// The schedule, owned: a LoRA rebuild needs it after the caller's copy is gone.
     sigmas: []f32 = &.{},
     /// The LoRA strengths everything above was built at. Each family caches the
@@ -2804,6 +2825,12 @@ pub const Denoiser = struct {
     pub fn deinit(self: *Denoiser, gpa: std.mem.Allocator) void {
         if (self.sess.denoiserLora()) |st| st.level = null;
         if (self.h3i) |*x| x.deinit(self.sess, gpa);
+        if (self.bz_pos) |*c| c.deinit(gpa);
+        if (self.bz_neg) |*c| c.deinit(gpa);
+        inline for (.{ "bz_cu", "bz_cu_neg" }) |f| if (@field(self, f)) |*x| x.deinit(gpa, self.sess.cu_be.?);
+        inline for (.{ "bz_vk", "bz_vk_neg" }) |f| if (@field(self, f)) |*x| x.deinit(gpa, self.sess.gpu_ctx.?);
+        if (self.bz_cu_ws) |*x| x.deinit(self.sess.cu_be.?);
+        if (self.bz_vk_ws) |*x| x.deinit(self.sess.gpu_ctx.?);
         gpa.free(self.sigmas);
         if (self.v_neg) |b| gpa.free(b);
         if (self.sd_ws) |*w| w.deinit();
@@ -2989,6 +3016,7 @@ pub const Denoiser = struct {
             .minimax_h3_image => return self.predictH3Image(gpa, v_out, latent, sigma, cancel),
             .minimax_h3 => unreachable, // `denoiser` refuses H3; a clip runs `ClipDenoiser`.
             .nemotron_image => unreachable, // `denoiser` refuses it; it does not denoise.
+            .beers => return self.predictBeers(gpa, v_out, latent, sigma, cancel),
             .krea2 => {},
         }
         const dit = &s.models.krea2.dit;
@@ -3067,6 +3095,48 @@ pub const Denoiser = struct {
         const v_neg = self.v_neg.?;
         try model.predict(s.io, gpa, v_neg, latent, self.lat_h, self.lat_w, senseNovaPrefix(model, self.cond_neg.?), t, cancel);
         sampler.applyCfg(v_out, v_neg, self.cfg);
+    }
+
+    /// Beers predicts x0. CFG on velocities is CFG on x0, since the velocity is linear in
+    /// x0 at fixed x.
+    fn predictBeers(
+        self: *Denoiser,
+        gpa: std.mem.Allocator,
+        v_out: []f32,
+        latent: []const f32,
+        sigma: f32,
+        cancel: ?*std.atomic.Value(bool),
+    ) !void {
+        std.debug.assert(v_out.len == beers.cell_dim * self.lat_h * self.lat_w and latent.len == v_out.len);
+        const t = beers.timeOf(sigma);
+        const x0 = try gpa.alloc(f32, v_out.len);
+        defer gpa.free(x0);
+        try self.beersX0(gpa, false, latent, t, x0, cancel);
+        if (self.bz_neg != null or self.bz_cu_neg != null or self.bz_vk_neg != null) {
+            if (cancel) |c| if (c.load(.acquire)) return error.Canceled;
+            const x0n = try gpa.alloc(f32, v_out.len);
+            defer gpa.free(x0n);
+            try self.beersX0(gpa, true, latent, t, x0n, cancel);
+            beers.guide(x0, null, x0n, self.cfg, 1);
+        }
+        beers.velocityFromX0(v_out, latent, x0, sigma);
+    }
+
+    /// One branch's x0 for the planar latent, planar too, wherever its conditioning is.
+    fn beersX0(self: *Denoiser, gpa: std.mem.Allocator, neg: bool, latent: []const f32, t: f32, out: []f32, cancel: ?*std.atomic.Value(bool)) !void {
+        const s = self.sess;
+        const model = &s.models.beers.dit;
+        if (self.bz_cu_ws) |*ws| return beers_cuda.forward(model, s.cu_be.?, if (neg) &self.bz_cu_neg.? else &self.bz_cu.?, ws, s.io, gpa, out, latent, t, null, cancel);
+        if (self.bz_vk_ws) |*ws| return beers_gpu.forward(model, s.gpu_ctx.?, if (neg) &self.bz_vk_neg.? else &self.bz_vk.?, ws, s.io, gpa, out, latent, t, null, cancel);
+        // The CPU forward reads cells.
+        const cells = self.lat_h * self.lat_w;
+        const x = try gpa.alloc(f32, out.len);
+        defer gpa.free(x);
+        const x0 = try gpa.alloc(f32, out.len);
+        defer gpa.free(x0);
+        beers.cellsFromPlanar(x, latent, cells);
+        try model.predictX0(s.io, gpa, if (neg) &self.bz_neg.? else &self.bz_pos.?, x, t, x0, null);
+        beers.planarFromCells(out, x0, cells);
     }
 
     /// Z-Image's forward: the timestep vector, then the image half and the joint
@@ -3975,6 +4045,12 @@ pub fn componentSpec(fam: Family, comp: Component) error{NoSuchComponent}!Compon
             },
             .conditioner2, .decoder, .decoder2 => error.NoSuchComponent,
         },
+        // Like SenseNova: the LM encodes the prompt and the canvas is RGB.
+        .beers => switch (comp) {
+            .denoiser => .{ .prefixes = &.{""}, .probes = &.{beers.gate_probe} },
+            .conditioner => .{ .prefixes = &.{""}, .probes = &.{"model.language_model.embed_tokens.weight"} },
+            .conditioner2, .decoder, .decoder2 => error.NoSuchComponent,
+        },
         // The language model reads the prompt itself, so like SenseNova the
         // "conditioner" is the primary file again. The decoder is the L24SQ ViT's
         // safetensors, whose encoder half it never loads.
@@ -4141,7 +4217,7 @@ fn encoderConfigFor(fam: Family) ?qwen3.Config {
         .qwen_image21 => qwen3.Config.vl_8b,
         .zimage => qwen3.Config.qwen3_4b,
         .anima => qwen3.Config.qwen3_0_6b,
-        .sd15, .sdxl, .sensenova, .minimax_h3, .minimax_h3_image, .moss_image, .nemotron_image => null,
+        .sd15, .sdxl, .sensenova, .minimax_h3, .minimax_h3_image, .moss_image, .nemotron_image, .beers => null,
     };
 }
 
@@ -4233,6 +4309,11 @@ pub const Family = enum {
     /// or latent; its render is `Session.generateNemotronImage`, not the stage loop.
     /// See `models/nemotron_image.zig`.
     nemotron_image,
+    /// Beers (ERNIE's Cheers v2), a Qwen3-VL-4B that both chats and paints. Pixel space
+    /// at 16 px per cell: the canvas runs through the model's own vision tower into the
+    /// LM behind a prefilled prompt, and three heads read the LM's image rows back out
+    /// as an x0 prediction. Sampled on its own kappa schedule. See `models/beers.zig`.
+    beers,
 
     /// Whether this family runs the `sd_unet` / `sd_vae` / CLIP stack, i.e. whether
     /// `Session.sd()` returns a model set. SD1.5 and SDXL differ only in configuration
@@ -4247,7 +4328,7 @@ pub const Family = enum {
     pub fn supportsLora(self: Family) bool {
         return switch (self) {
             .minimax_h3, .minimax_h3_image, .sensenova, .krea2, .zimage, .anima, .mageflow, .moss_image, .qwen_image21, .fibo2, .fibo, .sd15, .sdxl => true,
-            .nemotron_image => false,
+            .nemotron_image, .beers => false,
         };
     }
 
@@ -4263,6 +4344,8 @@ pub const Family = enum {
         return switch (self) {
             // Qwen-Image 2.1 is patch 1, but diffusers rounds the image to 32 px.
             .krea2, .zimage, .anima, .minimax_h3, .minimax_h3_image, .qwen_image21 => true,
+            // A cell is 16 px and the tower merges 2x2 cells into one LM row.
+            .beers => true,
             // SenseNova's canvas is pixels, and it is padded to 32 px per axis by
             // the model itself, so "even" is not the constraint here; `latentShape`
             // rounds to `tokenPx` instead. Mage-Flow is patch 1: a token IS a
@@ -4272,11 +4355,33 @@ pub const Family = enum {
         };
     }
 
+    /// The pixel multiple a render size must be, given the pixels per latent
+    /// cell: two cells where the patch folds 2x2 cells into one token.
+    pub fn pixelMultiple(self: Family, px_per_lat: usize) usize {
+        return if (self.latentMustBeEven()) @max(8, 2 * px_per_lat) else 8;
+    }
+
+    /// Image pixels per latent cell for the family's release checkpoints, for a
+    /// caller with no session (`Session.spatialDownscale` reads the loaded VAE).
+    pub fn spatialScale(self: Family) usize {
+        return switch (self) {
+            .krea2, .anima => wan_vae.spatial_scale,
+            .zimage => zimage.spatial_scale,
+            .sd15, .sdxl => sd_vae.spatial_scale,
+            .minimax_h3, .minimax_h3_image => minimax_h3.spatial_downscale,
+            .sensenova => sensenova.spatial_scale,
+            .mageflow, .moss_image, .qwen_image21, .fibo2 => mage_vae.spatial_scale,
+            .fibo => fibo.spatial_scale,
+            .nemotron_image => nemotron_image.patch,
+            .beers => beers.cell_px,
+        };
+    }
+
     /// Whether `encode` runs the denoiser's own weights, so swapping the denoiser
     /// store changes the conditioning too.
     pub fn conditionsFromDenoiser(self: Family) bool {
         return switch (self) {
-            .sensenova, .nemotron_image => true,
+            .sensenova, .nemotron_image, .beers => true,
             .krea2, .zimage, .anima, .sd15, .sdxl, .mageflow, .minimax_h3, .minimax_h3_image, .moss_image, .qwen_image21, .fibo2, .fibo => false,
         };
     }
@@ -4286,7 +4391,7 @@ pub const Family = enum {
     pub fn isVideo(self: Family) bool {
         return switch (self) {
             .minimax_h3 => true,
-            .krea2, .zimage, .anima, .sd15, .sdxl, .sensenova, .mageflow, .minimax_h3_image, .moss_image, .qwen_image21, .fibo2, .fibo, .nemotron_image => false,
+            .krea2, .zimage, .anima, .sd15, .sdxl, .sensenova, .mageflow, .minimax_h3_image, .moss_image, .qwen_image21, .fibo2, .fibo, .nemotron_image, .beers => false,
         };
     }
 
@@ -4295,7 +4400,7 @@ pub const Family = enum {
     pub fn hasAudio(self: Family) bool {
         return switch (self) {
             .minimax_h3 => true,
-            .krea2, .zimage, .anima, .sd15, .sdxl, .sensenova, .mageflow, .minimax_h3_image, .moss_image, .qwen_image21, .fibo2, .fibo, .nemotron_image => false,
+            .krea2, .zimage, .anima, .sd15, .sdxl, .sensenova, .mageflow, .minimax_h3_image, .moss_image, .qwen_image21, .fibo2, .fibo, .nemotron_image, .beers => false,
         };
     }
 };
@@ -4625,6 +4730,14 @@ pub const SenseNovaModels = struct {
     dit: sensenova.Model,
 };
 
+/// Beers: one file holds the LM, the vision tower and the heads; the tokenizer is
+/// Qwen3's own.
+pub const BeersModels = struct {
+    tok: tokenizer_mod.Tokenizer,
+    dit_st: Container,
+    dit: beers.Model,
+};
+
 /// Nemotron-Labs-Image: the GGUF language model with its tokenizer and template, and
 /// the decoder from the side file. The device LM is built on the first render and kept.
 pub const NemotronImageModels = struct {
@@ -4706,6 +4819,7 @@ pub const Models = union(Family) {
     fibo2: Fibo2Models,
     fibo: FiboModels,
     nemotron_image: NemotronImageModels,
+    beers: BeersModels,
 };
 
 /// Which family a denoiser checkpoint belongs to, from its tensor names alone.
@@ -4715,6 +4829,7 @@ pub const Models = union(Family) {
 /// point is that the inputs are what they claim to be.
 pub fn detectFamily(store: weights_mod.WeightStore) !Family {
     if (nemotron_image.isImageCheckpoint(store)) return .nemotron_image;
+    if (beers.isCheckpoint(store)) return .beers;
     // SDXL must be tested before SD1.5, and by a tensor SD1.5 does not have. Both
     // are LDM UNets with the same `input_blocks.0.0` stem, so the stem cannot tell them
     // apart; `label_emb` (the micro-conditioning projection) exists only in SDXL. Reading
@@ -4850,7 +4965,7 @@ fn sdConfigs(fam: Family) struct { unet: sd_unet.Config, vae: sd_vae.Config, cli
     return switch (fam) {
         .sd15 => .{ .unet = sd_unet.sd15, .vae = sd_vae.sd15, .clip = clip_text.clip_l },
         .sdxl => .{ .unet = sd_unet.sdxl, .vae = sd_vae.sdxl, .clip = clip_text.clip_l },
-        .krea2, .zimage, .anima, .minimax_h3, .minimax_h3_image, .sensenova, .mageflow, .moss_image, .qwen_image21, .fibo2, .fibo, .nemotron_image => unreachable,
+        .krea2, .zimage, .anima, .minimax_h3, .minimax_h3_image, .sensenova, .mageflow, .moss_image, .qwen_image21, .fibo2, .fibo, .nemotron_image, .beers => unreachable,
     };
 }
 
@@ -4995,6 +5110,8 @@ pub fn familySigmaTable(fam: Family, ladder: []const f32, shift: f32) sampler.Si
         .sd15, .sdxl => .{ .discrete = ladder },
         // Not sampled on a schedule; an answer only because a UI asks every family.
         .nemotron_image => .{ .flux = shift },
+        // The same shift as its kappa schedule at kappa 0, over ComfyUI's 1000 rungs.
+        .beers => .{ .discrete_flow = shift },
     };
 }
 
@@ -5007,6 +5124,7 @@ pub fn familySchedule(gpa: std.mem.Allocator, fam: Family, ladder: []const f32, 
         .reference => switch (fam) {
             .qwen_image21 => (sm.DiffusersFlow{}).buildAt(gpa, steps, shift, lat_h * lat_w),
             .fibo => fibo.flow.buildAt(gpa, steps, shift, lat_h * lat_w),
+            .beers => beers.sigmaSchedule(gpa, steps, shift, beers.default_kappa),
             else => error.SchedulerUnsupported,
         },
         // The release's own list: the step count is the list's.
@@ -5037,16 +5155,7 @@ pub fn stepLevels(gpa: std.mem.Allocator, fam: Family, width: usize, height: usi
         else => &.{},
     };
     defer gpa.free(ladder);
-    const ds: usize = switch (fam) {
-        .krea2, .anima => wan_vae.spatial_scale,
-        .zimage => zimage.spatial_scale,
-        .sd15, .sdxl => sd_vae.spatial_scale,
-        .minimax_h3, .minimax_h3_image => minimax_h3.spatial_downscale,
-        .sensenova => sensenova.spatial_scale,
-        .mageflow, .moss_image, .qwen_image21, .fibo2 => mage_vae.spatial_scale,
-        .fibo => fibo.spatial_scale,
-        .nemotron_image => nemotron_image.patch,
-    };
+    const ds = fam.spatialScale();
     const lat_h = height / ds;
     const lat_w = width / ds;
     const sigmas = try familySchedule(gpa, fam, ladder, steps, defaultShiftAt(fam, lat_h, lat_w), sched, lat_h, lat_w);
@@ -5087,6 +5196,7 @@ pub fn defaultShift(fam: Family) f32 {
     return switch (fam) {
         // No schedule, so no shift; 0 keeps it out of the PNG's parameters.
         .nemotron_image => 0,
+        .beers => beers.default_shift,
         .krea2 => sampler.default_shift,
         .zimage => sampler.schedule_mod.z_image_shift,
         // Numerically the same 3.0 as Z-Image's, over a bit-identical table, but
@@ -5150,6 +5260,8 @@ pub fn supportsPromptWeights(fam: Family) bool {
         .moss_image => false,
         // The language model reads the prompt as text; there is no conditioning to weight.
         .nemotron_image => false,
+        // A KV prefix, like SenseNova's.
+        .beers => false,
         .sd15, .sdxl => clip_text.TextEncoder.supports_prompt_weights,
     };
 }
@@ -5445,6 +5557,7 @@ pub const Session = struct {
                 .moe => |e| return @tagName(e.up[0].dtype),
                 else => {},
             } else return "",
+            .beers => |*m| return @tagName(m.dit.lm.layers[0].up.dtype),
         };
         if (lins.len == 0) return "";
         var best = lins[0].dtype;
@@ -5523,12 +5636,12 @@ pub const Session = struct {
                 .moss_image => |*m| m.enc.integerKind(),
                 .sd15, .sdxl => |*m| models_lin.integerKind(m.clip.device_lins) orelse if (m.clip_g) |*g| models_lin.integerKind(g.device_lins) else null,
                 .sensenova => |*m| models_lin.integerKind(m.dit.prefix_lins),
-                .nemotron_image => null,
+                .nemotron_image, .beers => null,
             },
             .denoiser => switch (self.models) {
                 inline .krea2, .zimage, .anima, .mageflow, .moss_image, .sensenova, .minimax_h3, .minimax_h3_image, .qwen_image21, .fibo2, .fibo => |*m| models_lin.integerKind(m.dit.device_lins),
                 .sd15, .sdxl => |*m| models_lin.integerKind(m.unet.device_lins),
-                .nemotron_image => null,
+                .nemotron_image, .beers => null,
             },
             .vae => null,
         };
@@ -5557,6 +5670,8 @@ pub const Session = struct {
             .denoiser => switch (self.models) {
                 // The language model's forward is f32 on every backend.
                 .nemotron_image => {},
+                // f32 activations on every backend.
+                .beers => {},
                 .sd15, .sdxl => |*m| {
                     if (self.cu_be) |b| return sd_unet_cuda.streamDtFor(b, &m.unet, want);
                     // `sdVk`, which a const Session cannot cache.
@@ -5637,7 +5752,7 @@ pub const Session = struct {
                     if (self.gpu_ctx) |gc| if (sensenova_gpu.supported(gc, &m.dit)) return sensenova_dev.streamDtFor(want);
                     if (want != .f32 and self.encoderIntWeights()) return want;
                 },
-                .moss_image, .nemotron_image => {},
+                .moss_image, .nemotron_image, .beers => {},
             },
         }
         return .f32;
@@ -5765,7 +5880,7 @@ pub const Session = struct {
 
     pub fn sd(self: *Session) ?*SdModels {
         return switch (self.models) {
-            .krea2, .zimage, .anima, .minimax_h3, .minimax_h3_image, .sensenova, .mageflow, .moss_image, .qwen_image21, .fibo2, .fibo, .nemotron_image => null,
+            .krea2, .zimage, .anima, .minimax_h3, .minimax_h3_image, .sensenova, .mageflow, .moss_image, .qwen_image21, .fibo2, .fibo, .nemotron_image, .beers => null,
             .sd15 => |*m| m,
             .sdxl => |*m| m,
         };
@@ -5787,6 +5902,7 @@ pub const Session = struct {
             .fibo2 => |*m| m.dit_st.store(),
             .fibo => |*m| m.dit_st.store(),
             .nemotron_image => |*m| m.dit_st.store(),
+            .beers => |*m| m.dit_st.store(),
             .sd15, .sdxl => |*m| m.unet_st.store(),
         };
     }
@@ -5886,7 +6002,7 @@ pub const Session = struct {
             .qwen_image21 => |*m| m.dit.lora = null,
             .fibo2 => |*m| m.dit.lora = null,
             .fibo => |*m| m.dit.lora = null,
-            .nemotron_image => {},
+            .nemotron_image, .beers => {},
             .sd15, .sdxl => |*m| {
                 m.unet.lora = null;
                 m.clip.lora = null;
@@ -6045,7 +6161,7 @@ pub const Session = struct {
         switch (self.models) {
             // H3 resolves a hit list onto each `Lin` during its own walk.
             .minimax_h3, .minimax_h3_image => |*m| return m.dit.attachLora(self.gpa, stack),
-            .nemotron_image => return error.LoraUnsupported,
+            .nemotron_image, .beers => return error.LoraUnsupported,
             .sensenova => |*m| {
                 m.dit.lora = stack;
                 // Both copies: the turbo LoRAs patch only `_mot_gen`, but a file
@@ -6893,7 +7009,7 @@ pub const Session = struct {
                 self.models = switch (fam) {
                     .sd15 => .{ .sd15 = m },
                     .sdxl => .{ .sdxl = m },
-                    .krea2, .zimage, .anima, .minimax_h3, .minimax_h3_image, .sensenova, .mageflow, .moss_image, .qwen_image21, .fibo2, .fibo, .nemotron_image => unreachable,
+                    .krea2, .zimage, .anima, .minimax_h3, .minimax_h3_image, .sensenova, .mageflow, .moss_image, .qwen_image21, .fibo2, .fibo, .nemotron_image, .beers => unreachable,
                 };
             },
             // One file, one model: the prompt is encoded by the trunk's own
@@ -6916,6 +7032,21 @@ pub const Session = struct {
                 t1 = std.Io.Clock.real.now(io).nanoseconds;
                 t2 = t1;
                 self.models = .{ .sensenova = m };
+            },
+            // One file: the LM encodes the prompt and the canvas is RGB.
+            .beers => {
+                var m: BeersModels = .{ .tok = undefined, .dit_st = den_st, .dit = undefined };
+                const den = try self.resolve(gpa, fam, .denoiser, m.dit_st.store(), null, false, opts.dit_path);
+                defer if (den.view) |v| {
+                    v.deinit(gpa);
+                    gpa.destroy(v);
+                };
+                m.dit = try beers.Model.load(gpa, den.store, beers.Config.sft);
+                errdefer m.dit.deinit();
+                m.tok = try tokenizer_mod.Tokenizer.init(gpa);
+                t1 = std.Io.Clock.real.now(io).nanoseconds;
+                t2 = t1;
+                self.models = .{ .beers = m };
             },
             .nemotron_image => {
                 if (opts.backend == .vulkan) {
@@ -7071,6 +7202,7 @@ pub const Session = struct {
             .minimax_h3, .minimax_h3_image => |*m| swapDit(&m.dit, try minimax_h3.DiT.load(self.gpa, store)),
             .sensenova => |*m| swapDit(&m.dit, try sensenova.Model.load(self.gpa, store, sensenova.u15_8b)),
             .nemotron_image => return error.AutoregressiveFamily,
+            .beers => |*m| swapDit(&m.dit, try beers.Model.load(self.gpa, store, beers.Config.sft)),
             .mageflow => |*m| swapDit(&m.dit, try mageflow.DiT.load(self.gpa, store)),
             .moss_image => |*m| swapDit(&m.dit, try moss_image.DiT.load(self.gpa, store)),
             .fibo2 => |*m| swapDit(&m.dit, try fibo2.DiT.load(self.gpa, store)),
@@ -7405,6 +7537,11 @@ pub const Session = struct {
                 m.dit_st.deinit();
                 m.tok.deinit();
             },
+            .beers => |*m| {
+                m.dit.deinit();
+                m.dit_st.deinit();
+                m.tok.deinit();
+            },
         }
         gpa.destroy(self);
     }
@@ -7484,6 +7621,18 @@ pub const Session = struct {
         return defaultShiftAt(self.family(), shape.h, shape.w);
     }
 
+    /// The standard deviation of the noise this family was trained to remove at sigma 1,
+    /// for a latent of `shape`: the initial latent and a stochastic sampler's injected
+    /// noise are both drawn at it.
+    pub fn noiseUnit(self: *const Session, shape: LatentShape) f32 {
+        return switch (self.models) {
+            .sensenova => sensenova.resolutionNoiseScale(sensenova.u15_8b, shape.h, shape.w),
+            // In cells: 4 from 1024 px up.
+            .beers => beers.noiseScale(shape.h, shape.w),
+            else => 1,
+        };
+    }
+
     /// Scale a freshly drawn unit-normal latent to `sigmas[0]`, the way this family
     /// starts a trajectory. A method for the same reason `schedule` is one: the two
     /// parameterizations disagree and a caller that cannot see the family cannot pick.
@@ -7493,8 +7642,7 @@ pub const Session = struct {
     /// `sampler.sdScaleInitialNoise` for why that is not the same as `sigma0` and what
     /// getting it wrong costs.
     ///
-    /// `shape` is here for SenseNova, whose scale is a function of the canvas size
-    /// and is 4.0 at 1024x1024. Nothing else reads it.
+    /// `shape` is for `noiseUnit`.
     pub fn scaleInitialNoise(self: *const Session, x: []f32, sigma0: f32, shape: LatentShape) void {
         switch (self.models) {
             .nemotron_image => {},
@@ -7502,11 +7650,8 @@ pub const Session = struct {
             // each of them is exactly 1.0 at the top of the schedule (Z-Image's and
             // Anima's `time_snr_shift(3, 1)` is 3/3), so it is a bit-identical no-op.
             .krea2, .zimage, .anima, .minimax_h3, .minimax_h3_image, .mageflow, .moss_image, .qwen_image21, .fibo2, .fibo => sampler.scaleInitialNoise(x, sigma0),
-            // The one family whose initial noise is not unit variance. Leaving the
-            // scale out does not soften the image, it renders noise.
-            .sensenova => {
-                sampler.scaleInitialNoise(x, sigma0 * sensenova.resolutionNoiseScale(sensenova.u15_8b, shape.h, shape.w));
-            },
+            // Leaving `noiseUnit` out does not soften the image, it renders noise.
+            .sensenova, .beers => sampler.scaleInitialNoise(x, sigma0 * self.noiseUnit(shape)),
             // Under `--compat a1111` this is the BARE sigma: A1111's
             // `sgm_noise_multiplier` defaults to False, and its own description of the
             // option ("match initial noise to official SDXL implementation - only useful
@@ -7526,7 +7671,7 @@ pub const Session = struct {
     /// wrong ODE. See `sampler.Parameterization`.
     pub fn parameterization(self: *const Session) sampler.Parameterization {
         return switch (self.models) {
-            .krea2, .zimage, .anima, .minimax_h3, .minimax_h3_image, .sensenova, .mageflow, .moss_image, .qwen_image21, .fibo2, .fibo => .flow,
+            .krea2, .zimage, .anima, .minimax_h3, .minimax_h3_image, .sensenova, .mageflow, .moss_image, .qwen_image21, .fibo2, .fibo, .beers => .flow,
             .sd15, .sdxl => .eps,
             // Never sampled; an answer only so this is total.
             .nemotron_image => .flow,
@@ -7575,6 +7720,8 @@ pub const Session = struct {
             .sd15, .sdxl => |*m| m.unet.cfg.channels,
             // No latent: the render is codebook tokens, decoded straight to pixels.
             .nemotron_image => 0,
+            // One channel per pixel of a 16x16 RGB cell.
+            .beers => beers.cell_dim,
         };
     }
 
@@ -7757,7 +7904,7 @@ pub const Session = struct {
     /// session's cache when this text was encoded under the same options. The rows
     /// stay valid until the next side encode.
     fn sideEncode(self: *Session, gpa: std.mem.Allocator, text: []const u8, o: EncodeOptions) !encode_cache.Rows {
-        const key = encodeKey(text, o);
+        const key = encodeKey(self.family(), text, o);
         if (self.side_encodes.get(key, text)) |hit| return hit;
         var c = try self.encodeTextRaw(gpa, text, o);
         defer c.deinit(gpa);
@@ -8039,6 +8186,13 @@ pub const Session = struct {
                 .w2 = (m.clip_g orelse return null).cfg.hidden,
             },
             .nemotron_image => null,
+            .beers => |*m| .{
+                .rows = c.seq,
+                .segs = m.dit.cfg.lm.n_layers * 2,
+                .w = m.dit.cfg.lm.kvDim(),
+                .segs_outer = true,
+                .t_period = 2,
+            },
             // Not hidden states: `[layer][k|v][seq][kv_dim]`, depth outermost. K and
             // V share a layer, hence `t_period = 2`.
             .sensenova => |*m| .{
@@ -8075,6 +8229,7 @@ pub const Session = struct {
             .fibo => |*m| m.vae.scale(),
             // One codebook code per 16x16 patch.
             .nemotron_image => nemotron_image.patch,
+            .beers => beers.cell_px,
         };
     }
 
@@ -8146,6 +8301,7 @@ pub const Session = struct {
             // decode.
             .sensenova => sensenova.canvasToRgb(rgb_out, z, h * w),
             .nemotron_image => {},
+            .beers => beers.latentPreviewInto(rgb_out, z, h, w),
             .mageflow, .moss_image, .fibo2 => mage_vae.latentPreviewInto(rgb_out, z, h, w),
             .fibo => fibo.latentPreviewInto(rgb_out, z, h, w),
             .qwen_image21 => qwen_image21.latentPreviewInto(rgb_out, z, h, w),
@@ -8562,7 +8718,35 @@ pub const Session = struct {
                     if (on_cuda) "cuda" else if (on_vk) "vulkan" else "cpu",
                     @as(f64, @floatFromInt(t1.nanoseconds - t0.nanoseconds)) / 1e9,
                 });
-                return .{ .data = pre.kv, .seq = pre.seq, .sn_time = pre.time };
+                return .{ .data = pre.kv, .seq = pre.seq, .gen_pos = pre.time };
+            },
+            // Like SenseNova, the conditioning is the LM's K/V, here over the text
+            // through the image block's `boi`. An empty negative is the reference's
+            // unconditional branch, the block with no chat turn before it.
+            .beers => |*m| {
+                const uncond = o.prompt_type == .negative and text.len == 0;
+                const ids = try beers.imagePrefix(gpa, &m.tok, beers.real_ids, if (uncond) null else text, beers.instructionFor(o.render_seed));
+                defer gpa.free(ids);
+                const text_only = std.mem.findScalar(u32, ids, m.dit.cfg.ids.time) == null;
+                const on_cuda = text_only and self.cu_be != null and beers_cuda.supported(gpa, &m.dit);
+                const on_vk = text_only and !on_cuda and self.gpu_ctx != null and beers_gpu.supported(gpa, self.gpu_ctx.?, &m.dit);
+                // The trunk the prefill uploads is the denoiser's own.
+                self.setMemTag(.dit);
+                defer self.setMemTag(.te);
+                const t0 = std.Io.Clock.real.now(self.io);
+                const kv = if (on_cuda)
+                    try beers_cuda.prefill(&m.dit, self.cu_be.?, gpa, ids, o.cancel)
+                else if (on_vk)
+                    try beers_gpu.prefill(&m.dit, self.gpu_ctx.?, gpa, ids, o.cancel)
+                else
+                    try beers.prefill(&m.dit, self.io, gpa, ids);
+                const t1 = std.Io.Clock.real.now(self.io);
+                std.log.info("[encode] beers prefix {d} tok on {s} {d:.2}s", .{
+                    ids.len,
+                    if (on_cuda) "cuda" else if (on_vk) "vulkan" else "cpu",
+                    @as(f64, @floatFromInt(t1.nanoseconds - t0.nanoseconds)) / 1e9,
+                });
+                return .{ .data = kv, .seq = ids.len };
             },
         }
     }
@@ -9351,6 +9535,56 @@ pub const Session = struct {
             return d;
         }
 
+        // Beers' conditioning is the prefix's K/V: uploaded once per branch to a device
+        // session, the two sharing a workspace sized for the longer prefix, with the
+        // time token primed for every time on the schedule; or on the CPU moved into a
+        // cache sized for this resolution.
+        if (self.family() == .beers) {
+            const model = &self.models.beers.dit;
+            const g: beers_dev.Grid = .{ .gh = lat_h, .gw = lat_w };
+            const cap = @max(cond_pos.seq, if (use_cfg) cond_neg.?.seq else 0);
+            const ts = try gpa.alloc(f32, sigmas.len);
+            defer gpa.free(ts);
+            var n_ts: usize = 0;
+            for (sigmas) |sg| if (sg > 0) {
+                ts[n_ts] = beers.timeOf(sg);
+                n_ts += 1;
+            };
+            const slots = beers_dev.timeSlots(n_ts);
+            if (self.cu_be) |b| {
+                if (beers_cuda.supported(gpa, model)) {
+                    {
+                        self.setMemTag(.latent);
+                        defer self.setMemTag(.dit);
+                        d.bz_cu = try beers_cuda.Session.init(gpa, b, model, cond_pos.data, cond_pos.seq, cond_pos.gen_pos orelse cond_pos.seq, lat_h, lat_w, slots);
+                        if (use_cfg) d.bz_cu_neg = try beers_cuda.Session.init(gpa, b, model, cond_neg.?.data, cond_neg.?.seq, cond_neg.?.gen_pos orelse cond_neg.?.seq, lat_h, lat_w, slots);
+                        d.bz_cu_ws = try beers_cuda.Workspace.init(b, model, cap, g);
+                    }
+                    // Priming is the first forward, and the weights it uploads are the trunk's.
+                    inline for (.{ "bz_cu", "bz_cu_neg" }) |f| if (@field(d, f)) |*bs|
+                        try beers_cuda.prime(model, b, bs, &d.bz_cu_ws.?, self.io, gpa, ts[0..n_ts]);
+                    return d;
+                }
+                std.log.warn("Beers: this device cannot run its linears; it runs on the CPU. Expect CPU sampling speed.", .{});
+            } else if (self.gpu_ctx) |gc| {
+                if (beers_gpu.supported(gpa, gc, model)) {
+                    {
+                        self.setMemTag(.latent);
+                        defer self.setMemTag(.dit);
+                        d.bz_vk = try beers_gpu.Session.init(gpa, gc, model, cond_pos.data, cond_pos.seq, cond_pos.gen_pos orelse cond_pos.seq, lat_h, lat_w, slots);
+                        if (use_cfg) d.bz_vk_neg = try beers_gpu.Session.init(gpa, gc, model, cond_neg.?.data, cond_neg.?.seq, cond_neg.?.gen_pos orelse cond_neg.?.seq, lat_h, lat_w, slots);
+                        d.bz_vk_ws = try beers_gpu.Workspace.init(gc, model, cap, g);
+                    }
+                    inline for (.{ "bz_vk", "bz_vk_neg" }) |f| if (@field(d, f)) |*bs|
+                        try beers_gpu.prime(model, gc, bs, &d.bz_vk_ws.?, self.io, gpa, ts[0..n_ts]);
+                    return d;
+                }
+                std.log.warn("Beers: this device cannot run its linears; it runs on the CPU. Expect CPU sampling speed.", .{});
+            }
+            d.bz_pos = try beers.Cond.fromPrefill(model, gpa, cond_pos.data, cond_pos.seq, cond_pos.gen_pos orelse cond_pos.seq, lat_h, lat_w);
+            if (use_cfg) d.bz_neg = try beers.Cond.fromPrefill(model, gpa, cond_neg.?.data, cond_neg.?.seq, cond_neg.?.gen_pos orelse cond_neg.?.seq, lat_h, lat_w);
+            return d;
+        }
         // One workspace, shared by both conditioning passes, sized to the longer
         // of the two sequences.
         // SenseNova takes its own arm because it has no text fusion to cache: the
@@ -11894,6 +12128,21 @@ pub const Session = struct {
             return .{ .rgb = rgb, .width = lat_w, .height = lat_h };
         }
 
+        // Beers has no VAE either: each latent cell is a 16x16 RGB tile.
+        if (self.family() == .beers) {
+            const cells = lat_h * lat_w;
+            if (latent.len != beers.cell_dim * cells) return error.LatentSizeMismatch;
+            const x = try gpa.alloc(f32, latent.len);
+            defer gpa.free(x);
+            beers.cellsFromPlanar(x, latent, cells);
+            const planar = try gpa.alloc(f32, latent.len);
+            defer gpa.free(planar);
+            beers.statePlanar(planar, x, lat_h, lat_w);
+            const w = lat_w * beers.cell_px;
+            const h = lat_h * beers.cell_px;
+            return .{ .rgb = try image.planarF32ToRgb8(gpa, planar, w, h), .width = w, .height = h };
+        }
+
         // Mage-Flow. `latent_formats.Flux2.process_out` is the IDENTITY, so there
         // is no denormalization at all, and the codec does not tile: its heavy
         // half is per latent cell and is banded inside `mage_vae.decode`, so a
@@ -12470,14 +12719,9 @@ pub const Session = struct {
             .curve_at = opts.act_steer.curve_at,
             .keep_norm = opts.act_steer.keep_norm,
         } else null);
-        // A latent pixel is 8 image pixels for every family. Beyond that it is the
-        // DENOISER that constrains: the patch-2 transformers (krea2, Z-Image, Anima)
-        // need an even latent, so 16; the SD UNets take any latent, and their
-        // encoder/decoder already carry the odd case (a level that halves rounding up
-        // leaves a skip one row short of twice its own grid, which is what
-        // `Workspace.skip_hw` exists for). ComfyUI's own resolution presets emit odd
-        // latents routinely (1032x1552 -> 129x194), so rejecting them refused sizes
-        // the model renders correctly.
+        // Every family takes multiples of 8; the patch-2 denoisers also need an even
+        // latent (`pixelMultiple`). The SD UNets take odd latents, which ComfyUI's own
+        // presets emit (1032x1552 -> 129x194), via `Workspace.skip_hw`.
         if (opts.width % 8 != 0 or opts.height % 8 != 0) return error.SizeNotMultipleOf8;
         // Before the render moves anything: the figure the arbiter sized the
         // peer's eviction by, compared against the measurement at the sampling peak.
@@ -12485,9 +12729,8 @@ pub const Session = struct {
         std.log.info("[diff-vram] need weights={d}MB scratch={d}MB ({s})", .{
             need.weights >> 20, need.scratch >> 20, if (self.measuredWorkingSet(opts.width, opts.height) != null) "measured" else "unmeasured",
         });
-        if (self.family().latentMustBeEven() and (opts.width % 16 != 0 or opts.height % 16 != 0)) {
-            return error.SizeNotMultipleOf16;
-        }
+        const px_multiple = self.family().pixelMultiple(self.spatialDownscale());
+        if (opts.width % px_multiple != 0 or opts.height % px_multiple != 0) return error.SizeNotPatchAligned;
         if (opts.steps < 1) return error.NoSteps;
         // Per-render, not per-session: the GUI snapshots a config per queued image.
         self.compat = opts.compatConfig();
@@ -12614,7 +12857,9 @@ pub const Session = struct {
                 self.parameterization(),
                 .{
                     .eta = opts.eta,
-                    .s_noise = opts.s_noise,
+                    // Fresh noise at the scale the model was trained to remove; a unit
+                    // draw into a family with a wider one renders stripes.
+                    .s_noise = opts.s_noise * self.noiseUnit(lat_shape),
                     // ComfyUI seeds every sampler's noise from the render's own seed
                     // (`extra_args["seed"]`), the same one that drew the latent.
                     .seed = opts.seed,
@@ -13112,6 +13357,7 @@ test "the live preview follows the family's own latent format" {
             .qwen_image21 => qwen_image21.latent_channels,
             .sd15, .sdxl => sd_vae.latent_channels,
             .nemotron_image => 0,
+            .beers => beers.cell_dim,
         };
         // Exactly the family's channel count, a read one plane past the end is an
         // out-of-bounds panic, which is what the bug was.
@@ -13178,6 +13424,11 @@ test "only the patch-2 denoisers require an even latent" {
     // cells into one token and cannot take an odd grid, the SD UNets can.
     for ([_]Family{ .krea2, .zimage, .anima }) |f| try std.testing.expect(f.latentMustBeEven());
     for ([_]Family{ .sd15, .sdxl }) |f| try std.testing.expect(!f.latentMustBeEven());
+    // A 16 px cell folded 2x2 needs 32 px; an 8 px VAE cell 16.
+    try std.testing.expectEqual(@as(usize, 32), Family.beers.pixelMultiple(Family.beers.spatialScale()));
+    try std.testing.expectEqual(@as(usize, 32), Family.minimax_h3_image.pixelMultiple(Family.minimax_h3_image.spatialScale()));
+    try std.testing.expectEqual(@as(usize, 16), Family.krea2.pixelMultiple(8));
+    try std.testing.expectEqual(@as(usize, 8), Family.sdxl.pixelMultiple(8));
 }
 
 test "vramBreakdown folds only the untagged remainder into latent" {
@@ -13290,7 +13541,7 @@ test "recoverableDecodeErr classifies VAE-decode fallbacks" {
     // Cancellation and structural errors must propagate, never be masked by a
     // silent CPU fallback.
     try std.testing.expect(!recoverableDecodeErr(error.Canceled));
-    try std.testing.expect(!recoverableDecodeErr(error.SizeNotMultipleOf16));
+    try std.testing.expect(!recoverableDecodeErr(error.SizeNotPatchAligned));
 }
 
 const test_gate = @import("tp_models").test_gate;
@@ -13345,6 +13596,96 @@ test "a cached steering encode conditions exactly as a fresh one" {
     var other = try sess.encode(gpa, prompt, .{ .cond_noise = .{ .steers = &other_steers } });
     defer other.deinit(gpa);
     try std.testing.expect(!std.mem.eql(f32, first.data, other.data));
+}
+
+test "Beers renders the reference's own generate_image through the public stages" {
+    // The fixture's `rloop` is the reference's whole render from saved noise: the
+    // seed's instruction, the empty negative as its bare unconditional block, the
+    // kappa schedule, the noise scaled by cell count, CFG on x0 and the byte mapping.
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const ckpt = build_options.model_root ++ "/checkpoints/beers/beers_sft_bf16.safetensors";
+    const fixture = "src/models/assets/beers_real.safetensors";
+    try test_gate.requireModelFile(io, ckpt);
+    try test_gate.requireModelFile(io, fixture);
+
+    var fx = try safetensors.SafeTensors.open(gpa, io, fixture);
+    defer fx.deinit();
+    const meta = fx.metadata.?;
+    const Loop = struct { grid: [2]usize, steps: usize, shift: f32, cfg: f32, kappa: f32, seed: u64 };
+    const parsed = try std.json.parseFromSlice(Loop, gpa, meta.get("loop").?.string, .{});
+    defer parsed.deinit();
+    const L = parsed.value;
+    const gh = L.grid[0];
+    const gw = L.grid[1];
+    const cells = gh * gw;
+    try std.testing.expectEqual(beers.default_kappa, L.kappa);
+
+    var sess = try Session.init(io, gpa, .{ .prompt = "", .backend = .cpu, .dit_path = ckpt }, null);
+    defer sess.deinit();
+    try std.testing.expectEqual(Family.beers, sess.family());
+
+    var pos = try sess.encode(gpa, meta.get("prompt").?.string, .{ .render_seed = L.seed });
+    defer pos.deinit(gpa);
+    const ids = fx.get("rloop.cond_ids").?;
+    const n_ids = ids.info.elemCount();
+    const boi = for (0..n_ids) |i| {
+        if (std.mem.readInt(i32, ids.bytes[i * 4 ..][0..4], .little) == beers.real_ids.boi) break i;
+    } else return error.MissingTensor;
+    try std.testing.expectEqual(boi + 1, pos.seq);
+    var neg = try sess.encode(gpa, "", .{ .prompt_type = .negative, .render_seed = L.seed });
+    defer neg.deinit(gpa);
+    try std.testing.expectEqual(@as(usize, 1), neg.seq);
+
+    const sigmas = try familySchedule(gpa, .beers, &.{}, L.steps, L.shift, null, gh, gw);
+    defer gpa.free(sigmas);
+    var den = try sess.denoiser(gpa, pos, neg, L.cfg, gh, gw, sigmas);
+    defer den.deinit(gpa);
+
+    const noise = try fx.get("rloop.noise").?.toF32Alloc(gpa);
+    defer gpa.free(noise);
+    const x = try gpa.alloc(f32, noise.len);
+    defer gpa.free(x);
+    beers.planarFromCells(x, noise, cells);
+    sess.scaleInitialNoise(x, sigmas[0], .{ .channels = beers.cell_dim, .h = gh, .w = gw });
+    const v = try gpa.alloc(f32, x.len);
+    defer gpa.free(v);
+    for (0..L.steps) |i| {
+        try den.predict(gpa, v, x, sigmas[i], null);
+        for (x, v) |*xv, vv| xv.* += vv * (sigmas[i + 1] - sigmas[i]);
+    }
+
+    const state = try gpa.alloc(f32, x.len);
+    defer gpa.free(state);
+    beers.cellsFromPlanar(state, x, cells);
+    const got = try gpa.alloc(f32, x.len);
+    defer gpa.free(got);
+    beers.stateToImage(got, state, gh, gw);
+    const want = try fx.get("rloop.image").?.toF32Alloc(gpa);
+    defer gpa.free(want);
+    var num: f64 = 0;
+    var den2: f64 = 0;
+    for (want, got) |w, g| {
+        num += (w - g) * (w - g);
+        den2 += w * w;
+    }
+    const rel = @sqrt(num / den2);
+    errdefer std.debug.print("beers render: image rel L2 {e}\n", .{rel});
+    try std.testing.expect(rel < 1e-4);
+
+    var img = try sess.decode(x, gh, gw, .{}, null);
+    defer img.deinit(gpa);
+    const want_bytes = fx.get("rloop.bytes").?.bytes;
+    try std.testing.expectEqual(want_bytes.len, img.rgb.len);
+    var off: usize = 0;
+    var worst: u8 = 0;
+    for (want_bytes, img.rgb) |w, g| {
+        const d = if (w > g) w - g else g - w;
+        off += @intFromBool(d != 0);
+        worst = @max(worst, d);
+    }
+    errdefer std.debug.print("beers render: {d} of {d} bytes differ, worst by {d}\n", .{ off, want_bytes.len, worst });
+    try std.testing.expect(worst <= 1 and off * 200 <= want_bytes.len);
 }
 
 test "generate composed from the public stages is bit-identical to Session.generate" {

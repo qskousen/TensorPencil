@@ -137,6 +137,11 @@ pub fn main(init: std.process.Init) !void {
                 \\[probe] ---- END ----
                 \\
             , .{ rep, turn, v.text.items.len, chat.Session.thoughtLen(v), v.thought_primed, if (v.gen_system) |g| g.len else 0, v.text.items });
+            // What tp-gui would render from this reply, with the tool on.
+            var calls: std.ArrayList(chat.ImageCall) = .empty;
+            defer chat.freeCalls(gpa, &calls);
+            try chat.parseImageCalls(gpa, v, n - 1, s.messages.items[n - 1].cur, .{}, &calls);
+            for (calls.items) |c| try out.print("[probe] image call {d}x{d} steps={d}: {s}\n", .{ c.width, c.height, c.steps, c.prompt });
             try out.flush();
         }
     }

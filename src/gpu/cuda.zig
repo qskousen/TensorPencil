@@ -23,6 +23,7 @@ pub const context = @import("cuda/context.zig");
 pub const Context = context.Context;
 pub const Buffer = context.Buffer;
 pub const backend = @import("cuda/backend.zig");
+pub const shared_weights = @import("cuda/shared_weights.zig");
 pub const Backend = backend.Backend;
 /// The weight-only int GEMM's rotation split and row decodes, the math its dual
 /// kernels run, for host tests.
@@ -43,6 +44,7 @@ test {
     _ = wnoise;
     _ = context;
     _ = backend;
+    _ = shared_weights;
     _ = cublaslt;
     _ = cudnn;
 }

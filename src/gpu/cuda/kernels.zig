@@ -667,7 +667,7 @@ pub fn buildIgemmPipe(alloc: std.mem.Allocator, kstep: usize, fuse: bool, kind: 
 /// `tile.threads()` threads, plus `tile.sharedBytes` of dynamic shared when
 /// `tile.dynamicShared`. Requires m % bm == 0, n % bn == 0, k % kstep == 0. Entry
 /// `igemm_pipe`. A fused build stores `out` for rows below `p_m` only, an unfused one
-/// the raw s32 accumulators of every row. Every tile sums in the same order, so every
+/// the raw s32 accumulators of every row. A 16-bit kind reads no `p_as`. Every tile sums in the same order, so every
 /// tile stores the same bytes.
 pub fn buildIgemmPipeTiled(alloc: std.mem.Allocator, kstep: usize, fuse: bool, kind: IgemmKind, use_ldmatrix: bool, out: Dt, tile: IgemmTile) ![:0]u8 {
     return buildPipe(alloc, kstep, fuse, kind, use_ldmatrix, out, tile, false);
@@ -1169,6 +1169,7 @@ fn buildPipe(alloc: std.mem.Allocator, kstep: usize, fuse: bool, kind: IgemmKind
     // The fused epilogue's per-column operands depend on nj only: load them once.
     const fw = try b.regs(.f32, NT * 2);
     const fb = try b.regs(.f32, NT * 2);
+    const has_as = !conv and bits != 16;
     const f_as0 = try b.reg(.f32);
     const f_as8 = try b.reg(.f32);
     const f_y = try b.regs(.f32, 2);
@@ -1235,8 +1236,8 @@ fn buildPipe(alloc: std.mem.Allocator, kstep: usize, fuse: bool, kind: IgemmKind
         try b.linef("add.s64 {s}, {s}, {s};", .{ rd_rb, rd_c, rd_rb });
         try b.linef("add.s64 {s}, {s}, {s};", .{ rd_rb8, rd_rb, rd_8n });
         if (fuse) {
-            // act_scale[row_mi] and act_scale[row_mi+8]; a conv has none.
-            if (!conv) {
+            // act_scale[row_mi] and act_scale[row_mi+8]; a conv and a 16-bit GEMM have none.
+            if (has_as) {
                 try b.linef("mul.wide.u32 {s}, {s}, 4;", .{ rd_sc, r_row_mi });
                 try b.linef("add.s64 {s}, {s}, {s};", .{ rd_sc, rd_as, rd_sc });
                 try b.linef("ld.global.f32 {s}, [{s}];", .{ f_as0, rd_sc });
@@ -1266,7 +1267,7 @@ fn buildPipe(alloc: std.mem.Allocator, kstep: usize, fuse: bool, kind: IgemmKind
                         try b.linef("mov.b32 {s}, {s};", .{ fy, pr.acc[c] })
                     else
                         try b.linef("cvt.rn.f32.s32 {s}, {s};", .{ fy, pr.acc[c] });
-                    if (!conv) try b.linef("mul.f32 {s}, {s}, {s};", .{ fy, fy, pr.as });
+                    if (has_as) try b.linef("mul.f32 {s}, {s}, {s};", .{ fy, fy, pr.as });
                     try b.linef("mul.f32 {s}, {s}, {s};", .{ fy, fy, fw[nj * 2 + c] });
                     try b.linef("@{s} add.rn.f32 {s}, {s}, {s};", .{ p_bias, fy, fy, fb[nj * 2 + c] });
                 }

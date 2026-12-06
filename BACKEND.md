@@ -572,6 +572,69 @@ tokenizer corpus, the TI2V decode fixture and the gated real-encoder test.
 `cfg-lockstep-test <ckpt> --text-encoder P --vae P --backend B [--vram-budget G]`
 (lockstep against two forwards, bit for bit).
 
+### 2P. Beers (Qwen3-VL-4B that chats and paints, pixel space)
+
+One checkpoint is both a chat model and an image model. The canvas is 16x16 RGB cells
+(768 channels per cell, no VAE). Each step runs it through the model's own vision tower
+as a still, into the LM behind the prefilled prompt KV, and three heads (low at the
+merged grid, a gate that mixes in the tower's patch embedding, high and post at the
+cell grid) read an x0 prediction off the image rows. `models/beers.zig`'s header lists
+the silent conventions.
+
+| Stage | cpu | vulkan | zig-cuda | cuda | Files |
+|---|---|---|---|---|---|
+| **Prompt prefix** (36 layers, KV handed over in f32) | ✅ | ✅ | ✅ | ✅ | `beers.prefill`, `beers_dev.prefill` (text only; a prefix with the time token or an image block is the CPU's) |
+| **Vision tower** (24 blocks, no deepstack) | ✅ | ✅ | ✅ | ✅ | `minimax_h3_vit_dev.zig` |
+| **LM image rows** (time row causal, image rows bidirectional) | ✅ | ✅ | ✅ | ✅ | `beers_dev.zig` |
+| **Low / gate / high / post heads** | ✅ | ✅ | ✅ | ✅ | `beers_dev.zig` |
+| **Schedule** (kappa 0.35, `--scheduler reference`, the default) | ✅ | ✅ | ✅ | ✅ | `beers.sigmaSchedule` |
+| **Decode** | ✅ | — | — | — | no VAE: cells to pixels, `clamp((x+1)/2)` |
+| **latent2rgb preview** | ✅ | — | — | — | one pixel per cell, its mean |
+| **Text chat** (Qwen3 LLM stack, `jinja.beers_template`) | ✅ | ✅ | ✅ | ✅ | `llm/model_file.zig`, `qwen3{,_gpu,_cuda}.zig` |
+| **Images in chat** (clean blocks at t = 0, a render after the chat's prefix, dual CFG with history images) | ✅ | — | — | — | `beers.forwardChat`, `beers.guide`; no GUI route yet |
+| **LoRA sidecar** | — | — | — | — | not yet |
+
+- The denoiser step is written once (`beers_dev.step`) over the `beers_cuda` and
+  `beers_gpu` adapters; every linear goes through `lin_cuda` / `lin_gpu`. The prefix is
+  prefilled on the same adapter (`beers_dev.prefill`, causal attention through the f32
+  kernels), handed back to the host as the conditioning and uploaded once per session. The time token's K/V
+  depend only on the prefix and t, so each session primes them for every time on the
+  schedule at once (`beers_dev.primeTime`), and the step's LM batch is the image rows.
+  Activations are f32 (no activation dial yet).
+- The heads attend at three shapes, two of which share (heads, kv_heads, hd); Vulkan's
+  `attn_gpu.AnyScratch` is sized per shape at the larger caps, and `runAny` refuses a
+  call past its sizing instead of overrunning it.
+- The bf16 single-file export is what loads. ggufy's GGUF and W4A8 conversions do not
+  load yet.
+- The noise is not unit variance (`beers.noiseScale`, 4 from 1024 px up):
+  `Session.noiseUnit` scales the initial latent AND a stochastic sampler's injected noise
+  (`s_noise`). Without the second, Euler a renders vertical stripes.
+- The instruction prefix the model was trained under is picked by `seed % 22`; the
+  reference draws it at random.
+- An empty negative prompt is the reference's unconditional branch: the image block
+  with no chat turn before it.
+- Chat is the plain Qwen3-VL language model; text positions are the same on all three
+  mRoPE axes, which is ordinary RoPE. Thinking primes `<think>\n`, as the reference's
+  `enable_think` does, and a past turn keeps only what follows its `</think>`.
+
+Gates: `zig build test -Dtest-filter="beers"` (every stage and three CFG steps at
+reduced width against the reference), and with `-Dintegration` every stage on the real
+checkpoint and a whole reference render through the public stages.
+Chat: `-Dtest-filter="Beers' template"` (the reference's prompt ids), and with
+`-Dintegration` `"Beers chats greedily"` (the reference's greedy tokens and first-step
+logits on the CPU route).
+Images in chat: `-Dtest-filter="Beers' template expands"` (the image prompts), and with
+`-Dintegration` `"chat with images matches"` (an image read, a render after a chat turn,
+and one with a history image under dual CFG, on the CPU).
+`beers-cuda-test [libs]` / `beers-vk-test` (`--layers`, `--grid HxW`, `--sigma`): each
+stage, traced and batched, against a CPU forward whose GEMM inputs are rounded as the
+device route rounds them (`lin_cuda.actRounding` / `lin_gpu.actRounding` into
+`ActQuant.half`), once with f32 attention forced and once with the device's own, bounded
+by the same CPU forward on a latent nudged by 1e-6 (bf16 operands make the floor depth
+dependent). Run a grid past 128 cells: the head scratch overflow only showed there.
+The same commands check the device prefill at 24 and 150 prefix tokens, against the CPU
+prefill and the CPU at the device's rounding, bounded by those two's own distance.
+
 ### 2I. DiT block weight-dtype support
 
 The CUDA columns hold for every family: one dispatcher, `lin_cuda`, routes each block
@@ -661,6 +724,7 @@ weight-only f32 exact), `cuda-bqdec-test`, `te-test --gguf-gemm <route>`, `vk-wo
 | family | cpu | vulkan | zig-cuda | cuda |
 |---|---|---|---|---|
 | `sensenova`, `minimax_h3`, `krea2`, `zimage`, `anima`, `mageflow`, `moss_image`, `qwen_image21`, `fibo2`, `fibo`, `sd15`, `sdxl` | ✅ | ✅ | ✅ | ✅ |
+| `beers` | — | — | — | — |
 
 Adapter forms (one reader, `lora_adapter.parse`; the same apply on every backend):
 
@@ -761,6 +825,7 @@ later, they reach only the CPU forward.
 | sd15 | tokens | 1 |
 | sdxl | tokens | 2, CLIP-L then CLIP-G, unequal widths |
 | sensenova | tokens | 2 per layer (K, V) |
+| beers | tokens | 2 per layer (K, V) |
 
 **Noise** adds a seeded perturbation shaped by a `core/noise_curve.zig` curve over `t`
 (segment depth), `l`/`n` (token index and count) and `a` (`--cond-noise-amount`), scaled
@@ -779,7 +844,7 @@ repeatable (the studio's Steer rows), `--cond-steer-mode` picks how:
 | `empty` | `steer - encode("")` | adds the phrase as an attribute |
 | `orthogonal` | `steer` with the prompt's direction projected out | as `empty`, subject survives further |
 
-- ⚠️ SenseNova alone is laid out `[seg][rows][w]`; `CondLayout.segs_outer` keeps a walk
+- ⚠️ SenseNova and Beers are laid out `[seg][rows][w]`; `CondLayout.segs_outer` keeps a walk
   from transposing depth onto tokens, which renders plausible and wrong.
 - ⚠️ `scale` multiplies the ROW NORM, not the per-element RMS. 0.1-0.3 nudges, ~1 replaces
   the prompt. For `concat` it multiplies the appended rows, 1 being the phrase as encoded.
@@ -819,7 +884,7 @@ Gates: `zig build test` (SenseNova's layout offsets pinned against
 | im2col | ✅ | `im2col`, `im2col_sd` | ↤ | ↤ | f32/h16 |
 | 3x3 patch into 16-bit operand | | `im2col_h16`/`im2col_bf16` (`opConvCoop`) | `opConvGemm16` | ↤ | f16/bf16 |
 | 3x3 conv as an implicit GEMM (no patch; stride 1, 2 and the fused upsample) | | `coopmat.ConvGemm` (`opConvCoopFused`): `ci % 8 == 0`, a 16-bit source at the operand type or f32 (cast on load with `act_div`), out at it or f32; whole 128-row tiles, the rest through `opConvCoop`; 128 columns where `co` allows, 64 else, and any other `co` over the padded width into `y_pad` + `bias_compact`; bias and relu in the epilogue; a bf16 result through `bias_compact`, whose rounding is nearest-even where the driver's `OpFConvert` is not | `hconv_pipe`/`bconv_pipe` (`opConvPipe`): a 16-bit source at the operand type, `ci % 32 == 0`, `co % 64 == 0`; bias, residual and relu in the epilogue | ↤ | |
-| Dense f16/bf16-weight GEMM (`coopF16WDispatchOut`: `opMatmulCoopF16W*`, 1x1 convs) | | whole 128-row tiles on `coopmat.ConvGemm`'s dense mode (`flag_dense`), reading `x` as it is (f32 cast on load) and storing at `y`'s type with the bias; a bf16 result, an `out_scale`, a device bias offset and the rest of the rows through pad + GEMM + `bias_compact` | | | `cols % 8 == 0` |
+| Dense f16/bf16-weight GEMM (`coopF16WDispatchOut`: `opMatmulCoopF16W*`, 1x1 convs) | | any `m` on `coopmat.ConvGemm`'s dense variant (`flag_dense`, its own pipeline): `x` as it is when already a 16-bit `[m_pad][k_pad]` operand, else cast into `x_h16` first (an f32 cast inside the K loop measured slower at deep K); `acc * act_div * out_scale + bias` stored at `y`'s type, a fragment the row bound cuts staged through shared memory. A bf16 result and a device bias offset through pad + GEMM + `bias_compact`, which stores the same bytes (`vk-gemm16-bench`, `diffusion-profile --ab padded`). Shared slab rows padded by 8 elements where that fits the device's shared memory (the 8-warp fp8 kernel at 48 KiB does not): -17% at Beers' shapes | `opGemm16LdDev`: on sm_80 with `co % 128 == 0` the cp.async-pipelined `bgemm_pipe`/`hgemm_pipe` with bias and an `m`-bounded store fused; 64x128 tiles when the 128x128 grid fits one wave of the device's CTA slots, else 128x128 (`gemm16Tile`); otherwise `hgemm_epi`. Every arm stores the same bytes (`gemm16-bench`, `diffusion-profile --ab gemm16:hgemm`) | | `cols % 32 == 0` on zig-cuda |
 | 3x3 conv with `co <= 4` | | `conv3_narrow` (dual) | ↤ | ↤ | any source, f32 repacked weight |
 | f32 [0,1] to RGB8 bytes | ✅ | `rgb8_pack` (dual) | ↤ | ↤ | the approx VAEs' last step |
 | nearest-2× upsample | explicit | fused into im2col | fused into im2col | ↤ | — |
@@ -1200,11 +1265,17 @@ whole layers to the CPU instead. Per-step weight streaming is diffusion-only.
 | pin-all weight residency | — | ✅ | ✅ | ✅ | all |
 | diffusion: pin what the budget holds, stream the rest, demote pins on a budget refusal (`gpu/weight_pin.zig`) | — | ✅ | ✅ | ✅ | every image family |
 | diffusion cfg: cond and uncond block by block in lockstep, so a streamed weight uploads once a step; taken when the pin plan streams more than the second lane costs, never under `min`; the step-2 replan then may lower the pin cap to leave a window the largest block's weights and one more weight fit in (`weight_pin.lockstepRoom`), from each family's `blockWeightBytes` (`models/cfg_lanes.zig`, `--cfg-lockstep`) | — | ✅ | ✅ | ✅ | SD1.5 / SDXL, krea2, Z-Image (its noise refiner runs once for both lanes), Anima, Mage-Flow, Fibo 2 (its noise refiner runs once for both lanes), Fibo 1.5 (its latent embed runs once), Qwen-Image 2.1 (the target pass, its embed once; the per-conditioning prefix passes prime in lockstep too); every other family runs two forwards |
+| one device copy of a checkpoint weight the chat model and the image model both load: raw uploads of 2 MB and up, keyed by file and offset (`core/file_origin.zig`), in VMM memory that outlives the uploader's context (`gpu/cuda/shared_weights.zig`) | — | ❌ | ✅ | ✅ | every family; matters where one file is both (Beers) |
 | `--cpu-layers` static split | ❌ | ❌ | ✅ | ✅ | qwen3/qwen35 |
 | `--offload-grow` dynamic offload | ❌ | ❌ | ✅ | ✅ | qwen3/qwen35 |
 | GUI-driven split (`autoOffload`/`settleTo`/`imageReclaim`) | — | ✅ | ✅ | ✅ | gemma3/gemma4/k2 |
 | automatic offload on OOM | — | — | ✅ | ✅ | gemma4 |
 
+- A shared weight is charged in full to every backend holding it, so each one's budget and
+  eviction arithmetic is unchanged; the meter policy subtracts the double count
+  (`shared_weights.doubleCounted`) once and re-resolves when it moves. Only a weight that pins
+  is published (a streamed one may still adopt a copy someone holds); prefetched uploads and
+  derived weights (conv layouts, f32 expansions) stay private.
 - `--vram-budget` only sizes the split planners. A Vulkan model that does not fit even after
   splitting fails with a clean error.
 - The split works with every KV dtype: the host shadow (`llm/kv_cache.zig`,
@@ -1408,7 +1479,8 @@ Coopmat SPIR-V builders (`src/gpu/coopmat.zig`): `buildGemmShared` (f16/bf16), `
 ### zig-cuda — hand-PTX (`src/gpu/cuda/kernels.zig` GEMM, `elt.zig` elementwise/attn)
 
 GEMM builders: `buildHgemm` (f16/bf16 mma m16n8k16, optional f32 A/C) · `buildIgemmSmem` /
-`buildIgemmPipe` (int8 m16n8k32, int4 m16n8k64; `_fused` rescales and adds an optional bias) ·
+`buildIgemmPipe` (int8 m16n8k32, int4 m16n8k64, and f16/bf16 for the dense 16-bit linears;
+`_fused` rescales and adds an optional bias) ·
 `irescale`/`irescale_h16` (the `.libs` int8 epilogue) · `buildPrep` (quant/rotate) ·
 `buildMmqPipeQ{1_0,2_0}`, the q4_k/q5_k/q6_k/iq4_xs and q8_0 MMQ pipes (`mmq_pipe_q8_0` opt-in via
 `--dit-gguf-gemm mmq`). DiT GEMMs load fragments with `ldmatrix` over an XOR-swizzled shared layout

@@ -49,6 +49,7 @@ const tp_core = @import("tp_core");
 const weights_mod = tp_core.weights;
 const ops = @import("tp_ops");
 const vit35 = @import("vit35.zig");
+const lin = @import("lin.zig");
 
 const WeightStore = weights_mod.WeightStore;
 const Weight = ops.matmul.Weight;
@@ -139,6 +140,8 @@ pub const Block = struct {
     norm2_b: []f32,
     qkv: Weight,
     qkv_b: []f32,
+    /// `qkv`'s q, k and v rows, for a device forward that runs them as three linears.
+    qkv_planes: [3]Weight = undefined,
     proj: Weight,
     proj_b: []f32,
     fc1: Weight,
@@ -198,6 +201,7 @@ pub const Vit = struct {
                 .fc2 = try l.mat("blocks.{d}.mlp.linear_fc2.weight", .{i}, cfg.dim, cfg.ffn),
                 .fc2_b = try l.vec("blocks.{d}.mlp.linear_fc2.bias", .{i}, cfg.dim),
             };
+            for (&b.qkv_planes, 0..) |*pl, j| pl.* = try lin.rowSlice(alloc, b.qkv, j * cfg.dim, cfg.dim);
         }
 
         const deepstack = try alloc.alloc(Merger, cfg.n_deepstack);
@@ -736,6 +740,27 @@ pub fn encode(
     gh: usize,
     gw: usize,
 ) !Encoded {
+    return encodeWith(v, io, gpa, patches, gh, gw, .{});
+}
+
+pub const EncodeOptions = struct {
+    /// Off for a consumer that never reads the deepstack features (Beers):
+    /// `Encoded.deepstack` comes back empty and the mergers never run.
+    deepstack: bool = true,
+    /// `[gh * gw][dim]`, receives the patch embedding before the position
+    /// embedding is added, in the same merged block order as `patches`.
+    patch_embed: ?[]f32 = null,
+};
+
+pub fn encodeWith(
+    v: *const Vit,
+    io: std.Io,
+    gpa: std.mem.Allocator,
+    patches: []const f32,
+    gh: usize,
+    gw: usize,
+    opts: EncodeOptions,
+) !Encoded {
     const cfg = v.cfg;
     const np = gh * gw;
     const dim = cfg.dim;
@@ -759,6 +784,7 @@ pub fn encode(
     // is a plausible-looking 0.75 relative error rather than a crash.
     const x = try a.alloc(f32, np * dim);
     try ops.matmul.matmul(io, gpa, x, patches, np, v.patch_w, v.patch_b);
+    if (opts.patch_embed) |pe| @memcpy(pe, x);
 
     const pos_row = try a.alloc(f32, np * dim);
     interpolatePos(pos_row, v.pos_embed, cfg.pos_grid, dim, gh, gw);
@@ -783,7 +809,8 @@ pub fn encode(
     const ffn = try a.alloc(f32, np * cfg.ffn);
     const proj = try a.alloc(f32, np * dim);
 
-    var ds_out = try gpa.alloc([]f32, cfg.n_deepstack);
+    const n_want = if (opts.deepstack) cfg.n_deepstack else 0;
+    var ds_out = try gpa.alloc([]f32, n_want);
     var n_ds: usize = 0;
     errdefer {
         for (ds_out[0..n_ds]) |d| gpa.free(d);
@@ -828,7 +855,7 @@ pub fn encode(
         for (x, proj) |*d, p| d.* += p;
 
         // DeepStack: from this block's OUTPUT, not its input.
-        for (v.cfg.deepstack_indexes[0..cfg.n_deepstack], 0..) |idx, di| {
+        for (v.cfg.deepstack_indexes[0..n_want], 0..) |idx, di| {
             if (idx != bi) continue;
             ds_out[di] = try runMerger(io, gpa, a, &v.deepstack[di], cfg, x, np);
             n_ds += 1;
