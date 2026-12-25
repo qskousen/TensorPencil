@@ -105,6 +105,12 @@ pub var probe: ?Probe = null;
 /// care about and restore it afterwards.
 pub var exact_activations: bool = false;
 
+/// Use ggml's tiled quantized `mul_mat` (quantized activations, llama.cpp's
+/// arithmetic) for block-quant prefill (`m >= small_m_max`). Off by default so
+/// the exact packed path stays the default for tests and callers that need
+/// f32 activations; the CPU LLM stepper enables it around its forward.
+pub var fast_ggml_prefill: bool = false;
+
 /// Minimum FLOP count before the GPU path is worth the PCIe round trip.
 pub var gpu_min_flops: usize = 1 << 31;
 
@@ -528,6 +534,9 @@ fn matmulExact(
     // small-m regime, trading the GEMV's speed for f32 activations. The packed
     // path handles any m >= 1 (its MR tiling clamps on the tail), so this is a
     // performance choice, not a correctness one.
+    if (fast_ggml_prefill and !exact_activations and m >= small_m_max and w.dtype.isBlockQuant() and quants.usesGgml(w.dtype)) {
+        if (have_ggml) return ggml_mulmat.run(io, y, x, m, w, bias);
+    }
     if (m >= small_m_max or (exact_activations and w.dtype.isBlockQuant()))
         return matmulPacked(io, gpa, y, x, m, w, bias, tok);
 
@@ -632,6 +641,139 @@ pub fn quantGemvBatch(io: std.Io, dt: DType, jobs: []const BatchGemv, rows: usiz
     if (jobs.len == 0) return;
     if (exact_activations or !quants.usesGgml(dt) or !have_ggml) return error.QuantBackendUnavailable;
     return ggml_gemv.quantGemvBatch(io, dt, jobs, rows, cols);
+}
+
+// Block-quant prefill through ggml's tiled `ggml_mul_mat` with a persistent
+// context + threadpool, so a forward pays no context allocation or thread
+// spawn per linear. Weights and activations are attached as external data
+// (`no_alloc` context); the output plane is y's memory. Results are ggml's
+// arithmetic (activation quantized to the weight's vec_dot_type), the same as
+// llama.cpp's CPU prefill.
+const ggml_mulmat = if (have_ggml) struct {
+    const ggml = @import("ggml");
+    const c = ggml.c;
+    /// C++-mangled `ggml_backend_cpu_repack_buffer_type()` from ggml-cpu.
+    const repack_buft_fn = @extern(*const fn () callconv(.c) c.ggml_backend_buffer_type_t, .{ .name = "_Z35ggml_backend_cpu_repack_buffer_typev" });
+
+    const mem_bytes: usize = 64 << 20;
+    const wctx_mem: usize = 8 << 20;
+    var ctx: ?*c.struct_ggml_context = null;
+    var wctx: ?*c.struct_ggml_context = null;
+    var wbuf: c.ggml_backend_buffer_t = null;
+    var backing: ?[]u8 = null;
+    var pool: ?*c.struct_ggml_threadpool = null;
+    var n_threads: c_int = 0;
+    var weight_map: std.AutoHashMapUnmanaged(usize, *c.struct_ggml_tensor) = .{};
+    const alloc = std.heap.c_allocator;
+
+    fn ensure() !void {
+        quants.ensureGgmlInit();
+        if (ctx != null) return;
+        const raw = alloc.alloc(u8, mem_bytes + 128) catch return error.OutOfMemory;
+        backing = raw;
+        const aligned: [*]u8 = @ptrFromInt(std.mem.alignForward(usize, @intFromPtr(raw.ptr), 128));
+        ctx = c.ggml_init(.{ .mem_size = mem_bytes, .mem_buffer = aligned, .no_alloc = true }) orelse return error.OutOfMemory;
+        const nth = std.Thread.getCpuCount() catch 1;
+        var nt: usize = nth;
+        if (std.c.getenv("TP_CPU_THREADS")) |s| {
+            nt = std.fmt.parseInt(usize, std.mem.span(s), 10) catch nth;
+        }
+        n_threads = @intCast(@min(nt, 64));
+        var tp = c.ggml_threadpool_params_default(n_threads);
+        if (std.c.getenv("TP_CPU_POLL")) |s| {
+            tp.poll = std.fmt.parseInt(u32, std.mem.span(s), 10) catch tp.poll;
+        }
+        pool = c.ggml_threadpool_new(&tp) orelse return error.OutOfMemory;
+    }
+
+    /// Repack a model's block-quant weights into ggml's CPU_REPACK buffer so
+    /// `ggml_mul_mat` takes its tiled VNNI path. Called at CPU model init.
+    pub fn prepare(lins: []const Weight) !void {
+        try ensure();
+        if (wctx != null) {
+            if (wbuf) |b| c.ggml_backend_buffer_free(b);
+            c.ggml_free(wctx.?);
+        }
+        weight_map.clearRetainingCapacity();
+        wbuf = null;
+        const wc = c.ggml_init(.{ .mem_size = wctx_mem, .mem_buffer = null, .no_alloc = true }) orelse return error.OutOfMemory;
+        wctx = wc;
+        var arena = std.heap.ArenaAllocator.init(alloc);
+        defer arena.deinit();
+        const al = arena.allocator();
+        var created: std.ArrayList(*c.struct_ggml_tensor) = .empty;
+        for (lins) |w| {
+            if (!w.dtype.isBlockQuant()) continue;
+            if (quants.ggmlType(w.dtype) == null) continue;
+            const t = c.ggml_new_tensor_2d(wc, quants.ggmlType(w.dtype).?, @intCast(w.cols), @intCast(w.rows));
+            created.append(al, t) catch return error.OutOfMemory;
+        }
+        const buft = repack_buft_fn();
+        const buf = c.ggml_backend_alloc_ctx_tensors_from_buft(wc, buft) orelse return error.OutOfMemory;
+        wbuf = buf;
+        // Match tensors to weights by creation order (skipping non-block ones).
+        var ti: usize = 0;
+        for (lins) |w| {
+            if (!w.dtype.isBlockQuant()) continue;
+            if (quants.ggmlType(w.dtype) == null) continue;
+            const t = created.items[ti];
+            ti += 1;
+            if (t.extra == null) continue;
+            c.ggml_backend_tensor_set(t, w.bytes.ptr, 0, w.bytes.len);
+            weight_map.put(alloc, @intFromPtr(w.bytes.ptr), t) catch return error.OutOfMemory;
+        }
+    }
+
+    pub fn ready(w: Weight) bool {
+        return weight_map.contains(@intFromPtr(w.bytes.ptr));
+    }
+
+    pub fn run(io: std.Io, y: []f32, x: []const f32, m: usize, w: Weight, bias: ?[]const f32) !void {
+        _ = io;
+        const dbg = std.c.getenv("TP_CPU_GEMM_DEBUG") != null;
+        const t0 = prof.monoNs();
+        try ensure();
+        const cx = ctx.?;
+        c.ggml_reset(cx);
+        const a = weight_map.get(@intFromPtr(w.bytes.ptr)) orelse blk: {
+            const gtype = quants.ggmlType(w.dtype) orelse return error.QuantBackendUnavailable;
+            const t = c.ggml_new_tensor_2d(cx, gtype, @intCast(w.cols), @intCast(w.rows));
+            t.*.data = @constCast(w.bytes.ptr);
+            break :blk t;
+        };
+        const b = c.ggml_new_tensor_2d(cx, c.GGML_TYPE_F32, @intCast(w.cols), @intCast(m));
+        b.*.data = @constCast(x.ptr);
+        const out = c.ggml_mul_mat(cx, a, b);
+        out.*.data = y.ptr;
+        const graph = c.ggml_new_graph_custom(cx, 8, false) orelse return error.OutOfMemory;
+        c.ggml_build_forward_expand(graph, out);
+        var plan = c.ggml_graph_plan(graph, n_threads, pool);
+        if (plan.work_size > 0)
+            plan.work_data = @ptrCast(c.ggml_new_buffer(cx, plan.work_size) orelse return error.OutOfMemory);
+        if (c.ggml_graph_compute(graph, &plan) != c.GGML_STATUS_SUCCESS) return error.OutOfMemory;
+        if (dbg) std.debug.print("[ggml-mulmat] {t} rows={d} cols={d} m={d} work={d} {d:.2}ms\n", .{ w.dtype, w.rows, w.cols, m, plan.work_size, @as(f64, @floatFromInt(prof.monoNs() - t0)) / 1e6 });
+        if (w.scale != 1.0) {
+            for (y) |*v| v.* *= w.scale;
+        }
+        if (bias) |bb| {
+            for (0..m) |t| {
+                const row = y[t * w.rows ..][0..w.rows];
+                for (row, bb) |*v, bbv| v.* += bbv;
+            }
+        }
+    }
+} else struct {
+    pub fn prepare(_: []const Weight) !void {}
+    pub fn ready(_: Weight) bool {
+        return false;
+    }
+    pub fn run(_: std.Io, _: []f32, _: []const f32, _: usize, _: Weight, _: ?[]const f32) !void {
+        return error.QuantBackendUnavailable;
+    }
+};
+
+pub fn prepareGgmlPrefill(lins: []const Weight) !void {
+    return ggml_mulmat.prepare(lins);
 }
 
 // Small-m GEMV for block-quant dtypes ggml cannot serve, today only q2_0_g128,

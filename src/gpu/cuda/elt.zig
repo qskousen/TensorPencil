@@ -253,6 +253,94 @@ pub const qk_rmsnorm_par_ptx: [:0]const u8 = ptx.preamble ++
     \\}
 ;
 
+/// Vectorized twin of `qk_rmsnorm_par` for f32 rows whose width is a multiple
+/// of 4 and whose buffers are 16-byte aligned: each thread loads/stores v4
+/// chunks, cutting the per-row load instructions and latency. Same math/params;
+/// the reduction tree is identical over 256 threads.
+pub const qk_rmsnorm_par_vec_ptx: [:0]const u8 = ptx.preamble ++
+    \\.visible .entry qk_rmsnorm_par_vec(.param .u64 p0,.param .u64 p1,.param .u64 p2,.param .u64 p3,
+    \\  .param .u32 u0,.param .u32 u1,.param .u32 u2,.param .u32 u3,.param .u32 u4,.param .u32 u5,.param .f32 f0,.param .f32 f1)
+    \\{
+    \\  .reg .pred %p<6>;
+    \\  .reg .b32 %r<20>;
+    \\  .reg .f32 %f<16>;
+    \\  .reg .b64 %rd<16>;
+    \\  .shared .align 4 .b8 red[1024];
+    \\  mov.u32 %r1,%ctaid.x;
+    \\  ld.param.u32 %r2,[u0]; setp.ge.u32 %p1,%r1,%r2; @%p1 bra END;
+    \\  mov.u32 %r3,%tid.x;
+    \\  ld.param.u32 %r4,[u1];
+    \\  ld.param.f32 %f1,[f0];
+    \\  ld.param.u64 %rd1,[p0]; ld.param.u64 %rd2,[p1]; ld.param.u64 %rd3,[p2];
+    \\  cvta.to.global.u64 %rd1,%rd1; cvta.to.global.u64 %rd2,%rd2; cvta.to.global.u64 %rd3,%rd3;
+    \\  mul.lo.u32 %r7,%r1,%r4; mul.wide.u32 %rd4,%r7,4;
+    \\  add.s64 %rd5,%rd1,%rd4;
+    \\  add.s64 %rd6,%rd2,%rd4;
+    \\  shr.u32 %r13,%r4,2;
+    \\  mov.f32 %f2,0f00000000; mov.u32 %r8,%r3;
+    \\SS:
+    \\  setp.ge.u32 %p2,%r8,%r4; @%p2 bra SSD;
+    \\  mul.wide.u32 %rd7,%r8,4; add.s64 %rd8,%rd5,%rd7;
+    \\  ld.global.f32 %f3,[%rd8];
+    \\  fma.rn.f32 %f2,%f3,%f3,%f2;
+    \\  add.u32 %r8,%r8,256; bra SS;
+    \\SSD:
+    \\  mov.u32 %r9,red; shl.b32 %r10,%r3,2; add.u32 %r10,%r10,%r9;
+    \\  st.shared.f32 [%r10],%f2; bar.sync 0;
+    \\  mov.u32 %r11,128;
+    \\RED:
+    \\  setp.eq.u32 %p2,%r11,0; @%p2 bra REDD;
+    \\  setp.ge.u32 %p3,%r3,%r11; @%p3 bra REDS;
+    \\  ld.shared.f32 %f4,[%r10]; shl.b32 %r12,%r11,2; add.u32 %r12,%r10,%r12;
+    \\  ld.shared.f32 %f5,[%r12]; add.f32 %f4,%f4,%f5; st.shared.f32 [%r10],%f4;
+    \\REDS:
+    \\  bar.sync 0; shr.u32 %r11,%r11,1; bra RED;
+    \\REDD:
+    \\  ld.shared.f32 %f6,[%r9];
+    \\  cvt.rn.f32.u32 %f7,%r4; div.rn.f32 %f6,%f6,%f7; add.f32 %f6,%f6,%f1;
+    \\  rsqrt.approx.f32 %f8,%f6;
+    \\  mov.u32 %r8,%r3;
+    \\AP:
+    \\  setp.ge.u32 %p2,%r8,%r13; @%p2 bra END;
+    \\  mul.wide.u32 %rd7,%r8,16;
+    \\  add.s64 %rd8,%rd5,%rd7; add.s64 %rd9,%rd3,%rd7;
+    \\  ld.global.v4.f32 {%f3,%f4,%f5,%f6},[%rd8];
+    \\  ld.global.v4.f32 {%f9,%f10,%f11,%f12},[%rd9];
+    \\  mul.f32 %f3,%f3,%f8; mul.f32 %f3,%f3,%f9;
+    \\  mul.f32 %f4,%f4,%f8; mul.f32 %f4,%f4,%f10;
+    \\  mul.f32 %f5,%f5,%f8; mul.f32 %f5,%f5,%f11;
+    \\  mul.f32 %f6,%f6,%f8; mul.f32 %f6,%f6,%f12;
+    \\  add.s64 %rd10,%rd6,%rd7;
+    \\  st.global.v4.f32 [%rd10],{%f3,%f4,%f5,%f6};
+    \\  add.u32 %r8,%r8,256; bra AP;
+    \\END:
+    \\  ret;
+    \\}
+;
+
+
+/// `qk_rmsnorm_par_vec` with the residual add folded into the apply pass:
+/// out[row] = out[row] + rmsnorm(x[row]) * weight. Same reduction and multiply
+/// order as the separate norm + add, so the result is bit-identical.
+pub const qk_rmsnorm_par_vec_add_ptx: [:0]const u8 = blk: {
+    @setEvalBranchQuota(1000000);
+    var k = replaceOnce(qk_rmsnorm_par_vec_ptx, ".visible .entry qk_rmsnorm_par_vec(", ".visible .entry qk_rmsnorm_par_vec_add(");
+    k = replaceOnce(k, ".reg .f32 %f<16>;", ".reg .f32 %f<20>;");
+    k = replaceOnce(k, "ld.global.v4.f32 {%f9,%f10,%f11,%f12},[%rd9];", "ld.global.v4.f32 {%f9,%f10,%f11,%f12},[%rd9];\n    add.s64 %rd10,%rd6,%rd7;\n    ld.global.v4.f32 {%f13,%f14,%f15,%f16},[%rd10];");
+    k = replaceOnce(k, "mul.f32 %f3,%f3,%f8; mul.f32 %f3,%f3,%f9;\n  mul.f32 %f4,%f4,%f8; mul.f32 %f4,%f4,%f10;\n  mul.f32 %f5,%f5,%f8; mul.f32 %f5,%f5,%f11;\n  mul.f32 %f6,%f6,%f8; mul.f32 %f6,%f6,%f12;", "mul.f32 %f3,%f3,%f8; mul.rn.f32 %f3,%f3,%f9;\n  mul.f32 %f4,%f4,%f8; mul.rn.f32 %f4,%f4,%f10;\n  mul.f32 %f5,%f5,%f8; mul.rn.f32 %f5,%f5,%f11;\n  mul.f32 %f6,%f6,%f8; mul.rn.f32 %f6,%f6,%f12;");
+    k = replaceOnce(k, "mul.rn.f32 %f6,%f6,%f12;", "mul.rn.f32 %f6,%f6,%f12;\n    add.f32 %f3,%f3,%f13; add.f32 %f4,%f4,%f14; add.f32 %f5,%f5,%f15; add.f32 %f6,%f6,%f16;");
+    break :blk std.fmt.comptimePrint("{s}", .{k});
+};
+
+/// Scalar-width twin of `qk_rmsnorm_par_vec_add`.
+pub const qk_rmsnorm_par_add_ptx: [:0]const u8 = blk: {
+    @setEvalBranchQuota(1000000);
+    var k = replaceOnce(qk_rmsnorm_par_ptx, ".visible .entry qk_rmsnorm_par(", ".visible .entry qk_rmsnorm_par_add(");
+    k = replaceOnce(k, "mul.f32 %f3,%f3,%f8; mul.f32 %f3,%f3,%f9;", "mul.f32 %f3,%f3,%f8; mul.rn.f32 %f3,%f3,%f9;");
+    k = replaceOnce(k, "add.s64 %rd10,%rd6,%rd7; st.global.f32 [%rd10],%f3;", "add.s64 %rd10,%rd6,%rd7; ld.global.f32 %f10,[%rd10]; add.f32 %f3,%f3,%f10; st.global.f32 [%rd10],%f3;");
+    break :blk std.fmt.comptimePrint("{s}", .{k});
+};
+
 /// Substitute exactly once, refusing an absent or non-unique pattern at compile
 /// time. Local to this file because `kernels.zig` imports it and must not be
 /// imported back (see that file's note on the cycle).
@@ -1919,6 +2007,103 @@ pub const quantize_q8_1_ptx: [:0]const u8 = ptx.preamble ++
     \\  mul.lo.u32 %r15,%r6,36; shl.b32 %r16,%r5,2; add.u32 %r15,%r15,%r16;
     \\  cvt.u64.u32 %rd9,%r15; add.s64 %rd10,%rd2,%rd9;
     \\  st.global.f32 [%rd10],%f8;
+    \\END:
+    \\  ret;
+    \\}
+;
+
+/// `quantize_q8_1` plus an interleaved `(d, s)` pair region appended after the
+/// existing d/qs/s layout (offset `nblk*40` bytes, pair stride 8). MMQ's software
+/// pipeline copies 4 pairs = 32 bytes with two cp.async into its shared scale
+/// tile, where the compute loop reads one `v2` per column as before. The legacy
+/// regions stay byte-identical so the dp4a GEMVs and sync MMQ kernels that read
+/// them are unaffected.
+pub const quantize_q8_1_mmq_ptx: [:0]const u8 = ptx.preamble ++
+    \\.visible .entry quantize_q8_1_mmq(.param .u64 p0,.param .u64 p1,.param .u64 p2,.param .u64 p3,
+    \\  .param .u32 u0,.param .u32 u1,.param .u32 u2,.param .u32 u3,.param .u32 u4,.param .u32 u5,.param .f32 f0,.param .f32 f1)
+    \\{
+    \\  .reg .pred %p<4>;
+    \\  .reg .b32 %r<32>;
+    \\  .reg .f32 %f<16>;
+    \\  .reg .b64 %rd<16>;
+    \\  mov.u32 %r1,%ctaid.x; mov.u32 %r2,%tid.x;
+    \\  shr.u32 %r3,%r2,5;                     // warp
+    \\  and.b32 %r4,%r2,31;                    // lane
+    \\  shl.b32 %r5,%r1,3; add.u32 %r5,%r5,%r3;            // blk
+    \\  ld.param.u32 %r6,[u0]; setp.ge.u32 %p1,%r5,%r6; @%p1 bra END;
+    \\  ld.param.u64 %rd1,[p0]; ld.param.u64 %rd2,[p1];
+    \\  cvta.to.global.u64 %rd1,%rd1; cvta.to.global.u64 %rd2,%rd2;
+    \\  shl.b32 %r7,%r5,5; add.u32 %r7,%r7,%r4;            // elem
+    \\  mul.wide.u32 %rd3,%r7,4; add.s64 %rd4,%rd1,%rd3;
+    \\  ld.global.f32 %f1,[%rd4];
+    \\  abs.f32 %f2,%f1;
+    \\  mov.b32 %r8,%f2; shfl.sync.bfly.b32 %r9,%r8,16,0x1f,0xffffffff; mov.b32 %f3,%r9; max.f32 %f2,%f2,%f3;
+    \\  mov.b32 %r8,%f2; shfl.sync.bfly.b32 %r9,%r8,8,0x1f,0xffffffff;  mov.b32 %f3,%r9; max.f32 %f2,%f2,%f3;
+    \\  mov.b32 %r8,%f2; shfl.sync.bfly.b32 %r9,%r8,4,0x1f,0xffffffff;  mov.b32 %f3,%r9; max.f32 %f2,%f2,%f3;
+    \\  mov.b32 %r8,%f2; shfl.sync.bfly.b32 %r9,%r8,2,0x1f,0xffffffff;  mov.b32 %f3,%r9; max.f32 %f2,%f2,%f3;
+    \\  mov.b32 %r8,%f2; shfl.sync.bfly.b32 %r9,%r8,1,0x1f,0xffffffff;  mov.b32 %f3,%r9; max.f32 %f2,%f2,%f3;
+    \\  mov.f32 %f4,0f42FE0000;
+    \\  div.rn.f32 %f5,%f4,%f2;
+    \\  setp.eq.f32 %p2,%f2,0f00000000;
+    \\  @%p2 mov.f32 %f5,0f00000000;
+    \\  mul.f32 %f6,%f1,%f5;
+    \\  cvt.rni.s32.f32 %r10,%f6;
+    \\  shl.b32 %r11,%r6,2; add.u32 %r12,%r11,%r7;
+    \\  cvt.u64.u32 %rd5,%r12; add.s64 %rd6,%rd2,%rd5;
+    \\  st.global.s8 [%rd6],%r10;
+    \\  mov.u32 %r13,%r10;
+    \\  shfl.sync.bfly.b32 %r14,%r13,16,0x1f,0xffffffff; add.s32 %r13,%r13,%r14;
+    \\  shfl.sync.bfly.b32 %r14,%r13,8,0x1f,0xffffffff;  add.s32 %r13,%r13,%r14;
+    \\  shfl.sync.bfly.b32 %r14,%r13,4,0x1f,0xffffffff;  add.s32 %r13,%r13,%r14;
+    \\  shfl.sync.bfly.b32 %r14,%r13,2,0x1f,0xffffffff;  add.s32 %r13,%r13,%r14;
+    \\  shfl.sync.bfly.b32 %r14,%r13,1,0x1f,0xffffffff;  add.s32 %r13,%r13,%r14;
+    \\  setp.ne.u32 %p3,%r4,0; @%p3 bra END;
+    \\  div.rn.f32 %f7,%f2,%f4;
+    \\  mul.wide.u32 %rd7,%r5,4; add.s64 %rd8,%rd2,%rd7;
+    \\  st.global.f32 [%rd8],%f7;
+    \\  cvt.rn.f32.s32 %f8,%r13;
+    \\  mul.lo.u32 %r15,%r6,36; shl.b32 %r16,%r5,2; add.u32 %r15,%r15,%r16;
+    \\  cvt.u64.u32 %rd9,%r15; add.s64 %rd10,%rd2,%rd9;
+    \\  st.global.f32 [%rd10],%f8;
+    \\  mul.lo.u32 %r15,%r6,40; shl.b32 %r16,%r5,3; add.u32 %r15,%r15,%r16;
+    \\  cvt.u64.u32 %rd9,%r15; add.s64 %rd10,%rd2,%rd9;
+    \\  st.global.f32 [%rd10],%f7;
+    \\  st.global.f32 [%rd10+4],%f8;
+    \\END:
+    \\  ret;
+    \\}
+;
+
+/// Sum `splits` split-K planes of `n` f32 elements into `y`: one element a
+/// thread, grid `ceil(n/256)`.
+pub const split_sum_ptx: [:0]const u8 = ptx.preamble ++
+    \\.visible .entry split_sum(.param .u64 p0,.param .u64 p1,.param .u64 p2,.param .u64 p3,
+    \\  .param .u32 u0,.param .u32 u1,.param .u32 u2,.param .u32 u3,.param .u32 u4,.param .u32 u5,.param .f32 f0,.param .f32 f1)
+    \\{
+    \\  .reg .pred %p<3>;
+    \\  .reg .b32 %r<12>;
+    \\  .reg .f32 %f<4>;
+    \\  .reg .b64 %rd<10>;
+    \\  ld.param.u64 %rd1,[p0]; ld.param.u64 %rd2,[p1];
+    \\  cvta.to.global.u64 %rd1,%rd1; cvta.to.global.u64 %rd2,%rd2;
+    \\  ld.param.u32 %r1,[u0]; ld.param.u32 %r2,[u1];
+    \\  mov.u32 %r3,%ctaid.x; mov.u32 %r4,%tid.x;
+    \\  mad.lo.u32 %r5,%r3,256,%r4;
+    \\  setp.ge.u32 %p1,%r5,%r1; @%p1 bra END;
+    \\  mul.wide.u32 %rd3,%r5,4;
+    \\  add.s64 %rd4,%rd2,%rd3;                   // partial + idx*4
+    \\  mul.wide.u32 %rd5,%r1,4;                  // plane stride bytes
+    \\  mov.u32 %r6,0; mov.f32 %f1,0f00000000;
+    \\LOOP:
+    \\  setp.ge.u32 %p2,%r6,%r2; @%p2 bra DONE;
+    \\  ld.global.f32 %f2,[%rd4];
+    \\  add.f32 %f1,%f1,%f2;
+    \\  add.s64 %rd4,%rd4,%rd5;
+    \\  add.u32 %r6,%r6,1;
+    \\  bra LOOP;
+    \\DONE:
+    \\  add.s64 %rd6,%rd1,%rd3;
+    \\  st.global.f32 [%rd6],%f1;
     \\END:
     \\  ret;
     \\}

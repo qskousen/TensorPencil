@@ -51,6 +51,9 @@ const d = abi.buffer(f32, "d", 3);
 /// on the same binding with a wider element type. Without it `ld4` is four scalar
 /// loads, and these GEMVs are bound by load instructions.
 const bv = abi.buffer(@Vector(4, f32), "bv", 1);
+/// Same 16-byte quad alias for the weight slot, so a quant unit's four u32 words
+/// load as one vector instruction instead of four scalars.
+const av = abi.buffer(@Vector(4, f32), "av", 0);
 /// 16-bit aliases of every binding, for `ldT` / `stT`: f16 as itself, bf16 as its bits.
 const ah = abi.buffer(f16, "ah", 0);
 const bh = abi.buffer(f16, "bh", 1);
@@ -156,6 +159,10 @@ pub const Env = if (is_ptx) struct {
         };
         const v: [*]align(16) addrspace(.global) const V = @ptrCast(@alignCast(base));
         return v[i >> 2];
+    }
+    pub inline fn ld4W(e: Env, comptime s: Slot, i: u32) [4]u32 {
+        const v = e.ld4(s, i);
+        return .{ @bitCast(v[0]), @bitCast(v[1]), @bitCast(v[2]), @bitCast(v[3]) };
     }
     pub inline fn ldW(e: Env, comptime s: Slot, i: u32) u32 {
         return @bitCast(e.ld(s, i));
@@ -269,7 +276,12 @@ pub const Env = if (is_ptx) struct {
     /// quad; the rest have no alias and fall back to four scalars.
     pub inline fn ld4(e: Env, comptime s: Slot, i: u32) [4]f32 {
         if (s == .b) return bv.data[i >> 2];
+        if (s == .a) return av.data[i >> 2];
         return .{ e.ld(s, i), e.ld(s, i + 1), e.ld(s, i + 2), e.ld(s, i + 3) };
+    }
+    pub inline fn ld4W(e: Env, comptime s: Slot, i: u32) [4]u32 {
+        const v = e.ld4(s, i);
+        return .{ @bitCast(v[0]), @bitCast(v[1]), @bitCast(v[2]), @bitCast(v[3]) };
     }
     pub inline fn ldW(e: Env, comptime s: Slot, i: u32) u32 {
         return @bitCast(e.ld(s, i));

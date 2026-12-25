@@ -160,9 +160,7 @@ inline fn ksigns(e: Env, comptime tbl: Slot, idx: u32) u32 {
 /// Weight noise, `cuda/wnoise.zig`'s draw: the factor a super-block's scale takes, from
 /// its byte offset `off` within the weight, the per-launch key in u6 and sigma in f1.
 /// Exactly 1 at sigma 0, behind a branch uniform across the launch.
-inline fn jitter(e: Env, off: u32, comptime salt: u32) f32 {
-    const sig = e.f(1);
-    if (sig == 0) return 1;
+inline fn jitterSig(e: Env, off: u32, comptime salt: u32, sig: f32) f32 {
     var h = off ^ e.u(6) ^ salt;
     h *%= 0x9E3779B1;
     h ^= h >> 15;
@@ -172,6 +170,12 @@ inline fn jitter(e: Env, off: u32, comptime salt: u32) f32 {
     h ^= h >> 16;
     const unit_draw = @as(f32, @floatFromInt(@as(i32, @bitCast(h)))) * 0x1p-31;
     return @mulAdd(f32, unit_draw, sig, 1);
+}
+
+inline fn jitter(e: Env, off: u32, comptime salt: u32) f32 {
+    const sig = e.f(1);
+    if (sig == 0) return 1;
+    return jitterSig(e, off, salt, sig);
 }
 
 /// The two draws a super-block's scales take, `d` and its min.
@@ -709,11 +713,8 @@ inline fn dotQ8(e: Env, comptime fmt: Fmt, comptime dot: Dot, gr: Group, g: u32,
 
 /// `dotQ8` over a 16-element `unit` (q4_k, q5_k, q6_k), which sits inside one q8_1
 /// block: its scales are decoded once for 16 elements instead of once for 8.
-inline fn dotQ8Unit(e: Env, comptime fmt: Fmt, comptime dot: Dot, un: Unit, u: u32, nblk: u32, seg: u32) f32 {
-    const x0 = seg + nblk + u * 4;
+inline fn dotQ8UnitVals(comptime fmt: Fmt, comptime dot: Dot, un: Unit, xw: [4]u32, xscale: f32) f32 {
     const d4 = if (dot == .sdot) k.sdot4 else k.dp4a;
-    var xw: [4]u32 = undefined;
-    inline for (0..4) |i| xw[i] = e.ldW(.b, x0 + @as(u32, i));
     var acc: i32 = 0;
     inline for (0..4) |i| acc = d4(un.w[i], xw[i], acc);
     var r = un.d * @as(f32, @floatFromInt(acc));
@@ -722,7 +723,41 @@ inline fn dotQ8Unit(e: Env, comptime fmt: Fmt, comptime dot: Dot, un: Unit, u: u
         inline for (0..4) |i| sx = d4(0x01010101, xw[i], sx);
         r -= un.m * @as(f32, @floatFromInt(sx));
     }
-    return r * e.ld(.b, seg + (u >> 1));
+    return r * xscale;
+}
+
+inline fn dotQ8Unit(e: Env, comptime fmt: Fmt, comptime dot: Dot, un: Unit, u: u32, nblk: u32, seg: u32) f32 {
+    const x0 = seg + nblk + u * 4;
+    // A k-quant row is a multiple of 256 wide, so `nblk` is a multiple of 8 and
+    // `seg` a multiple of 8*10: x0 is 16-byte aligned and one vector load suffices.
+    const xw = e.ld4W(.b, x0);
+    return dotQ8UnitVals(fmt, dot, un, xw, e.ld(.b, seg + (u >> 1)));
+}
+
+/// The sdot k-quant one-row decode: one row per subgroup, lanes striding units.
+/// A row's accumulation order is `gemvQ8N`'s one-row order, so it is bit-identical.
+inline fn gemvQ8Solo(e: Env, comptime fmt: Fmt, comptime jit: bool) void {
+    const rows = e.u(0);
+    const cols = e.u(1);
+    const units = cols / 16;
+    const nblk = cols >> 5;
+    const row_bytes = (cols / blockElems(fmt)) * blockBytes(fmt);
+    const lane = e.sgLane();
+    const lanes = e.sgSize();
+    var row = k.sgGlobal(e);
+    const step = k.sgTotal(e);
+    while (row < rows) : (row += step) {
+        const base = row * row_bytes;
+        var acc: f32 = 0;
+        var g = lane;
+        while (g < units) : (g += lanes) {
+            const xw = e.ld4W(.b, nblk + g * 4);
+            const xs = e.ld(.b, g >> 1);
+            acc += dotQ8UnitVals(fmt, .sdot, unit(e, fmt, base, g, jit), xw, xs);
+        }
+        const total = k.sgSum(acc);
+        if (lane == 0) e.st(.c, e.u(2) + row, total * e.f(0));
+    }
 }
 
 /// Whether a q8 GEMV walks 16-element units: the `OpSDot` k-quants. The `_q8` twins
@@ -743,9 +778,13 @@ pub inline fn quantizeQ81(e: Env) void {
     const blk = all % nblk;
     var v: [32]f32 = undefined;
     var amax: f32 = 0;
-    inline for (0..32) |i_| {
-        v[i_] = e.ld(.a, all * 32 + @as(u32, @intCast(i_)));
-        amax = @max(amax, @abs(v[i_]));
+    inline for (0..8) |wi| {
+        const q = e.ld4(.a, all * 32 + @as(u32, @intCast(wi * 4)));
+        inline for (0..4) |j| {
+            const x = q[j];
+            v[wi * 4 + j] = x;
+            amax = @max(amax, @abs(x));
+        }
     }
     const id: f32 = if (amax != 0) 127.0 / amax else 0;
     var sum: i32 = 0;
@@ -777,22 +816,56 @@ inline fn i8f(b: u32) f32 {
     return @as(f32, @bitCast(0x4B000000 | ((b & 0xFF) ^ 0x80))) - 8388736.0;
 }
 
-/// Unit `u` of the weight whose bytes start at `base`.
-inline fn unit(e: Env, comptime fmt: Fmt, base: u32, u: u32) Unit {
+inline fn scaleMinK4W(w1: u32, w2: u32, w3: u32, is: u32) [2]u32 {
+    const sh: u5 = @intCast((is & 3) * 8);
+    const a = (w1 >> sh) & 0xFF;
+    const b = (w2 >> sh) & 0xFF;
+    const c = (w3 >> sh) & 0xFF;
+    const m: u32 = 0 -% @as(u32, @intFromBool(is < 4));
+    // Branchless: the lower and upper halves of a warp hold different `is`, so a
+    // branch here would serialize them.
+    const sc_lo = a & 63;
+    const sc_hi = (c & 15) | ((a >> 6) << 4);
+    const mn_lo = b & 63;
+    const mn_hi = (c >> 4) | ((b >> 6) << 4);
+    return .{ (sc_lo & m) | (sc_hi & ~m), (mn_lo & m) | (mn_hi & ~m) };
+}
+
+/// Sixteen bytes at an even byte address, as four little-endian u32 words. Reads the
+/// five aligned words that span it and shifts for the 2-byte alignment (q6_k's
+/// 210-byte blocks are only 2-aligned).
+inline fn load16At2(e: Env, addr: u32) [4]u32 {
+    const w0 = addr >> 2;
+    const m: u32 = 0 -% @as(u32, @intFromBool((addr & 2) != 0));
+    var a: [5]u32 = undefined;
+    inline for (0..5) |i| a[i] = e.ldW(.a, w0 + @as(u32, @intCast(i)));
+    var out: [4]u32 = undefined;
+    inline for (0..4) |i| {
+        const comb = (a[i] >> 16) | (a[i + 1] << 16);
+        out[i] = (a[i] & ~m) | (comb & m);
+    }
+    return out;
+}
+
+/// Unit `u` of the weight whose bytes start at `base`. `jit` gates weight-noise
+/// scaling at comptime so the no-noise decode carries no hash code at all.
+inline fn unit(e: Env, comptime fmt: Fmt, base: u32, u: u32, comptime jit: bool) Unit {
     if (fmt == .q6_k) {
         const blk = base + (u >> 4) * 210;
         const j = (u & 15) * 16;
         var r: Unit = .{ .w = undefined, .d = 0, .m = 0 };
-        r.d = e.f16At(.a, blk + 208) * @as(f32, @floatFromInt(k.sext8(e.byte(.a, blk + 192 + (j >> 4))))) * jitter(e, blk, salt_d);
+        r.d = e.f16At(.a, blk + 208) * @as(f32, @floatFromInt(k.sext8(e.byte(.a, blk + 192 + (j >> 4)))));
+        if (comptime jit) r.d *= jitterSig(e, blk, salt_d, e.f(1));
         const half = j >> 7;
         const lshift: u5 = @intCast(((j >> 6) & 1) * 4);
         const hshift: u5 = @intCast(((j >> 5) & 3) * 2);
         const lbase = blk + half * 64 + ((j >> 5) & 1) * 32 + (j & 31);
         const hbase = blk + 128 + half * 32 + (j & 31);
+        const ql = load16At2(e, lbase);
+        const qh = load16At2(e, hbase);
         inline for (0..4) |i| {
-            const o: u32 = @as(u32, @intCast(i)) * 4;
-            const lo = (u32At2(e, lbase + o) >> lshift) & 0x0F0F0F0F;
-            const hi = (u32At2(e, hbase + o) >> hshift) & 0x03030303;
+            const lo = (ql[i] >> lshift) & 0x0F0F0F0F;
+            const hi = (qh[i] >> hshift) & 0x03030303;
             r.w[i] = k.subBytes(lo | (hi << 4), 0x20202020);
         }
         return r;
@@ -806,17 +879,31 @@ inline fn unit(e: Env, comptime fmt: Fmt, base: u32, u: u32) Unit {
     const blk = base + (u >> 4) * @as(u32, if (q5) 176 else 144);
     const j = (u & 15) * 16;
     const is = j >> 5;
-    const sm = scaleMinK4(e, blk + 4, is);
-    const dm = e.ldW(.a, blk >> 2);
+    // Both block strides are multiples of 16, so the 16-byte header+scales and the
+    // 16-byte qs run are 16-byte aligned: each is a single vector load.
+    const hdr = e.ld4W(.a, blk >> 2);
+    const sm = scaleMinK4W(hdr[1], hdr[2], hdr[3], is);
+    const dm = hdr[0];
     var r: Unit = .{ .w = undefined, .d = 0, .m = 0 };
-    r.d = @as(f32, @floatCast(@as(f16, @bitCast(@as(u16, @truncate(dm)))))) * @as(f32, @floatFromInt(sm[0])) * jitter(e, blk, salt_d);
-    r.m = @as(f32, @floatCast(@as(f16, @bitCast(@as(u16, @truncate(dm >> 16)))))) * @as(f32, @floatFromInt(sm[1])) * jitter(e, blk, salt_dmin);
+    r.d = @as(f32, @floatCast(@as(f16, @bitCast(@as(u16, @truncate(dm)))))) * @as(f32, @floatFromInt(sm[0]));
+    r.m = @as(f32, @floatCast(@as(f16, @bitCast(@as(u16, @truncate(dm >> 16)))))) * @as(f32, @floatFromInt(sm[1]));
+    if (comptime jit) {
+        const sig = e.f(1);
+        r.d *= jitterSig(e, blk, salt_d, sig);
+        r.m *= jitterSig(e, blk, salt_dmin, sig);
+    }
     const shift: u5 = @intCast((is & 1) * 4);
     const qw = (blk + @as(u32, if (q5) 48 else 16) + ((j >> 6) << 5) + (j & 31)) >> 2;
-    const hw = (blk + 16 + (j & 31)) >> 2;
-    inline for (0..4) |i| {
-        const lo = (e.ldW(.a, qw + @as(u32, @intCast(i))) >> shift) & 0x0F0F0F0F;
-        r.w[i] = if (q5) lo | (((e.ldW(.a, hw + @as(u32, @intCast(i))) >> @intCast(is & 7)) & 0x01010101) << 4) else lo;
+    const qs_w = e.ld4W(.a, qw);
+    if (q5) {
+        const hw = (blk + 16 + (j & 31)) >> 2;
+        const qh_w = e.ld4W(.a, hw);
+        inline for (0..4) |i| {
+            const lo = (qs_w[i] >> shift) & 0x0F0F0F0F;
+            r.w[i] = lo | (((qh_w[i] >> @intCast(is & 7)) & 0x01010101) << 4);
+        }
+    } else inline for (0..4) |i| {
+        r.w[i] = (qs_w[i] >> shift) & 0x0F0F0F0F;
     }
     return r;
 }
@@ -890,7 +977,7 @@ inline fn gemvQDot(e: Env, comptime fmt: Fmt, comptime q8: bool, comptime dot: D
         var acc: f32 = 0;
         var g = lane;
         while (g < units) : (g += lanes) acc += if (comptime q8Units(fmt, dot))
-            dotQ8Unit(e, fmt, dot, unit(e, fmt, base, g), g, nblk, 0)
+            dotQ8Unit(e, fmt, dot, unit(e, fmt, base, g, true), g, nblk, 0)
         else
             dotQ8(e, fmt, dot, group(e, fmt, .d, base, g), g, nblk, 0);
         const total = k.sgSum(acc);
@@ -921,8 +1008,8 @@ inline fn gemvQ2(e: Env, comptime fmt: Fmt) void {
         var g = lane;
         while (g < units) : (g += lanes) {
             const xs = unitX(e, fmt, g * ue);
-            acc0 += unitDotX(fmt, unit(e, fmt, base0, g), xs);
-            if (pair) acc1 += unitDotX(fmt, unit(e, fmt, base1, g), xs);
+            acc0 += unitDotX(fmt, unit(e, fmt, base0, g, true), xs);
+            if (pair) acc1 += unitDotX(fmt, unit(e, fmt, base1, g, true), xs);
         }
         const t0 = k.sgSum(acc0);
         if (lane == 0) e.st(.c, e.u(2) + row, t0 * e.f(0));
@@ -953,7 +1040,7 @@ inline fn gemvQN(e: Env, comptime fmt: Fmt) void {
         var acc: [4]f32 = @splat(0);
         var g = lane;
         while (g < units) : (g += lanes) {
-            const un = unit(e, fmt, base, g);
+            const un = unit(e, fmt, base, g, true);
             inline for (0..4) |t| {
                 if (t < n) acc[t] += unitDotX(fmt, un, unitX(e, fmt, @as(u32, t) * cols + g * ue));
             }
@@ -989,7 +1076,7 @@ inline fn gemvQ8N(e: Env, comptime fmt: Fmt, comptime dot: Dot) void {
         var g = lane;
         while (g < units) : (g += lanes) {
             if (comptime q8Units(fmt, dot)) {
-                const un = unit(e, fmt, base, g);
+                const un = unit(e, fmt, base, g, true);
                 inline for (0..4) |t| {
                     if (t < n) acc[t] += dotQ8Unit(e, fmt, dot, un, g, nblk, seg0 + @as(u32, t) * nblk * 10);
                 }
@@ -1014,7 +1101,11 @@ inline fn gemvQ8N(e: Env, comptime fmt: Fmt, comptime dot: Dot) void {
 pub fn GemvQ8Sdot(comptime fmt: Fmt) type {
     return struct {
         pub inline fn run(e: Env) void {
-            gemvQDot(e, fmt, true, .sdot);
+            if (comptime unitElems(fmt) == 16) {
+                if (e.f(1) == 0) gemvQ8Solo(e, fmt, false) else gemvQ8Solo(e, fmt, true);
+            } else {
+                gemvQDot(e, fmt, true, .sdot);
+            }
         }
     };
 }
@@ -1100,9 +1191,9 @@ inline fn gemvX(e: Env, comptime fmt: Fmt, comptime q8: bool) void {
         var acc: f32 = 0;
         var g = lane;
         while (g < units) : (g += lanes) acc += if (comptime !q8)
-            unitDotX(fmt, unit(e, fmt, base, g), unitX(e, fmt, xr * cols + g * ue))
+            unitDotX(fmt, unit(e, fmt, base, g, true), unitX(e, fmt, xr * cols + g * ue))
         else if (comptime units_q8)
-            dotQ8Unit(e, fmt, .sdot, unit(e, fmt, base, g), g, nblk, seg)
+            dotQ8Unit(e, fmt, .sdot, unit(e, fmt, base, g, true), g, nblk, seg)
         else
             dotQ8(e, fmt, .sdot, group(e, fmt, .d, base, g), g, nblk, seg);
         const total = k.sgSum(acc);

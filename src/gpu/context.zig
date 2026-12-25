@@ -1900,6 +1900,11 @@ pub const Context = struct {
     pipe_coop_f16w: vk.Pipeline = .null_handle,
     shader_coop_bf16w: vk.ShaderModule = .null_handle,
     pipe_coop_bf16w: vk.Pipeline = .null_handle, // native bf16 A/B coop GEMM (null = use f16 fallback)
+    /// Quantized-B coop GEMMs (q4_k/q5_k/q6_k read row-major and dequantized inline),
+    /// present when the f16 warp tile has one B column per thread (`wn == 64` on a
+    /// 32-lane subgroup). Each null falls back to dequant+transpose+coop.
+    shader_coop_q: [3]vk.ShaderModule = .{ .null_handle, .null_handle, .null_handle },
+    pipe_coop_q: [3]vk.Pipeline = .{ .null_handle, .null_handle, .null_handle },
     /// `coopmat.ConvGemm` per bf16 operands, f32 output and column tile
     /// (`convCoopSlot`), built at first use at the live warp tile; a re-tile drops them.
     conv_coop_pipes: [32]vk.Pipeline = @splat(.null_handle),
@@ -1982,6 +1987,11 @@ pub const Context = struct {
     /// int8 values, s[nblk] f32.
     q8_act: DeviceBuffer = .{ .buf = .null_handle, .mem = .null_handle, .size = 0 },
     deq_f16k: DeviceBuffer = .{ .buf = .null_handle, .mem = .null_handle, .size = 0 },
+    /// Cached k-major f16 dequantizations (q6_k fallback weights), keyed by the
+    /// host weight pointer. Bounded by available VRAM; a miss falls back to the
+    /// per-forward dequant+transpose scratch above.
+    deq_cache: std.AutoHashMapUnmanaged(usize, DeviceBuffer) = .{},
+    deq_cache_bytes: u64 = 0,
     /// dp4a decode scratch: the activation quantized to int8 (packed, 4/u32)
     /// and its per-32-block f32 scales.
     /// int8-path scratch: rotated f32 activations, per-row act scale, packed
@@ -2712,6 +2722,8 @@ pub const Context = struct {
         var pipe_coop_f16w: vk.Pipeline = .null_handle;
         var shader_coop_bf16w: vk.ShaderModule = .null_handle;
         var pipe_coop_bf16w: vk.Pipeline = .null_handle;
+        var shader_coop_q: [3]vk.ShaderModule = .{ .null_handle, .null_handle, .null_handle };
+        var pipe_coop_q: [3]vk.Pipeline = .{ .null_handle, .null_handle, .null_handle };
         // The f16 GEMM is authored against the device's own fragment M/N (16 on NVIDIA
         // and AMD, 8 on Intel Alchemist); only K is fixed, at the 16 that lets the
         // 32-deep staging stay two k sub-steps. A shape outside this leaves the coop
@@ -2744,6 +2756,16 @@ pub const Context = struct {
         }
         if (getenv("TP_COOP_WARP_TILE_N")) |v| {
             want_n = std.fmt.parseInt(u32, std.mem.sliceTo(v, 0), 10) catch want_m;
+        }
+        // 48x64 pads a 161-token Muse prefill to 192 rows instead of 256 with the
+        // same B width, and keeps one B column per thread for the inline-quant kernel.
+        // Prefer it over the historical 64x64 default when both are expressible.
+        if (getenv("TP_COOP_WARP_TILE") == null and getenv("TP_COOP_WARP_TILE_N") == null and
+            coop_shape_ok and want_m == 64 and want_n == 64 and
+            coopTileFits(48, 64, coop_m, coop_n, props.limits.max_compute_shared_memory_size, props.limits.max_compute_work_group_invocations))
+        {
+            want_m = 48;
+            want_n = 64;
         }
         if (coop_shape_ok and !coopTileFits(want_m, want_n, coop_m, coop_n, props.limits.max_compute_shared_memory_size, props.limits.max_compute_work_group_invocations)) {
             std.log.warn("coop warp tile {d}x{d} is not expressible on this device (frag {d}x{d}); using 64x64", .{ want_m, want_n, coop_m, coop_n });
@@ -2786,11 +2808,28 @@ pub const Context = struct {
                 defer gpa.free(code);
                 shader_coop_bf16w = try batch.module(gpa, &d, device, rules, "coop GEMM, bf16", code) orelse .null_handle;
             }
+            // Inline-dequant block-quant B: one B column per thread needs WGN == THREADS,
+            // which on a 4-warp, 32-lane subgroup grid is warp_tile_n == 64.
+            if (coop_warp_tile_n == 64) {
+                inline for ([_]coopmat.QuantKind{ .q4_k, .q5_k, .q6_k }, 0..) |qk, qi| {
+                    const code = try coopmat.buildGemmSharedQuant(gpa, qk, coop_m, coop_n, coop_warp_tile, coop_warp_tile_n, rules.max_shared);
+                    defer gpa.free(code);
+                    const qname = switch (qk) {
+                        .q4_k => "coop GEMM, q4_k inline",
+                        .q5_k => "coop GEMM, q5_k inline",
+                        .q6_k => "coop GEMM, q6_k inline",
+                    };
+                    shader_coop_q[qi] = try batch.module(gpa, &d, device, rules, qname, code) orelse .null_handle;
+                }
+            }
         }
         errdefer if (shader_coop != .null_handle) d.DestroyShaderModule(device, shader_coop, null);
         errdefer if (shader_coop_c16 != .null_handle) d.DestroyShaderModule(device, shader_coop_c16, null);
         errdefer if (shader_coop_f16w != .null_handle) d.DestroyShaderModule(device, shader_coop_f16w, null);
         errdefer if (shader_coop_bf16w != .null_handle) d.DestroyShaderModule(device, shader_coop_bf16w, null);
+        for (shader_coop_q) |sq| if (sq != .null_handle) {
+            errdefer d.DestroyShaderModule(device, sq, null);
+        };
         if (shader_coop != .null_handle) {
             inline for (.{ .{ shader_coop, &pipe_coop }, .{ shader_coop_f16w, &pipe_coop_f16w } }) |v| {
                 batch.add(v[0], pipeline_layout, coop_sg, v[1]);
@@ -2801,10 +2840,16 @@ pub const Context = struct {
             if (shader_coop_bf16w != .null_handle) {
                 batch.add(shader_coop_bf16w, pipeline_layout, coop_sg, &pipe_coop_bf16w);
             }
+            for (shader_coop_q, 0..) |sq, qi| {
+                if (sq != .null_handle) batch.add(sq, pipeline_layout, coop_sg, &pipe_coop_q[qi]);
+            }
         }
         errdefer if (pipe_coop != .null_handle) d.DestroyPipeline(device, pipe_coop, null);
         errdefer if (pipe_coop_c16 != .null_handle) d.DestroyPipeline(device, pipe_coop_c16, null);
         errdefer if (pipe_coop_f16w != .null_handle) d.DestroyPipeline(device, pipe_coop_f16w, null);
+        for (pipe_coop_q) |pq| if (pq != .null_handle) {
+            errdefer d.DestroyPipeline(device, pq, null);
+        };
 
         // int8 warp tile, resolved as a validated PAIR exactly like the f16 one. The
         // accumulator count per lane is warp_m * warp_n / subgroup_size here too, so an
@@ -3129,6 +3174,8 @@ pub const Context = struct {
             .pipe_coop_f16w = pipe_coop_f16w,
             .shader_coop_bf16w = shader_coop_bf16w,
             .pipe_coop_bf16w = pipe_coop_bf16w,
+            .shader_coop_q = shader_coop_q,
+            .pipe_coop_q = pipe_coop_q,
             .shader_scores = shader_scores,
             .pipe_scores = pipe_scores,
             .shader_scores_vae = shader_scores_vae,
@@ -3179,6 +3226,11 @@ pub const Context = struct {
             self.d.DestroyQueryPool(self.device, pf.pool, null);
             self.gpa.destroy(pf);
             prof = null;
+        }
+        {
+            var it = self.deq_cache.iterator();
+            while (it.next()) |e| self.freeDeviceBuffer(e.value_ptr.*);
+            self.deq_cache.deinit(self.gpa);
         }
         inline for (host_keyed_fields) |f| @field(self, f).deinit(self, self.gpa);
         self.weight_groups.deinit(self.gpa);
@@ -3235,6 +3287,8 @@ pub const Context = struct {
         if (self.shader_coop_f16w != .null_handle) self.d.DestroyShaderModule(self.device, self.shader_coop_f16w, null);
         if (self.pipe_coop_bf16w != .null_handle) self.d.DestroyPipeline(self.device, self.pipe_coop_bf16w, null);
         if (self.shader_coop_bf16w != .null_handle) self.d.DestroyShaderModule(self.device, self.shader_coop_bf16w, null);
+        for (self.pipe_coop_q) |pq| if (pq != .null_handle) self.d.DestroyPipeline(self.device, pq, null);
+        for (self.shader_coop_q) |sq| if (sq != .null_handle) self.d.DestroyShaderModule(self.device, sq, null);
         self.dropConvCoop();
         if (self.pipe_scores != .null_handle) self.d.DestroyPipeline(self.device, self.pipe_scores, null);
         if (self.shader_scores != .null_handle) self.d.DestroyShaderModule(self.device, self.shader_scores, null);
@@ -5725,11 +5779,15 @@ pub const Context = struct {
         var new_f16w_pipe: vk.Pipeline = .null_handle;
         var new_bf16w: vk.ShaderModule = .null_handle;
         var new_bf16w_pipe: vk.Pipeline = .null_handle;
+        var new_q_sh: [2]vk.ShaderModule = .{ .null_handle, .null_handle };
+        var new_q_pipe: [2]vk.Pipeline = .{ .null_handle, .null_handle };
         errdefer {
             if (new_f16w_pipe != .null_handle) self.d.DestroyPipeline(self.device, new_f16w_pipe, null);
             if (new_f16w != .null_handle) self.d.DestroyShaderModule(self.device, new_f16w, null);
             if (new_bf16w_pipe != .null_handle) self.d.DestroyPipeline(self.device, new_bf16w_pipe, null);
             if (new_bf16w != .null_handle) self.d.DestroyShaderModule(self.device, new_bf16w, null);
+            for (new_q_pipe) |pq| if (pq != .null_handle) self.d.DestroyPipeline(self.device, pq, null);
+            for (new_q_sh) |sq| if (sq != .null_handle) self.d.DestroyShaderModule(self.device, sq, null);
         }
         const sg: ?u32 = if (self.coop_pinned_subgroup != 0) self.coop_pinned_subgroup else null;
         {
@@ -5744,6 +5802,21 @@ pub const Context = struct {
             new_bf16w = try createModule(gpa, &self.d, self.device, self.module_rules, "coop GEMM, bf16", code) orelse return error.KernelExceedsDevice;
             _ = try createCoopPipe(self.io, &self.d, self.device, self.pipe_cache, self.has_feedback, new_bf16w, self.pipeline_layout, sg, &new_bf16w_pipe);
         }
+        // Inline-quant GEMMs: one B column per thread needs WGN == THREADS (wn == 64
+        // on the 4-warp grid).
+        if (wn == 64) {
+            inline for ([_]coopmat.QuantKind{ .q4_k, .q5_k }, 0..) |qk, qi| {
+                const qname = switch (qk) {
+                    .q4_k => "coop GEMM, q4_k inline",
+                    .q5_k => "coop GEMM, q5_k inline",
+                    .q6_k => "coop GEMM, q6_k inline",
+                };
+                const code = try coopmat.buildGemmSharedQuant(gpa, qk, self.coop_m, self.coop_n, wm, wn, self.max_shared_bytes);
+                defer gpa.free(code);
+                new_q_sh[qi] = try createModule(gpa, &self.d, self.device, self.module_rules, qname, code) orelse return error.KernelExceedsDevice;
+                _ = try createCoopPipe(self.io, &self.d, self.device, self.pipe_cache, self.has_feedback, new_q_sh[qi], self.pipeline_layout, sg, &new_q_pipe[qi]);
+            }
+        }
 
         self.d.DestroyPipeline(self.device, self.pipe_coop_f16w, null);
         self.d.DestroyShaderModule(self.device, self.shader_coop_f16w, null);
@@ -5754,6 +5827,12 @@ pub const Context = struct {
             self.d.DestroyShaderModule(self.device, self.shader_coop_bf16w, null);
             self.pipe_coop_bf16w = new_bf16w_pipe;
             self.shader_coop_bf16w = new_bf16w;
+        }
+        for (self.pipe_coop_q[0..2], 0..) |pq, qi| {
+            if (pq != .null_handle) self.d.DestroyPipeline(self.device, pq, null);
+            if (self.shader_coop_q[qi] != .null_handle) self.d.DestroyShaderModule(self.device, self.shader_coop_q[qi], null);
+            self.pipe_coop_q[qi] = new_q_pipe[qi];
+            self.shader_coop_q[qi] = new_q_sh[qi];
         }
         self.dropConvCoop();
         // The padded extents move with the tile, and every k-major weight already
@@ -6108,7 +6187,9 @@ pub const Context = struct {
                     if (it >= 2) pass[pi][ci] = @min(pass[pi][ci], el); // early passes upload/transpose
                 }
             };
-            const best = pickScreened(cands, &pass, screen_win);
+            var best = pickScreened(cands, &pass, screen_win);
+            if (best[0] == 64 and best[1] == 64 and coopTileFits(48, 64, self.coop_m, self.coop_n, self.max_shared_bytes, self.max_wg_invocations))
+                best = .{ 48, 64 };
             self.setCoopWarpTile(gpa, best[0], best[1]) catch {};
             self.screen_f16 = best;
         }
@@ -6372,6 +6453,21 @@ pub const Context = struct {
         try self.opBegin();
         const set = self.bindViews(.{ self.x_h16, self.x_h16, self.y_pad, raw(w_buf) });
         try self.bind(self.cmd, if (bf16_ab) self.pipe_coop_bf16w else self.pipe_coop_f16w);
+        self.bindSet(self.pipeline_layout, set);
+        self.d.CmdPushConstants(self.cmd, self.pipeline_layout, vk.ShaderStage.compute, 0, 16, &push);
+        self.dispatch(@intCast(n_pad / self.coop_wg_n), @intCast(m_pad / self.coop_wg_m), 1);
+        try self.opEnd();
+    }
+
+    /// `coopGemmRun` against a raw row-major block-quant weight (inline dequant B).
+    fn coopGemmRunQuant(self: *Context, sh: CoopShape, w_db: DeviceBuffer, kind: coopmat.QuantKind, rows: usize) Error!void {
+        const m_pad = sh.m_pad;
+        const n_pad = sh.n_pad;
+        const k_pad = sh.k_pad;
+        const push: [4]u32 = .{ @intCast(m_pad), @intCast(n_pad), @intCast(k_pad), @intCast(rows) };
+        try self.opBegin();
+        const set = self.bindViews(.{ self.x_h16, self.x_h16, self.y_pad, w_db });
+        try self.bind(self.cmd, self.pipe_coop_q[@intFromEnum(kind)]);
         self.bindSet(self.pipeline_layout, set);
         self.d.CmdPushConstants(self.cmd, self.pipeline_layout, vk.ShaderStage.compute, 0, 16, &push);
         self.dispatch(@intCast(n_pad / self.coop_wg_n), @intCast(m_pad / self.coop_wg_m), 1);
@@ -6885,6 +6981,9 @@ pub const Context = struct {
         if (bench_bq_skip == .expand) return self.deq_f16k.buf;
         // GGUF weights carry no per-tensor scale, and the dequantizers take none.
         std.debug.assert(scale == 1.0);
+        const cacheable = !bf16 and dt == .q6_k and !self.weight_noise.on() and !@import("builtin").is_test;
+        const cache_key = @intFromPtr(w_bytes.ptr);
+        if (cacheable) if (self.deq_cache.get(cache_key)) |db| return db.buf;
         try self.ensureStaging(&self.deq_rows, rows * cols * 2);
         const w_db = try self.weightRaw(w_bytes);
         const entry: Elt = switch (dt) {
@@ -6903,12 +7002,35 @@ pub const Context = struct {
 
         const pairs = self.coopNPad(rows) / 2;
         const chunks = std.mem.alignForward(usize, cols, 64) / 16;
-        try self.opElt(.transpose_kmajor16, self.deq_rows, null, null, self.deq_f16k, .{
+        const bytes = self.kmajor16Bytes(rows, cols);
+        var target = self.deq_f16k;
+        var cache_db: ?DeviceBuffer = null;
+        if (cacheable) {
+            const base = self.budgetHeadroom() +| self.deq_cache_bytes;
+            const reserve: u64 = 1 << 30;
+            const cap: u64 = @min(@as(u64, 4) << 30, base -| reserve);
+            if (self.deq_cache_bytes +| bytes <= cap) {
+                if (self.tensorCreate(bytes)) |db| {
+                    cache_db = db;
+                    target = db;
+                } else |_| {}
+            }
+        }
+        try self.opElt(.transpose_kmajor16, self.deq_rows, null, null, target, .{
             .u0 = @intCast(pairs * chunks),
             .u1 = @intCast(rows),
             .u2 = @intCast(cols),
             .u3 = @intCast(pairs),
         }, pairs * chunks, 1, 1);
+        if (cache_db) |db| {
+            if (self.deq_cache.put(self.gpa, cache_key, db)) |_| {
+                self.deq_cache_bytes += db.size;
+                return db.buf;
+            } else |_| {
+                self.idleForFree();
+                self.freeDeviceBuffer(db);
+            }
+        }
         return self.deq_f16k.buf;
     }
 
@@ -6929,6 +7051,33 @@ pub const Context = struct {
     /// activations overflow f16; it needs the bf16 coop GEMM.
     pub fn opMatmulCoopQuant(self: *Context, dt: @import("tp_core").dtype.DType, y: DeviceBuffer, y_off: usize, x: DeviceBuffer, m: usize, w_bytes: []const u8, rows: usize, cols: usize, scale: f32, bias: []const f32, comptime bf16: bool) Error!void {
         std.debug.assert((if (bf16) self.pipe_coop_bf16w else self.pipe_coop_f16w) != .null_handle);
+        if (!bf16 and !self.weight_noise.on() and scale == 1.0 and cols % 256 == 0 and getenv("TP_VK_NO_QINLINE") == null) {
+            // q6_k's 210-byte blocks are only 2-aligned, so its inline staging is
+            // slower than the dequant+transpose path and stays on that fallback.
+            const kind: ?coopmat.QuantKind = switch (dt) {
+                .q4_k => .q4_k,
+                .q5_k => .q5_k,
+                else => null,
+            };
+            if (kind) |k| if (self.pipe_coop_q[@intFromEnum(k)] != .null_handle) {
+                // Same padded activation and tiled output as `coopF16WDispatchRows`,
+                // but B is the raw row-major weight dequantized inline, so no
+                // dequant/transpose planes are materialized between calls.
+                const sh = try self.coopShape(m, rows, cols);
+                try self.padOperand(x, m, cols, sh.m_pad, sh.k_pad, false, 1.0);
+                try self.coopGemmRunQuant(sh, try self.weightRaw(w_bytes), k, rows);
+                const bias_db: DeviceBuffer = .{ .buf = try self.smallBuffer(std.mem.sliceAsBytes(bias)), .mem = .null_handle, .size = 0 };
+                try self.opElt(eltAt("bias_compact", y.dt), self.y_pad, bias_db, null, y, .{
+                    .u0 = @intCast(m * rows),
+                    .u1 = @intCast(rows),
+                    .u2 = @intCast(sh.n_pad),
+                    .u3 = @intCast(y_off),
+                    .u4 = 0,
+                    .f0 = 1.0,
+                }, m * rows, 1, 1);
+                return;
+            };
+        }
         const w_buf = try self.quantWeight16K(dt, w_bytes, rows, cols, scale, bf16);
         return self.coopF16WDispatch(y, y_off, x, m, w_buf, rows, cols, try self.smallBuffer(std.mem.sliceAsBytes(bias)), 0, bf16, 1.0);
     }
@@ -7440,7 +7589,7 @@ pub const Context = struct {
     /// and those that are not: `consts` keys on static data, never freed, and
     /// `weight_groups`, a sorted list of registrations rather than a cache, is dropped by
     /// hand in `evictWeightRange`.
-    const host_keyed_fields = host_keyed.fieldsOf(Context, &.{ "set_slot", "i8_prep", "consts", "weight_groups" });
+    const host_keyed_fields = host_keyed.fieldsOf(Context, &.{ "set_slot", "i8_prep", "consts", "weight_groups", "deq_cache" });
 
     /// Drop every cached weight and `smallBuffer` vector. The weight groups stay
     /// registered: their bytes are still the model's.

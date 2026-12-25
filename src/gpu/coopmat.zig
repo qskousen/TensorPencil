@@ -81,6 +81,31 @@ const Emit = struct {
     }
 };
 
+/// A named SSA value emitted in the text kernels below: `id` is the SPIR-V id and
+/// `name` the identifier without the leading `%` (for formatting).
+const V = struct { id: u32, name: []const u8 };
+
+/// Emit one result-bearing instruction, allocating its fresh `%tN` name and tracking
+/// it for cleanup. `fmt` is the opcode and operand list with `%{s}` references.
+fn qop(
+    e: *Emit,
+    gpa: std.mem.Allocator,
+    names: *std.ArrayList([]u8),
+    comptime fmt: []const u8,
+    args: anytype,
+) !V {
+    const id = e.id();
+    const name = try gpa.print("t{d}", .{id});
+    try names.append(gpa, name);
+    try e.line("%{s} = " ++ fmt, .{name} ++ args);
+    return .{ .id = id, .name = name };
+}
+
+/// Reference an id or named value as a bare name (`%` is added by the format).
+fn qref(name: []const u8) []const u8 {
+    return name;
+}
+
 /// int8 tensor-core GEMM: `C(s32) = A(s8) @ B(s8)` with a 16x16x32 subgroup
 /// cooperative matrix (sint8 in, sint32 accumulate). One subgroup (a 32-thread
 /// workgroup) computes an `mt` x `nt` grid of 16x16 s32 output tiles, stepping
@@ -2605,14 +2630,18 @@ fn storeQuad(e: *Emit, base: u32, qi: usize, v: u32) !void {
 
 /// A row-major fragment of type `mat` from `%vbsh` at 16-bit element `off`, rows
 /// `stride_q` quads apart.
-fn loadFrag(e: *Emit, mat: []const u8, off: u32, stride_q: []const u8) !u32 {
+fn loadFragLayout(e: *Emit, mat: []const u8, off: u32, stride_q: []const u8, layout: []const u8) !u32 {
     const q = e.id();
     try e.line("%t{d} = OpShiftRightLogical %u32 %t{d} %c_u3", .{ q, off });
     const p = e.id();
     try e.line("%t{d} = OpAccessChain %ptr_wg_q %vbsh %t{d}", .{ p, q });
     const m = e.id();
-    try e.line("%t{d} = OpCooperativeMatrixLoadKHR %{s} %t{d} %c_u0 %{s}", .{ m, mat, p, stride_q });
+    try e.line("%t{d} = OpCooperativeMatrixLoadKHR %{s} %t{d} %{s} %{s}", .{ m, mat, p, layout, stride_q });
     return m;
+}
+
+fn loadFrag(e: *Emit, mat: []const u8, off: u32, stride_q: []const u8) !u32 {
+    return loadFragLayout(e, mat, off, stride_q, "c_u0");
 }
 
 /// 48 KiB, the shared memory NVIDIA's Vulkan driver gives a workgroup: what the tests
@@ -2642,6 +2671,23 @@ pub fn gemmSharedBytes(wm: u32, wn: u32, nwarps: u32, padded: bool) u32 {
 /// `acc_h16` (f16 accumulators, converted to f32 at the C store) to fit
 /// 2 wgs/SM at <= 128 regs. acc_h16 changes accumulation NUMERICS, gate
 /// any keep on the DiT parity fixture.
+/// Block-quant weight format read directly by the cooperative GEMM's B staging
+/// (row-major GGUF layout): dequantized to f16 into shared memory on the way in,
+/// replacing the separate dequant + k-major transpose global passes.
+pub const QuantKind = enum { q4_k, q5_k, q6_k };
+
+/// Shared bytes of the quantized-B coop GEMM: B is column-major within a sub-slab
+/// (`WGN` columns of `32 + pad` k elements) so each weight row arrives as one
+/// contiguous per-thread dequant stream.
+pub fn gemmSharedBytesQ(wm: u32, wn: u32, nwarps: u32, padded: bool) u32 {
+    const a_rows = 2 * wm;
+    const wg_n = (nwarps / 2) * wn;
+    const pad: u32 = if (padded) 8 else 0;
+    const b_slab = wg_n * (32 + pad);
+    const a_slab = a_rows * (32 + pad);
+    return 2 * (2 * b_slab + 2 * a_slab);
+}
+
 pub fn buildGemmShared(
     gpa: std.mem.Allocator,
     b_f16: bool,
@@ -2666,6 +2712,38 @@ pub fn buildGemmShared(
     max_shared: u64,
     /// Set for the implicit-GEMM 3x3 convolution (`ConvGemm`), whose output it names.
     conv: ?ConvGemm,
+) ![]align(4) u8 {
+    return buildGemmSharedImpl(gpa, b_f16, warps8, acc_h16, c_h16, bf16, frag_m, frag_n, warp_tile, warp_tile_n_in, max_shared, conv, null);
+}
+
+/// `buildGemmShared` for a quantized f16-weight GEMM: B is raw row-major block-quant
+/// weights read and dequantized inline; A is the f16 activation plane as before.
+pub fn buildGemmSharedQuant(
+    gpa: std.mem.Allocator,
+    kind: QuantKind,
+    frag_m: u32,
+    frag_n: u32,
+    warp_tile: u32,
+    warp_tile_n_in: u32,
+    max_shared: u64,
+) ![]align(4) u8 {
+    return buildGemmSharedImpl(gpa, true, false, false, false, false, frag_m, frag_n, warp_tile, warp_tile_n_in, max_shared, null, kind);
+}
+
+fn buildGemmSharedImpl(
+    gpa: std.mem.Allocator,
+    b_f16: bool,
+    warps8: bool,
+    acc_h16: bool,
+    c_h16: bool,
+    bf16: bool,
+    frag_m: u32,
+    frag_n: u32,
+    warp_tile: u32,
+    warp_tile_n_in: u32,
+    max_shared: u64,
+    conv: ?ConvGemm,
+    quant: ?QuantKind,
 ) ![]align(4) u8 {
     // Fragment M/N come from the device (NVIDIA and AMD offer 16x16, Intel Alchemist
     // only 8x8); K is 16 on every config we accept, which is what lets the 32-deep
@@ -2701,7 +2779,9 @@ pub fn buildGemmShared(
     // Shared row strides, padded by 8 elements where that fits so the 8 rows of a
     // fragment load fall in distinct 16-byte bank groups; the pad keeps each row
     // 16-byte aligned.
-    const pad: u32 = if (gemmSharedBytes(warp_tile, warp_tile_n_in, if (warps8) 8 else 4, true) <= max_shared) 8 else 0;
+    const is_quant = quant != null;
+    const sh_bytes_padded = if (is_quant) gemmSharedBytesQ(warp_tile, warp_tile_n_in, if (warps8) 8 else 4, true) else gemmSharedBytes(warp_tile, warp_tile_n_in, if (warps8) 8 else 4, true);
+    const pad: u32 = if (sh_bytes_padded <= max_shared) 8 else 0;
     const A_STRIDE: u32 = 32 + pad;
     // Workgroup geometry. The warp grid is always 2 rows x NWARPS/2 columns of
     // `warp_tile`-square warp tiles, so the wg tile follows the warp tile: shrinking
@@ -2713,10 +2793,17 @@ pub fn buildGemmShared(
     const WGN: u32 = (NWARPS / 2) * warp_tile_n; // wg tile N width
     const THREADS: u32 = NWARPS * subgroup_lanes;
     const A_SLAB: u32 = A_ROWS * A_STRIDE;
-    const B_STRIDE: u32 = WGN + pad;
-    const B_SLAB: u32 = 32 * B_STRIDE; // one 32-deep k sub-slab
+    // Row-major B is [32 k][WGN n]; quant B is column-major [WGN n][32 k] so a
+    // weight row's 32 dequantized k values are contiguous. `B_STRIDE` in both is
+    // the stride between the fragment's outer rows (k for row-major, n for col).
+    const B_STRIDE: u32 = if (is_quant) 32 + pad else WGN + pad;
+    const B_SLAB: u32 = if (is_quant) WGN * B_STRIDE else 32 * B_STRIDE; // one 32-deep k sub-slab
     const A_BASE: u32 = 2 * B_SLAB;
-    std.debug.assert((A_BASE + 2 * A_SLAB) * 2 == gemmSharedBytes(warp_tile_m, warp_tile_n, NWARPS, pad != 0));
+    std.debug.assert((A_BASE + 2 * A_SLAB) * 2 == (if (is_quant) gemmSharedBytesQ(warp_tile_m, warp_tile_n, NWARPS, pad != 0) else gemmSharedBytes(warp_tile_m, warp_tile_n, NWARPS, pad != 0)));
+    if (is_quant) {
+        // One thread per B column (weight row); the primary tile has WGN == THREADS.
+        std.debug.assert(WGN == THREADS);
+    }
     // A staging: one uvec4 carries 8 f16, so a sub-slab is A_ROWS * 32 / 8 quads.
     const AQ: usize = A_ROWS * 32 / 8 / THREADS;
     // B staging: `stage_chunk` f16 per thread per pass over a 32 x WGN sub-slab.
@@ -2812,6 +2899,10 @@ pub fn buildGemmShared(
     try em.line("%ptr_sb4 = OpTypePointer StorageBuffer %sb4", .{});
     try em.line("%vb4 = OpVariable %ptr_sb4 StorageBuffer", .{});
     try em.line("%ptr_sb4_v4 = OpTypePointer StorageBuffer %v4u32", .{});
+    if (is_quant) {
+        try em.line("%ptr_sb_u32 = OpTypePointer StorageBuffer %u32", .{});
+        try em.line("%u16 = OpTypeInt 16 0", .{});
+    }
     try em.line("%sa4 = OpTypeStruct %arr_v4", .{});
     try em.line("%ptr_sa4 = OpTypePointer StorageBuffer %sa4", .{});
     try em.line("%va4 = OpVariable %ptr_sa4 StorageBuffer", .{});
@@ -2929,6 +3020,12 @@ pub fn buildGemmShared(
     try em.line("%c_h256 = OpConstant %f16 23552", .{}); // 0x5C00
     try em.line("%c_v2_256 = OpConstantComposite %v2f16 %c_h256 %c_h256", .{});
     try em.line("%c_acc0 = OpConstantComposite %mat_c %{s}", .{if (acc_h16) "c_f16_0" else "c_f32_0"});
+    if (is_quant) {
+        try em.line("%c_f32_32 = OpConstant %f32 1107296256", .{}); // 32.0f
+        try em.line("%c_f32_256 = OpConstant %f32 1137704960", .{}); // 256.0f
+        if (conv == null) try em.line("%c_v4u_0 = OpConstantNull %v4u32", .{});
+        for ([_]u32{ 15, 24, 63, 144, 176, 192, 208, 210, 255, 0x0f0f0f0f, 0x01010101, 0x03030303 }) |v| _ = try kp.get(v);
+    }
 
     // Body index constants, all requested by value through the pool. Requests stay
     // in the order the emitter needs them so the sequence of newly emitted constants
@@ -2936,6 +3033,7 @@ pub fn buildGemmShared(
     const c_wgn = try kp.get(WGN);
     const c_bslab = try kp.get(B_SLAB);
     const c_bstride_q = try kp.get(B_STRIDE / 8);
+    const c_bstride_e = if (is_quant) try kp.get(B_STRIDE) else "";
     // B staging split: each thread stages one `stage_chunk`-wide run (the `<< 4` at
     // the bcol16/sbase0 shifts below), so these divide the WGN-wide row into chunks
     // per THREAD. Staging geometry, not fragment geometry: it must NOT follow frag_n,
@@ -2951,7 +3049,11 @@ pub fn buildGemmShared(
     for (0..NT) |i| c_coln[i] = try kp.get(@as(u32, @intCast(i)) * frag_n);
     var c_bt: [2][2][8][]const u8 = undefined;
     for (0..2) |par| for (0..2) |ks| for (0..NT) |nt| {
-        c_bt[par][ks][nt] = try kp.get(@intCast(par * B_SLAB + ks * (frag_k * B_STRIDE) + nt * frag_n));
+        const off: u32 = if (is_quant)
+            @intCast(par * B_SLAB + nt * frag_n * B_STRIDE + ks * frag_k)
+        else
+            @intCast(par * B_SLAB + ks * (frag_k * B_STRIDE) + nt * frag_n);
+        c_bt[par][ks][nt] = try kp.get(off);
     };
     const c_astride = try kp.get(A_STRIDE);
     const c_astride_q = try kp.get(A_STRIDE / 8);
@@ -2961,6 +3063,12 @@ pub fn buildGemmShared(
     for (0..2) |par| for (0..2) |ks| for (0..MT) |r| {
         c_at[par][ks][r] = try kp.get(@intCast(A_BASE + par * A_SLAB + r * frag_m * A_STRIDE + ks * frag_k));
     };
+
+    // The warp tile and wg M height are used inside the body's address math; request
+    // them by value here so non-power-of-two tiles (96-row wg) get constants too.
+    _ = try kp.get(warp_tile_m);
+    _ = try kp.get(warp_tile_n);
+    _ = try kp.get(A_ROWS);
 
     // --- function ---
     in_body = true;
@@ -3050,7 +3158,14 @@ pub fn buildGemmShared(
     var bco_t: [4]u32 = undefined;
     var sbase0_t: [4]u32 = undefined;
     var sbase1_t: [4]u32 = undefined;
-    for (0..BQ) |i| {
+    if (is_quant) {
+        // Thread `flat` owns weight row `col0 + flat`; its sub-slab lands at
+        // `flat * B_STRIDE` (column-major: one contiguous k run per row).
+        sbase0_t[0] = em.id();
+        try em.line("%t{d} = OpIMul %u32 %t{d} %{s}", .{ sbase0_t[0], flat, c_bstride_e });
+        sbase1_t[0] = em.id();
+        try em.line("%t{d} = OpIAdd %u32 %t{d} %{s}", .{ sbase1_t[0], sbase0_t[0], c_bslab });
+    } else for (0..BQ) |i| {
         var v = flat;
         if (i > 0) {
             // Successive passes are one full workgroup of threads apart, which equals
@@ -3408,6 +3523,316 @@ pub fn buildGemmShared(
         .x1 = ax1_t,
     };
 
+
+    // Quantized-B staging: one `loadRow` dequantizes 32 consecutive k of this
+    // thread's weight row into shared column-major B. Each `storeRow` writes the
+    // 32 f16 as four quads into `sbase` (buffer offset for this thread's row).
+    const QStage = struct {
+        em: *Emit,
+        gpa: std.mem.Allocator,
+        names: *std.ArrayList([]u8),
+        kp: Kp,
+        kind: QuantKind,
+        row_base: V,
+        valid: V,
+
+        fn o(st: *@This(), comptime fmt: []const u8, args: anytype) !V {
+            return qop(st.em, st.gpa, st.names, fmt, args);
+        }
+        fn c(st: *@This(), v: u32) ![]const u8 {
+            return st.kp.get(v);
+        }
+        fn loadQuad(st: *@This(), quad_idx: []const u8) ![4]V {
+            const ptr = try st.o("OpAccessChain %ptr_sb4_v4 %vb4 %c_u0 %{s}", .{quad_idx});
+            const ld = try st.o("OpLoad %v4u32 %{s}", .{ptr.name});
+            var w: [4]V = undefined;
+            for (0..4) |ci| w[ci] = try st.o("OpCompositeExtract %u32 %{s} {d}", .{ ld.name, ci });
+            return w;
+        }
+        /// Aligned u32 word at floor(byteoff/4).
+        fn wordAt(st: *@This(), byteoff: []const u8) !V {
+            const wi = try st.o("OpShiftRightLogical %u32 %{s} %c_u2", .{byteoff});
+            const q = try st.o("OpShiftRightLogical %u32 %{s} %c_u2", .{wi.name});
+            const comp = try st.o("OpBitwiseAnd %u32 %{s} %c_u3", .{wi.name});
+            const ptr = try st.o("OpAccessChain %ptr_sb_u32 %vb4 %c_u0 %{s} %{s}", .{ q.name, comp.name });
+            return try st.o("OpLoad %u32 %{s}", .{ptr.name});
+        }
+        /// 32 bytes starting at an even byte address, as 8 little-endian u32 words.
+        /// Loads 9 aligned words and selects/combines for the 2-byte alignment.
+        fn load32(st: *@This(), addr: []const u8) ![8]V {
+            const word0 = try st.o("OpShiftRightLogical %u32 %{s} %c_u2", .{addr});
+            const m2 = try st.o("OpBitwiseAnd %u32 %{s} %c_u2", .{addr});
+            const mode = try st.o("OpINotEqual %bool %{s} %c_u0", .{m2.name});
+            var ws: [9]V = undefined;
+            for (0..9) |i| {
+                const wi = if (i == 0) word0 else try st.o("OpIAdd %u32 %{s} %{s}", .{ word0.name, try st.c(@intCast(i)) });
+                const q = try st.o("OpShiftRightLogical %u32 %{s} %c_u2", .{wi.name});
+                const comp = try st.o("OpBitwiseAnd %u32 %{s} %c_u3", .{wi.name});
+                const ptr = try st.o("OpAccessChain %ptr_sb_u32 %vb4 %c_u0 %{s} %{s}", .{ q.name, comp.name });
+                ws[i] = try st.o("OpLoad %u32 %{s}", .{ptr.name});
+            }
+            var out: [8]V = undefined;
+            for (0..8) |i| {
+                const lo = try st.o("OpShiftRightLogical %u32 %{s} %c_u16", .{ws[i].name});
+                const hi = try st.o("OpShiftLeftLogical %u32 %{s} %c_u16", .{ws[i + 1].name});
+                const comb = try st.o("OpBitwiseOr %u32 %{s} %{s}", .{ lo.name, hi.name });
+                out[i] = try st.o("OpSelect %u32 %{s} %{s} %{s}", .{ mode.name, comb.name, ws[i].name });
+            }
+            return out;
+        }
+        fn byteOf(st: *@This(), word: V, j: usize) !V {
+            const m255 = try st.c(255);
+            if (j == 0) return try st.o("OpBitwiseAnd %u32 %{s} %{s}", .{ word.name, m255 });
+            const sh = try st.c(@intCast(j * 8));
+            const sr = try st.o("OpShiftRightLogical %u32 %{s} %{s}", .{ word.name, sh });
+            return try st.o("OpBitwiseAnd %u32 %{s} %{s}", .{ sr.name, m255 });
+        }
+        /// Byte `idx` (0..11) of the twelve packed q4_K/q5_K scale bytes held in
+        /// header words w1..w3.
+        fn scaleByte(st: *@This(), w1: V, w2: V, w3: V, idx: []const u8) !V {
+            const lt4 = try st.o("OpULessThan %bool %{s} %c_u4", .{idx});
+            const lt8 = try st.o("OpULessThan %bool %{s} %c_u8", .{idx});
+            const whi = try st.o("OpSelect %u32 %{s} %{s} %{s}", .{ lt8.name, w2.name, w3.name });
+            const wsel = try st.o("OpSelect %u32 %{s} %{s} %{s}", .{ lt4.name, w1.name, whi.name });
+            const m3 = try st.o("OpBitwiseAnd %u32 %{s} %c_u3", .{idx});
+            const sh = try st.o("OpShiftLeftLogical %u32 %{s} %c_u3", .{m3.name});
+            const sr = try st.o("OpShiftRightLogical %u32 %{s} %{s}", .{ wsel.name, sh.name });
+            return try st.o("OpBitwiseAnd %u32 %{s} %{s}", .{ sr.name, try st.c(255) });
+        }
+        fn f16LoToF32(st: *@This(), bits: V) !V {
+            const u16v = try st.o("OpUConvert %u16 %{s}", .{bits.name});
+            const f16v = try st.o("OpBitcast %f16 %{s}", .{u16v.name});
+            return try st.o("OpFConvert %f32 %{s}", .{f16v.name});
+        }
+        fn scToF32(st: *@This(), sc: V) !V {
+            const ge = try st.o("OpUGreaterThanEqual %bool %{s} %c_u128", .{sc.name});
+            const f = try st.o("OpConvertUToF %f32 %{s}", .{sc.name});
+            const fm = try st.o("OpFSub %f32 %{s} %c_f32_256", .{f.name});
+            return try st.o("OpSelect %f32 %{s} %{s} %{s}", .{ ge.name, fm.name, f.name });
+        }
+        fn packPair(st: *@This(), lo: V, hi: V) !V {
+            const fl = try st.o("OpFConvert %f16 %{s}", .{lo.name});
+            const fh = try st.o("OpFConvert %f16 %{s}", .{hi.name});
+            const v2 = try st.o("OpCompositeConstruct %v2f16 %{s} %{s}", .{ fl.name, fh.name });
+            return try st.o("OpBitcast %u32 %{s}", .{v2.name});
+        }
+        fn valQ45(st: *@This(), qb: V, d: V, m: V) !V {
+            const qf = try st.o("OpConvertUToF %f32 %{s}", .{qb.name});
+            const qd = try st.o("OpFMul %f32 %{s} %{s}", .{ qf.name, d.name });
+            return try st.o("OpFSub %f32 %{s} %{s}", .{ qd.name, m.name });
+        }
+        fn valQ6(st: *@This(), qb: V, d: V) !V {
+            const qf = try st.o("OpConvertUToF %f32 %{s}", .{qb.name});
+            const qv = try st.o("OpFSub %f32 %{s} %c_f32_32", .{qf.name});
+            return try st.o("OpFMul %f32 %{s} %{s}", .{ qv.name, d.name });
+        }
+        fn fourQuads(st: *@This(), outw: [16]V) ![4]V {
+            var quads: [4]V = undefined;
+            for (0..4) |qi| {
+                const qv = try st.o("OpCompositeConstruct %v4u32 %{s} %{s} %{s} %{s}", .{
+                    outw[4 * qi].name, outw[4 * qi + 1].name, outw[4 * qi + 2].name, outw[4 * qi + 3].name,
+                });
+                quads[qi] = try st.o("OpSelect %v4u32 %{s} %{s} %c_v4u_0", .{ st.valid.name, qv.name });
+            }
+            return quads;
+        }
+
+        fn loadRow(st: *@This(), kb: []const u8) ![4]V {
+            switch (st.kind) {
+                .q4_k, .q5_k => {
+                    const bb: u32 = if (st.kind == .q4_k) 144 else 176;
+                    const kb8 = try st.o("OpShiftRightLogical %u32 %{s} %c_u8", .{kb});
+                    const blkb = try st.o("OpIMul %u32 %{s} %{s}", .{ kb8.name, try st.c(bb) });
+                    const blk = try st.o("OpIAdd %u32 %{s} %{s}", .{ st.row_base.name, blkb.name });
+                    const qidx = try st.o("OpShiftRightLogical %u32 %{s} %c_u4", .{blk.name});
+                    const h = try st.loadQuad(qidx.name);
+                    // Header: f16 d, f16 dmin; scales bytes 4..15.
+                    const dbase = try st.f16LoToF32(h[0]);
+                    const dm_sh = try st.o("OpShiftRightLogical %u32 %{s} %c_u16", .{h[0].name});
+                    const dmbase = try st.f16LoToF32(dm_sh);
+                    const kb5 = try st.o("OpShiftRightLogical %u32 %{s} %c_u5", .{kb});
+                    const is = try st.o("OpBitwiseAnd %u32 %{s} %c_u7", .{kb5.name});
+                    const is_lt4 = try st.o("OpULessThan %bool %{s} %c_u4", .{is.name});
+                    const is4 = try st.o("OpIAdd %u32 %{s} %c_u4", .{is.name});
+                    const ism4r = try st.o("OpISub %u32 %{s} %c_u4", .{is.name});
+                    const ism4 = try st.o("OpSelect %u32 %{s} %c_u0 %{s}", .{ is_lt4.name, ism4r.name });
+                    const b_is = try st.scaleByte(h[1], h[2], h[3], is.name);
+                    const b_is4 = try st.scaleByte(h[1], h[2], h[3], is4.name);
+                    const b_ism4 = try st.scaleByte(h[1], h[2], h[3], ism4.name);
+                    const c63 = try st.c(63);
+                    const c15 = try st.c(15);
+                    const sc_lo = try st.o("OpBitwiseAnd %u32 %{s} %{s}", .{ b_is.name, c63 });
+                    const sm_hi = try st.o("OpShiftRightLogical %u32 %{s} %c_u6", .{b_ism4.name});
+                    const sm_sh = try st.o("OpShiftLeftLogical %u32 %{s} %c_u4", .{sm_hi.name});
+                    const sc_hi_m = try st.o("OpBitwiseAnd %u32 %{s} %{s}", .{ b_is4.name, c15 });
+                    const sc_hi = try st.o("OpBitwiseOr %u32 %{s} %{s}", .{ sc_hi_m.name, sm_sh.name });
+                    const sc_u = try st.o("OpSelect %u32 %{s} %{s} %{s}", .{ is_lt4.name, sc_lo.name, sc_hi.name });
+                    const mn_lo = try st.o("OpBitwiseAnd %u32 %{s} %{s}", .{ b_is4.name, c63 });
+                    const mn_hi_a = try st.o("OpShiftRightLogical %u32 %{s} %c_u4", .{b_is4.name});
+                    const mn_hi_b = try st.o("OpShiftRightLogical %u32 %{s} %c_u6", .{b_is.name});
+                    const mn_hi_c = try st.o("OpShiftLeftLogical %u32 %{s} %c_u4", .{mn_hi_b.name});
+                    const mn_hi = try st.o("OpBitwiseOr %u32 %{s} %{s}", .{ mn_hi_a.name, mn_hi_c.name });
+                    const mn_u = try st.o("OpSelect %u32 %{s} %{s} %{s}", .{ is_lt4.name, mn_lo.name, mn_hi.name });
+                    const scf = try st.o("OpConvertUToF %f32 %{s}", .{sc_u.name});
+                    const d = try st.o("OpFMul %f32 %{s} %{s}", .{ dbase.name, scf.name });
+                    const mnf = try st.o("OpConvertUToF %f32 %{s}", .{mn_u.name});
+                    const mnv = try st.o("OpFMul %f32 %{s} %{s}", .{ dmbase.name, mnf.name });
+
+                    const is_sh1 = try st.o("OpShiftRightLogical %u32 %{s} %c_u1", .{is.name});
+                    const is_x2 = try st.o("OpShiftLeftLogical %u32 %{s} %c_u1", .{is_sh1.name});
+                    const qs_off: u32 = if (st.kind == .q4_k) 1 else 3;
+                    const qs_b0 = try st.o("OpIAdd %u32 %{s} %{s}", .{ qidx.name, try st.c(qs_off) });
+                    const qs_q0 = try st.o("OpIAdd %u32 %{s} %{s}", .{ qs_b0.name, is_x2.name });
+                    const qs_q1 = try st.o("OpIAdd %u32 %{s} %c_u1", .{qs_q0.name});
+                    const qs0 = try st.loadQuad(qs_q0.name);
+                    const qs1 = try st.loadQuad(qs_q1.name);
+                    var qs_w: [8]V = undefined;
+                    for (0..4) |i| {
+                        qs_w[i] = qs0[i];
+                        qs_w[4 + i] = qs1[i];
+                    }
+                    var qh_w: [8]V = undefined;
+                    if (st.kind == .q5_k) {
+                        const qh_q0 = try st.o("OpIAdd %u32 %{s} %c_u1", .{qidx.name});
+                        const qh_q1 = try st.o("OpIAdd %u32 %{s} %c_u1", .{qh_q0.name});
+                        const qh0 = try st.loadQuad(qh_q0.name);
+                        const qh1 = try st.loadQuad(qh_q1.name);
+                        for (0..4) |i| {
+                            qh_w[i] = qh0[i];
+                            qh_w[4 + i] = qh1[i];
+                        }
+                    }
+                    const mask4 = try st.c(0x0f0f0f0f);
+                    const mask1 = try st.c(0x01010101);
+                    const nib_m1 = try st.o("OpBitwiseAnd %u32 %{s} %c_u1", .{is.name});
+                    const sh_nib = try st.o("OpShiftLeftLogical %u32 %{s} %c_u2", .{nib_m1.name});
+                    var outw: [16]V = undefined;
+                    for (0..8) |wi| {
+                        const nib = try st.o("OpShiftRightLogical %u32 %{s} %{s}", .{ qs_w[wi].name, sh_nib.name });
+                        const nibm = try st.o("OpBitwiseAnd %u32 %{s} %{s}", .{ nib.name, mask4 });
+                        var qw = nibm;
+                        if (st.kind == .q5_k) {
+                            const hb = try st.o("OpShiftRightLogical %u32 %{s} %{s}", .{ qh_w[wi].name, is.name });
+                            const hbm = try st.o("OpBitwiseAnd %u32 %{s} %{s}", .{ hb.name, mask1 });
+                            const hb4 = try st.o("OpShiftLeftLogical %u32 %{s} %c_u4", .{hbm.name});
+                            qw = try st.o("OpBitwiseOr %u32 %{s} %{s}", .{ nibm.name, hb4.name });
+                        }
+                        for (0..2) |p| {
+                            const b0 = try st.byteOf(qw, p * 2);
+                            const b1 = try st.byteOf(qw, p * 2 + 1);
+                            const v0 = try st.valQ45(b0, d, mnv);
+                            const v1 = try st.valQ45(b1, d, mnv);
+                            outw[wi * 2 + p] = try st.packPair(v0, v1);
+                        }
+                    }
+                    return try st.fourQuads(outw);
+                },
+                .q6_k => {
+                    const kb8 = try st.o("OpShiftRightLogical %u32 %{s} %c_u8", .{kb});
+                    const blkb = try st.o("OpIMul %u32 %{s} %{s}", .{ kb8.name, try st.c(210) });
+                    const blk = try st.o("OpIAdd %u32 %{s} %{s}", .{ st.row_base.name, blkb.name });
+                    const kb5 = try st.o("OpShiftRightLogical %u32 %{s} %c_u5", .{kb});
+                    const is = try st.o("OpBitwiseAnd %u32 %{s} %c_u7", .{kb5.name});
+                    const kb7 = try st.o("OpShiftRightLogical %u32 %{s} %c_u7", .{kb});
+                    const half = try st.o("OpBitwiseAnd %u32 %{s} %c_u1", .{kb7.name});
+                    const odd = try st.o("OpBitwiseAnd %u32 %{s} %c_u1", .{kb5.name});
+                    const half64 = try st.o("OpShiftLeftLogical %u32 %{s} %c_u6", .{half.name});
+                    const odd32 = try st.o("OpShiftLeftLogical %u32 %{s} %c_u5", .{odd.name});
+                    const ql_d = try st.o("OpIAdd %u32 %{s} %{s}", .{ half64.name, odd32.name });
+                    const ql_addr = try st.o("OpIAdd %u32 %{s} %{s}", .{ blk.name, ql_d.name });
+                    const half32 = try st.o("OpShiftLeftLogical %u32 %{s} %c_u5", .{half.name});
+                    const qh_d = try st.o("OpIAdd %u32 %{s} %{s}", .{ try st.c(128), half32.name });
+                    const qh_addr = try st.o("OpIAdd %u32 %{s} %{s}", .{ blk.name, qh_d.name });
+                    const ql_w = try st.load32(ql_addr.name);
+                    const qh_w = try st.load32(qh_addr.name);
+
+                    // Scales: two signed bytes at blk+192+((kb>>4)&15), and f16 d at blk+208.
+                    const kb4 = try st.o("OpShiftRightLogical %u32 %{s} %c_u4", .{kb});
+                    const sc_idx = try st.o("OpBitwiseAnd %u32 %{s} %{s}", .{ kb4.name, try st.c(15) });
+                    const sc_b = try st.o("OpIAdd %u32 %{s} %{s}", .{ blk.name, try st.c(192) });
+                    const sc_addr = try st.o("OpIAdd %u32 %{s} %{s}", .{ sc_b.name, sc_idx.name });
+                    const scw = try st.wordAt(sc_addr.name);
+                    const sc_m2 = try st.o("OpBitwiseAnd %u32 %{s} %c_u2", .{sc_addr.name});
+                    const sc_sh = try st.o("OpShiftLeftLogical %u32 %{s} %c_u3", .{sc_m2.name});
+                    const sc0_sh = try st.o("OpShiftRightLogical %u32 %{s} %{s}", .{ scw.name, sc_sh.name });
+                    const sc0 = try st.o("OpBitwiseAnd %u32 %{s} %{s}", .{ sc0_sh.name, try st.c(255) });
+                    const sc1_sh = try st.o("OpIAdd %u32 %{s} %c_u8", .{sc_sh.name});
+                    const sc1_sr = try st.o("OpShiftRightLogical %u32 %{s} %{s}", .{ scw.name, sc1_sh.name });
+                    const sc1 = try st.o("OpBitwiseAnd %u32 %{s} %{s}", .{ sc1_sr.name, try st.c(255) });
+                    const sc0f = try st.scToF32(sc0);
+                    const sc1f = try st.scToF32(sc1);
+
+                    const dw_addr = try st.o("OpIAdd %u32 %{s} %{s}", .{ blk.name, try st.c(208) });
+                    const dw = try st.wordAt(dw_addr.name);
+                    const d_m2 = try st.o("OpBitwiseAnd %u32 %{s} %c_u2", .{dw_addr.name});
+                    const d_sh = try st.o("OpShiftLeftLogical %u32 %{s} %c_u3", .{d_m2.name});
+                    const dw_sr = try st.o("OpShiftRightLogical %u32 %{s} %{s}", .{ dw.name, d_sh.name });
+                    const dbase = try st.f16LoToF32(dw_sr);
+                    const d0 = try st.o("OpFMul %f32 %{s} %{s}", .{ dbase.name, sc0f.name });
+                    const d1 = try st.o("OpFMul %f32 %{s} %{s}", .{ dbase.name, sc1f.name });
+
+                    const kb6 = try st.o("OpShiftRightLogical %u32 %{s} %c_u6", .{kb});
+                    const b6 = try st.o("OpBitwiseAnd %u32 %{s} %c_u1", .{kb6.name});
+                    const sh_lo = try st.o("OpShiftLeftLogical %u32 %{s} %c_u2", .{b6.name});
+                    const hi_m3 = try st.o("OpBitwiseAnd %u32 %{s} %c_u3", .{is.name});
+                    const sh_hi = try st.o("OpShiftLeftLogical %u32 %{s} %c_u1", .{hi_m3.name});
+                    const mask4 = try st.c(0x0f0f0f0f);
+                    const mask3 = try st.c(0x03030303);
+                    var outw: [16]V = undefined;
+                    for (0..8) |wi| {
+                        const lo = try st.o("OpShiftRightLogical %u32 %{s} %{s}", .{ ql_w[wi].name, sh_lo.name });
+                        const lom = try st.o("OpBitwiseAnd %u32 %{s} %{s}", .{ lo.name, mask4 });
+                        const hi = try st.o("OpShiftRightLogical %u32 %{s} %{s}", .{ qh_w[wi].name, sh_hi.name });
+                        const him = try st.o("OpBitwiseAnd %u32 %{s} %{s}", .{ hi.name, mask3 });
+                        const hi4 = try st.o("OpShiftLeftLogical %u32 %{s} %c_u4", .{him.name});
+                        const qw = try st.o("OpBitwiseOr %u32 %{s} %{s}", .{ lom.name, hi4.name });
+                        const duse = if (wi < 4) d0 else d1;
+                        for (0..2) |p| {
+                            const b0 = try st.byteOf(qw, p * 2);
+                            const b1 = try st.byteOf(qw, p * 2 + 1);
+                            const v0 = try st.valQ6(b0, duse);
+                            const v1 = try st.valQ6(b1, duse);
+                            outw[wi * 2 + p] = try st.packPair(v0, v1);
+                        }
+                    }
+                    return try st.fourQuads(outw);
+                },
+            }
+        }
+
+        fn storeRow(st: *@This(), quads: [4]V, sbase: u32) !void {
+            for (0..4) |qi| try storeQuad(st.em, sbase, qi, quads[qi].id);
+        }
+    };
+
+
+    // Quantized-B per-thread weight row: one thread per shared B column.
+    var qstage: ?QStage = null;
+    if (quant) |kind| {
+        const flat_n = try nm.f("t{d}", .{flat});
+        const col0_n = try nm.f("t{d}", .{col0});
+        const nrow = try qop(&em, gpa, &names, "OpIAdd %u32 %{s} %{s}", .{ col0_n, flat_n });
+        const valid_v = try qop(&em, gpa, &names, "OpULessThan %bool %{s} %{s}", .{ nrow.name, "pstride" });
+        const n_eff = try qop(&em, gpa, &names, "OpSelect %u32 %{s} %{s} %c_u0", .{ valid_v.name, nrow.name });
+        const pk8 = try qop(&em, gpa, &names, "OpShiftRightLogical %u32 %{s} %c_u8", .{"pk"});
+        const bb: u32 = switch (kind) {
+            .q4_k => 144,
+            .q5_k => 176,
+            .q6_k => 210,
+        };
+        const rb = try qop(&em, gpa, &names, "OpIMul %u32 %{s} %{s}", .{ pk8.name, try kp.get(bb) });
+        const row_base = try qop(&em, gpa, &names, "OpIMul %u32 %{s} %{s}", .{ n_eff.name, rb.name });
+        qstage = .{
+            .em = &em,
+            .gpa = gpa,
+            .names = &names,
+            .kp = kp,
+            .kind = kind,
+            .row_base = row_base,
+            .valid = valid_v,
+        };
+    }
+
     // A conv's bias, staged once into every row of a fragment-high shared tile so a
     // cooperative load gives each accumulator its column's bias. The loop's first
     // barrier makes it visible before the epilogue reads it.
@@ -3432,10 +3857,17 @@ pub fn buildGemmShared(
 
     // Prologue: fill sub-slab 0 with the first 32 k-rows/columns.
     {
-        const w0 = try stage.loads("c_u0");
-        const x0 = try astage.loads("c_u0");
-        try stage.stores(w0, sbase0_t);
-        try astage.stores(x0, asb0_t);
+        if (qstage) |*qs| {
+            const q0 = try qs.loadRow("c_u0");
+            const x0 = try astage.loads("c_u0");
+            try qs.storeRow(q0, sbase0_t[0]);
+            try astage.stores(x0, asb0_t);
+        } else {
+            const w0 = try stage.loads("c_u0");
+            const x0 = try astage.loads("c_u0");
+            try stage.stores(w0, sbase0_t);
+            try astage.stores(x0, asb0_t);
+        }
     }
 
     // Pre-allocated ids for the loop-carried values (phi back-edges). MT x NT of
@@ -3472,7 +3904,8 @@ pub fn buildGemmShared(
     const kb1 = em.id();
     try em.line("%t{d} = OpIAdd %u32 %t{d} %c_u32c", .{ kb1, k0v });
     const kb1n = try nm.f("t{d}", .{kb1});
-    const w1 = try stage.loads(kb1n);
+    const qw1: ?[4]V = if (qstage) |*qs| try qs.loadRow(kb1n) else null;
+    const w1: ?[4]u32 = if (qstage == null) try stage.loads(kb1n) else null;
     const x1 = try astage.loads(kb1n);
     for (0..2) |ks| {
         var ma: [8]u32 = undefined;
@@ -3483,8 +3916,14 @@ pub fn buildGemmShared(
         }
         for (0..NT) |nt| {
             const boff = em.id();
-            try em.line("%t{d} = OpIAdd %u32 %{s} %t{d}", .{ boff, c_bt[0][ks][nt], wn64 });
-            const mb = try loadFrag(&em, "mat_b", boff, c_bstride_q);
+            if (is_quant) {
+                const wnmul = em.id();
+                try em.line("%t{d} = OpIMul %u32 %t{d} %{s}", .{ wnmul, wn64, c_bstride_e });
+                try em.line("%t{d} = OpIAdd %u32 %{s} %t{d}", .{ boff, c_bt[0][ks][nt], wnmul });
+            } else {
+                try em.line("%t{d} = OpIAdd %u32 %{s} %t{d}", .{ boff, c_bt[0][ks][nt], wn64 });
+            }
+            const mb = try loadFragLayout(&em, "mat_b", boff, c_bstride_q, if (is_quant) "c_u1" else "c_u0");
             for (0..MT) |r| {
                 const acc_out = em.id();
                 try em.line("%t{d} = OpCooperativeMatrixMulAddKHR %mat_c %t{d} %t{d} %t{d}", .{ acc_out, ma[r], mb, acc_cur[r][nt] });
@@ -3492,7 +3931,7 @@ pub fn buildGemmShared(
             }
         }
     }
-    try stage.stores(w1, sbase1_t);
+    if (qstage) |*qs| try qs.storeRow(qw1.?, sbase1_t[0]) else try stage.stores(w1.?, sbase1_t);
     try astage.stores(x1, asb1_t);
     // Half-step 1: consume sub-slab 1, prefetch k0+64 (clamped) into sub-slab 0.
     try em.line("OpControlBarrier %c_scope_wg %c_scope_wg %c_u264", .{});
@@ -3503,7 +3942,8 @@ pub fn buildGemmShared(
     const kb2s = em.id();
     try em.line("%t{d} = OpSelect %u32 %t{d} %t{d} %c_u0", .{ kb2s, kb2_ok, kb2 });
     const kb2sn = try nm.f("t{d}", .{kb2s});
-    const w2 = try stage.loads(kb2sn);
+    const qw2: ?[4]V = if (qstage) |*qs| try qs.loadRow(kb2sn) else null;
+    const w2: ?[4]u32 = if (qstage == null) try stage.loads(kb2sn) else null;
     const x2 = try astage.loads(kb2sn);
     for (0..2) |ks| {
         var ma: [8]u32 = undefined;
@@ -3514,8 +3954,14 @@ pub fn buildGemmShared(
         }
         for (0..NT) |nt| {
             const boff = em.id();
-            try em.line("%t{d} = OpIAdd %u32 %{s} %t{d}", .{ boff, c_bt[1][ks][nt], wn64 });
-            const mb = try loadFrag(&em, "mat_b", boff, c_bstride_q);
+            if (is_quant) {
+                const wnmul = em.id();
+                try em.line("%t{d} = OpIMul %u32 %t{d} %{s}", .{ wnmul, wn64, c_bstride_e });
+                try em.line("%t{d} = OpIAdd %u32 %{s} %t{d}", .{ boff, c_bt[1][ks][nt], wnmul });
+            } else {
+                try em.line("%t{d} = OpIAdd %u32 %{s} %t{d}", .{ boff, c_bt[1][ks][nt], wn64 });
+            }
+            const mb = try loadFragLayout(&em, "mat_b", boff, c_bstride_q, if (is_quant) "c_u1" else "c_u0");
             for (0..MT) |r| {
                 const acc_out = if (ks == 1) acc_next[r][nt] else em.id();
                 try em.line("%t{d} = OpCooperativeMatrixMulAddKHR %mat_c %t{d} %t{d} %t{d}", .{ acc_out, ma[r], mb, acc_cur[r][nt] });
@@ -3523,7 +3969,7 @@ pub fn buildGemmShared(
             }
         }
     }
-    try stage.stores(w2, sbase0_t);
+    if (qstage) |*qs| try qs.storeRow(qw2.?, sbase0_t[0]) else try stage.stores(w2.?, sbase0_t);
     try astage.stores(x2, asb0_t);
     try em.line("OpBranch %cont", .{});
 

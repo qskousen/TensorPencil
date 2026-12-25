@@ -550,6 +550,9 @@ pub const Backend = struct {
     fp8_a16: DeviceBuffer = .{},
     /// q8-quantized decode activation (opGemvQuantizeX / opGemvQuantQ8).
     q8_act: DeviceBuffer = .{},
+    /// Split-K partial planes for pipe MMQ on small-row linears (see
+    /// `opMatmulQuantMmqPipePreppedAt`).
+    mmq_partial: DeviceBuffer = .{},
     /// Per-step penalty-entry wire for opPenalize (id + subtract pairs; tiny,
     /// at most sample.max_penalty_window entries, uploaded each sampled token).
     pen_wire: DeviceBuffer = .{},
@@ -749,8 +752,52 @@ pub const Backend = struct {
     mmq_pipe5_fn: cu.CUfunction = null,
     mmq_pipe_iq4_mod: ?ctxmod.Module = null,
     mmq_pipe_iq4_fn: cu.CUfunction = null,
+    /// The 96-token-tile twins of the three above: a prompt of 97..192 tokens
+    /// splits into two 96 tiles (192) instead of two 128 tiles (256).
+    mmq_pipe96_mod: ?ctxmod.Module = null,
+    mmq_pipe96_fn: cu.CUfunction = null,
+    mmq_pipe96_5_mod: ?ctxmod.Module = null,
+    mmq_pipe96_5_fn: cu.CUfunction = null,
+    mmq_pipe96_iq4_mod: ?ctxmod.Module = null,
+    mmq_pipe96_iq4_fn: cu.CUfunction = null,
+    mmq_pipe5_64_mod: ?ctxmod.Module = null,
+    mmq_pipe5_64_fn: cu.CUfunction = null,
+    mmq_pipe96_5_64_mod: ?ctxmod.Module = null,
+    mmq_pipe96_5_64_fn: cu.CUfunction = null,
+    mmq_pipe16_5_64_mod: ?ctxmod.Module = null,
+    mmq_pipe16_5_64_fn: cu.CUfunction = null,
+    /// 64-row (2-warp-row) twins of the q4_k pipelined kernels.
+    mmq_pipe64_mod: ?ctxmod.Module = null,
+    mmq_pipe64_fn: cu.CUfunction = null,
+    mmq_pipe96_64_mod: ?ctxmod.Module = null,
+    mmq_pipe96_64_fn: cu.CUfunction = null,
+    mmq_pipe16_64_mod: ?ctxmod.Module = null,
+    mmq_pipe16_64_fn: cu.CUfunction = null,
+    /// 64-token-tile variants (128 rows) for shapes whose 96-tile grid leaves
+    /// SMs underfilled (the quarter-wave floor).
+    mmq_pipe64t_mod: ?ctxmod.Module = null,
+    mmq_pipe64t_fn: cu.CUfunction = null,
+    mmq_pipe64t_5_mod: ?ctxmod.Module = null,
+    mmq_pipe64t_5_fn: cu.CUfunction = null,
+    /// 16-token-tile kernels for narrow-output linears (rows <= 512): the grid is
+    /// row-tile limited there, and 16-wide token tiles give 3-6x more blocks with
+    /// identical per-output arithmetic.
+    mmq_pipe16_mod: ?ctxmod.Module = null,
+    mmq_pipe16_fn: cu.CUfunction = null,
+    mmq_pipe16_5_mod: ?ctxmod.Module = null,
+    mmq_pipe16_5_fn: cu.CUfunction = null,
     mmq_pipe6_mod: ?ctxmod.Module = null,
     mmq_pipe6_fn: cu.CUfunction = null,
+    mmq_pipe6_96_mod: ?ctxmod.Module = null,
+    mmq_pipe6_96_fn: cu.CUfunction = null,
+    mmq_pipe6_64_mod: ?ctxmod.Module = null,
+    mmq_pipe6_64_fn: cu.CUfunction = null,
+    mmq_pipe6_96_64_mod: ?ctxmod.Module = null,
+    mmq_pipe6_96_64_fn: cu.CUfunction = null,
+    mmq_pipe6_w8_mod: ?ctxmod.Module = null,
+    mmq_pipe6_w8_fn: cu.CUfunction = null,
+    mmq_pipe6_96_w8_mod: ?ctxmod.Module = null,
+    mmq_pipe6_96_w8_fn: cu.CUfunction = null,
     mmq_pipe6_expert_mod: ?ctxmod.Module = null,
     mmq_pipe6_expert_fn: cu.CUfunction = null,
     mmq_pipe1_mod: ?ctxmod.Module = null,
@@ -1014,7 +1061,25 @@ pub const Backend = struct {
         if (self.mmq_pipe_mod) |m| m.unload(self.ctx);
         if (self.mmq_pipe5_mod) |m| m.unload(self.ctx);
         if (self.mmq_pipe_iq4_mod) |m| m.unload(self.ctx);
+        if (self.mmq_pipe96_mod) |m| m.unload(self.ctx);
+        if (self.mmq_pipe96_5_mod) |m| m.unload(self.ctx);
+        if (self.mmq_pipe96_iq4_mod) |m| m.unload(self.ctx);
+        if (self.mmq_pipe16_mod) |m| m.unload(self.ctx);
+        if (self.mmq_pipe16_5_mod) |m| m.unload(self.ctx);
+        if (self.mmq_pipe64_mod) |m| m.unload(self.ctx);
+        if (self.mmq_pipe96_64_mod) |m| m.unload(self.ctx);
+        if (self.mmq_pipe16_64_mod) |m| m.unload(self.ctx);
+        if (self.mmq_pipe64t_mod) |m| m.unload(self.ctx);
+        if (self.mmq_pipe64t_5_mod) |m| m.unload(self.ctx);
+        if (self.mmq_pipe5_64_mod) |m| m.unload(self.ctx);
+        if (self.mmq_pipe96_5_64_mod) |m| m.unload(self.ctx);
+        if (self.mmq_pipe16_5_64_mod) |m| m.unload(self.ctx);
         if (self.mmq_pipe6_mod) |m| m.unload(self.ctx);
+        if (self.mmq_pipe6_96_mod) |m| m.unload(self.ctx);
+        if (self.mmq_pipe6_64_mod) |m| m.unload(self.ctx);
+        if (self.mmq_pipe6_96_64_mod) |m| m.unload(self.ctx);
+        if (self.mmq_pipe6_w8_mod) |m| m.unload(self.ctx);
+        if (self.mmq_pipe6_96_w8_mod) |m| m.unload(self.ctx);
         if (self.mmq_pipe6_expert_mod) |m| m.unload(self.ctx);
         if (self.mmq_pipe1_mod) |m| m.unload(self.ctx);
         if (self.mmq_pipe8_mod) |m| m.unload(self.ctx);
@@ -3383,37 +3448,40 @@ pub const Backend = struct {
         return self.mmq_q4k_fn;
     }
 
-    fn mmqPipeFn(self: *Backend) Error!cu.CUfunction {
-        if (self.mmq_pipe_mod != null) return self.mmq_pipe_fn;
-        const ptx = kernels.buildMmqPipeQ4K(self.gpa, .q4_k) catch return error.OutOfMemory;
+    fn mmqPipeFnTile(self: *Backend, kq: kernels.KQuant, tile: usize, bm: usize) Error!cu.CUfunction {
+        const pipelined = kq == .q4_k and (tile == 16 or tile == mmq_pipe_tile96 or tile == 64) and std.c.getenv("TP_MMQ_SYNC") == null;
+        const bm64 = pipelined and bm == 64;
+        const slot: usize = switch (kq) {
+            .q4_k => 0,
+            .q5_k => 1,
+            .iq4_xs => 2,
+        };
+        const mod_field = switch (slot) {
+            0 => if (bm64) (if (tile == mmq_pipe_tile96) &self.mmq_pipe96_64_mod else &self.mmq_pipe16_64_mod) else if (tile == 16) &self.mmq_pipe16_mod else if (tile == mmq_pipe_tile96) &self.mmq_pipe96_mod else if (tile == 64) &self.mmq_pipe64t_mod else &self.mmq_pipe_mod,
+            1 => if (bm == 64) (if (tile == mmq_pipe_tile96) &self.mmq_pipe96_5_64_mod else &self.mmq_pipe16_5_64_mod) else if (tile == 16) &self.mmq_pipe16_5_mod else if (tile == mmq_pipe_tile96) &self.mmq_pipe96_5_mod else if (tile == 64) &self.mmq_pipe64t_5_mod else &self.mmq_pipe5_mod,
+            2 => if (tile == mmq_pipe_tile96) &self.mmq_pipe96_iq4_mod else &self.mmq_pipe_iq4_mod,
+            else => unreachable,
+        };
+        const fn_field = switch (slot) {
+            0 => if (bm64) (if (tile == mmq_pipe_tile96) &self.mmq_pipe96_64_fn else &self.mmq_pipe16_64_fn) else if (tile == 16) &self.mmq_pipe16_fn else if (tile == mmq_pipe_tile96) &self.mmq_pipe96_fn else if (tile == 64) &self.mmq_pipe64t_fn else &self.mmq_pipe_fn,
+            1 => if (bm == 64) (if (tile == mmq_pipe_tile96) &self.mmq_pipe96_5_64_fn else &self.mmq_pipe16_5_64_fn) else if (tile == 16) &self.mmq_pipe16_5_fn else if (tile == mmq_pipe_tile96) &self.mmq_pipe96_5_fn else if (tile == 64) &self.mmq_pipe64t_5_fn else &self.mmq_pipe5_fn,
+            2 => if (tile == mmq_pipe_tile96) &self.mmq_pipe96_iq4_fn else &self.mmq_pipe_iq4_fn,
+            else => unreachable,
+        };
+        if (mod_field.* != null) return fn_field.*;
+        if (std.c.getenv("TP_MMQ_DEBUG") != null) std.debug.print("[mmq-kern] kq={t} tile={d} bm={d}\n", .{ kq, tile, bm });
+        const ptx = if (pipelined)
+            kernels.buildMmqPipeQ4KPipe(self.gpa, tile, bm) catch return error.OutOfMemory
+        else
+            kernels.buildMmqPipeQ4K(self.gpa, kq, tile, if (slot == 1) bm else 128) catch return error.OutOfMemory;
         defer self.gpa.free(ptx);
         var mod = self.ctx.loadModule(ptx) catch return error.CudaError;
-        self.mmq_pipe_fn = mod.getFunction(self.ctx, "mmq_pipe_q4_k") catch return error.CudaError;
-        self.mmq_pipe_mod = mod;
-        self.logOccupancy("mmq_pipe_q4_k", self.mmq_pipe_fn, mmq_pipe_threads);
-        return self.mmq_pipe_fn;
-    }
-
-    fn mmqPipe5Fn(self: *Backend) Error!cu.CUfunction {
-        if (self.mmq_pipe5_mod != null) return self.mmq_pipe5_fn;
-        const ptx = kernels.buildMmqPipeQ4K(self.gpa, .q5_k) catch return error.OutOfMemory;
-        defer self.gpa.free(ptx);
-        var mod = self.ctx.loadModule(ptx) catch return error.CudaError;
-        self.mmq_pipe5_fn = mod.getFunction(self.ctx, "mmq_pipe_q5_k") catch return error.CudaError;
-        self.mmq_pipe5_mod = mod;
-        self.logOccupancy("mmq_pipe_q5_k", self.mmq_pipe5_fn, mmq_pipe_threads);
-        return self.mmq_pipe5_fn;
-    }
-
-    fn mmqPipeIq4Fn(self: *Backend) Error!cu.CUfunction {
-        if (self.mmq_pipe_iq4_mod != null) return self.mmq_pipe_iq4_fn;
-        const ptx = kernels.buildMmqPipeQ4K(self.gpa, .iq4_xs) catch return error.OutOfMemory;
-        defer self.gpa.free(ptx);
-        var mod = self.ctx.loadModule(ptx) catch return error.CudaError;
-        self.mmq_pipe_iq4_fn = mod.getFunction(self.ctx, "mmq_pipe_iq4_xs") catch return error.CudaError;
-        self.mmq_pipe_iq4_mod = mod;
-        self.logOccupancy("mmq_pipe_iq4_xs", self.mmq_pipe_iq4_fn, mmq_pipe_threads);
-        return self.mmq_pipe_iq4_fn;
+        const entry = if (pipelined) "mmq_pipe_q4_k_pipe" else kq.entry();
+        fn_field.* = mod.getFunction(self.ctx, entry) catch return error.CudaError;
+        if (pipelined) self.ctx.setMaxDynamicShared(fn_field.*, kernels.mmqPipeQ4KPipeShared(tile, bm)) catch return error.CudaError;
+        mod_field.* = mod;
+        self.logOccupancy(entry, fn_field.*, 128);
+        return fn_field.*;
     }
 
     fn mmqPipe8Fn(self: *Backend) Error!cu.CUfunction {
@@ -3427,15 +3495,27 @@ pub const Backend = struct {
         return self.mmq_pipe8_fn;
     }
 
-    fn mmqPipe6Fn(self: *Backend) Error!cu.CUfunction {
-        if (self.mmq_pipe6_mod != null) return self.mmq_pipe6_fn;
-        const ptx = kernels.buildMmqPipeQ6K(self.gpa) catch return error.OutOfMemory;
+    fn mmqPipe6Fn(self: *Backend, tile: usize, bm: usize, w8: bool) Error!cu.CUfunction {
+        const mod_field = switch (bm) {
+            64 => if (w8) (if (tile == mmq_pipe_tile96) &self.mmq_pipe6_96_w8_mod else &self.mmq_pipe6_w8_mod) else (if (tile == mmq_pipe_tile96) &self.mmq_pipe6_96_64_mod else &self.mmq_pipe6_64_mod),
+            else => if (w8) (if (tile == mmq_pipe_tile96) &self.mmq_pipe6_96_w8_mod else &self.mmq_pipe6_w8_mod) else (if (tile == mmq_pipe_tile96) &self.mmq_pipe6_96_mod else &self.mmq_pipe6_mod),
+        };
+        const fn_field = switch (bm) {
+            64 => if (w8) (if (tile == mmq_pipe_tile96) &self.mmq_pipe6_96_w8_fn else &self.mmq_pipe6_w8_fn) else (if (tile == mmq_pipe_tile96) &self.mmq_pipe6_96_64_fn else &self.mmq_pipe6_64_fn),
+            else => if (w8) (if (tile == mmq_pipe_tile96) &self.mmq_pipe6_96_w8_fn else &self.mmq_pipe6_w8_fn) else (if (tile == mmq_pipe_tile96) &self.mmq_pipe6_96_fn else &self.mmq_pipe6_fn),
+        };
+        if (mod_field.* != null) return fn_field.*;
+        const ptx = if (w8)
+            kernels.buildMmqPipeQ6KW8(self.gpa, tile, bm) catch return error.OutOfMemory
+        else
+            kernels.buildMmqPipeQ6K(self.gpa, tile, bm) catch return error.OutOfMemory;
         defer self.gpa.free(ptx);
         var mod = self.ctx.loadModule(ptx) catch return error.CudaError;
-        self.mmq_pipe6_fn = mod.getFunction(self.ctx, "mmq_pipe_q6_k") catch return error.CudaError;
-        self.mmq_pipe6_mod = mod;
-        self.logOccupancy("mmq_pipe_q6_k", self.mmq_pipe6_fn, mmq_pipe_threads);
-        return self.mmq_pipe6_fn;
+        fn_field.* = mod.getFunction(self.ctx, "mmq_pipe_q6_k") catch return error.CudaError;
+        mod_field.* = mod;
+        const threads: usize = if (w8) 256 else mmq_pipe_threads;
+        self.logOccupancy("mmq_pipe_q6_k", fn_field.*, threads);
+        return fn_field.*;
     }
 
     fn mmqPipe6ExpertFn(self: *Backend) Error!cu.CUfunction {
@@ -3474,10 +3554,38 @@ pub const Backend = struct {
         return self.mmq_pipe1_fn;
     }
 
-    /// Rows/tokens per block for the pipe MMQ; `n` is padded up to the token tile.
+    /// Shape alignment in the output-row dimension for the pipe MMQ (and the
+    /// token tile for the 128-token-only kernels).
     pub const mmq_pipe_tile = 128;
-    /// Threads per pipe-MMQ block (2x2 warps).
+    /// Output rows per block in the k-quant pipe kernels (4 warps, 128x{128,96}).
+    pub const mmq_pipe_rows = 128;
+    /// Smaller token tile the k-quant pipe kernels also build for prompts that
+    /// pad better at 96 than 128.
+    pub const mmq_pipe_tile96 = 96;
+    /// Threads per pipe-MMQ block.
     pub const mmq_pipe_threads = 128;
+
+    /// Row tile width the pipe-MMQ token dimension uses for `m` real tokens:
+    /// 96 when that pads the token count smaller than 128 (m in 1..96 or
+    /// 97..192 -> 96 or 192), else 128. `allow96` is false when the group holds
+    /// a format whose kernel only has the 128-token tile (q6_k, q8_0, q1_0, q2_0).
+    pub fn mmqPipeNpad(m: usize, allow96: bool) usize {
+        const p128 = std.mem.alignForward(usize, m, mmq_pipe_tile);
+        if (!allow96 or std.c.getenv("TP_MMQ_NO96") != null) return p128;
+        const p96 = ((m + mmq_pipe_tile96 - 1) / mmq_pipe_tile96) * mmq_pipe_tile96;
+        return if (p96 < p128) p96 else p128;
+    }
+
+    /// Whether this dtype's pipe kernel has the 96-token tile variant.
+    pub fn mmqPipeTile96Supported(dt: dtypes.DType) bool {
+        return dt == .q4_k or dt == .q5_k or dt == .q6_k or dt == .iq4_xs;
+    }
+
+    /// K slab width the k-quant pipe kernel uses for `dt` (q4_k defaults to 128,
+    /// q5_k/iq4_xs stay at 64; TP_MMQ_K64 forces 64 for an A/B).
+    pub fn mmqPipeKstep(dt: dtypes.DType) usize {
+        return if ((dt == .q4_k or dt == .q6_k) and std.c.getenv("TP_MMQ_K64") == null) 128 else 64;
+    }
 
     /// Print a kernel's register/shared cost and the occupancy it buys, under
     /// `TP_KERNEL_INFO`. Costs one driver call at module-load time and answers the
@@ -3495,8 +3603,8 @@ pub const Backend = struct {
 
     /// Whether `opMatmulQuantMmqPipe` has a kernel for this shape/dtype. Having a
     /// kernel is not the same as it being the fastest choice, q6_k's is correct
-    /// but loses to dequant+f16 on real shapes (see `buildMmqPipeQ6K`), so the
-    /// decision of what to actually call belongs to the caller.
+    /// and after the padded-shared inline kernel became faster than dequant+f16
+    /// it is routed by default too; `TP_NO_MMQ6` keeps the fallback reachable.
     pub fn mmqPipeSupported(dt: dtypes.DType, rows: usize, cols: usize) bool {
         return (dt == .q4_k or dt == .q5_k or dt == .q6_k or dt == .iq4_xs or dt == .q1_0 or
             dt == .q8_0 or dt == .q2_0_g64 or dt == .q2_0_g128) and
@@ -3518,6 +3626,7 @@ pub const Backend = struct {
     /// the bytes MMQ reads, where for q4_k it is only ~3.5x.
     pub fn mmqPipeFaster(dt: dtypes.DType, rows: usize, cols: usize) bool {
         if (!mmqPipeSupported(dt, rows, cols)) return false;
+
         // q2_0 measured +61% prefill (486 -> 780 tok/s, Bonsai-27B, 1937-token
         // prompt, interleaved same-binary A/B) with decode unchanged. `TP_NO_MMQ2`
         // keeps the dequant+f16 path reachable for future A/B from one build.
@@ -3529,6 +3638,7 @@ pub const Backend = struct {
         // iq4_xs is the widest margin of the k-quant family: 4.25 bpw expanded to
         // 16 by the fallback, and no min term to fold. `TP_NO_MMQ_IQ4` A/Bs it.
         if (dt == .iq4_xs) return !envSet("TP_NO_MMQ_IQ4");
+        if (dt == .q6_k) return !envSet("TP_NO_MMQ6");
         return dt == .q4_k or dt == .q1_0;
     }
 
@@ -3543,35 +3653,94 @@ pub const Backend = struct {
     /// Nothing else may touch the q8 scratch between this and the GEMMs that read it.
     pub fn opMatmulQuantMmqPipePrep(self: *Backend, x: DeviceBuffer, m: usize, cols: usize) Error!void {
         const npad = std.mem.alignForward(usize, m, mmq_pipe_tile);
-        // The kernel reads whole 128-token tiles, so the activation must be laid
+        // The kernel reads whole token tiles, so the activation must be laid
         // out for npad tokens even though only m are real.
-        try self.opGemvQuantizeXPadded(x, m * cols, npad * cols);
+        try self.opMatmulQuantMmqPipePrepPad(x, m, cols, npad);
     }
 
-    /// Pipe-tiled MMQ (128x128 tile, 2x2 warps, MT=4/NT=8). Same contract as
+    /// `opMatmulQuantMmqPipePrep` for a caller that chose the token padding `npad`
+    /// (see `mmqPipeNpad`) shared across a group of linears. Writes the legacy
+    /// d/qs/s layout plus the interleaved (d,s) pairs the pipelined q4_k kernel
+    /// copies with cp.async.
+    pub fn opMatmulQuantMmqPipePrepPad(self: *Backend, x: DeviceBuffer, m: usize, cols: usize, npad: usize) Error!void {
+        std.debug.assert(npad >= m and npad % 32 == 0);
+        const real = m * cols;
+        const pad = npad * cols;
+        std.debug.assert(real % 32 == 0 and pad % 32 == 0);
+        const nblk_real = real / 32;
+        const nblk_pad = pad / 32;
+        const bytes = nblk_pad * 48;
+        self.ptic();
+        defer self.ptoc(.elt);
+        try self.ensureDeviceBuffer(&self.q8_act, bytes);
+        self.ctx.memsetD8Async(.{ .ptr = self.q8_act.ptr(), .bytes = @intCast(bytes) }, 0, bytes) catch return error.CudaError;
+        const f = try self.eltFn(elt.quantize_q8_1_mmq_ptx, "quantize_q8_1_mmq");
+        try self.rowLaunch(f, x, self.q8_act, null, null, .{ @intCast(nblk_pad), 0, 0, 0, 0, 0 }, .{ 0, 0 }, (nblk_real + 7) / 8);
+    }
+
+    /// Pipe-tiled MMQ (128x{128,96} tile, 4x2 warps, MT=2/NT={8,6}). Same contract as
     /// `opMatmulQuantMmq` but requires rows % 128 == 0; `n` is padded internally.
     pub fn opMatmulQuantMmqPipe(self: *Backend, dt: dtypes.DType, y: DeviceBuffer, x: DeviceBuffer, m: usize, w_bytes: []const u8, rows: usize, cols: usize) Error!void {
-        try self.opMatmulQuantMmqPipePrep(x, m, cols);
-        return self.opMatmulQuantMmqPipePrepped(dt, y, m, w_bytes, rows, cols);
+        const npad = mmqPipeNpad(m, mmqPipeTile96Supported(dt));
+        try self.opMatmulQuantMmqPipePrepPad(x, m, cols, npad);
+        return self.opMatmulQuantMmqPipePreppedAt(dt, y, m, npad, w_bytes, rows, cols);
     }
 
     /// `opMatmulQuantMmqPipe` against an activation already quantized by
     /// `opMatmulQuantMmqPipePrep` with the same `m` and `cols`.
     pub fn opMatmulQuantMmqPipePrepped(self: *Backend, dt: dtypes.DType, y: DeviceBuffer, m: usize, w_bytes: []const u8, rows: usize, cols: usize) Error!void {
+        return self.opMatmulQuantMmqPipePreppedAt(dt, y, m, std.mem.alignForward(usize, m, mmq_pipe_tile), w_bytes, rows, cols);
+    }
+
+    /// Sum the `splits` split-K partial planes `partial` holds into `y` (both f32).
+    fn opMmqSplitSum(self: *Backend, y: DeviceBuffer, partial: DeviceBuffer, n: usize, splits: usize) Error!void {
+        const f = try self.eltFn(elt.split_sum_ptx, "split_sum");
+        try self.rowLaunch(f, y, partial, null, null, .{ @intCast(n), @intCast(splits), 0, 0, 0, 0 }, .{ 0, 0 }, (n + 255) / 256);
+    }
+
+    /// `opMatmulQuantMmqPipePrepped` for an activation laid out for `npad` tokens
+    /// (the same padding its prep used; multiple of the chosen token tile).
+    pub fn opMatmulQuantMmqPipePreppedAt(self: *Backend, dt: dtypes.DType, y: DeviceBuffer, m: usize, npad: usize, w_bytes: []const u8, rows: usize, cols: usize) Error!void {
         std.debug.assert(mmqPipeSupported(dt, rows, cols));
-        const npad = std.mem.alignForward(usize, m, mmq_pipe_tile);
+        const narrow = rows <= 512 and (dt == .q4_k or dt == .q5_k) and !envSet("TP_MMQ_NOTILE16");
+        const q6_bm: usize = if (dt == .q6_k) 64 else 128;
+        const q4_bm: usize = if (dt == .q4_k and narrow) 64 else 128;
+        const q5_bm: usize = if (dt == .q5_k and narrow) 64 else 128;
+        const base_tile: usize = if (narrow) 16 else if (npad % mmq_pipe_tile == 0) mmq_pipe_tile else mmq_pipe_tile96;
+        // Choose a smaller 64-token tile when it fills the SM wave better: a
+        // block's work scales with the token width, so compare the ceiling of
+        // blocks-per-SM times the tile width. Ties keep the wider tile (less
+        // staging for the same work).
+        var tile: usize = base_tile;
+        if (!narrow and rows > 512 and npad % 64 == 0 and (dt == .q4_k or dt == .q5_k)) {
+            const bm: usize = switch (dt) {
+                .q4_k => q4_bm,
+                .q5_k => q5_bm,
+                .q6_k => q6_bm,
+                else => unreachable,
+            };
+            const sms: usize = @intCast(self.ctx.sm_count);
+            const cost_base = ((npad / base_tile) * (rows / bm) + sms - 1) / sms * base_tile;
+            const cost64 = ((npad / 64) * (rows / bm) + sms - 1) / sms * 64;
+            if (cost64 < cost_base) tile = 64;
+        }
+        if (std.c.getenv("TP_MMQ_DEBUG") != null) std.debug.print("[mmq] dt={t} m={d} npad={d} tile={d}\n", .{ dt, m, npad, tile });
+        std.debug.assert(npad % tile == 0 and rows % mmq_pipe_tile == 0);
+        if (tile == mmq_pipe_tile96) std.debug.assert(mmqPipeTile96Supported(dt));
         std.debug.assert(self.q8_act.size >= npad * cols / 32 * 8 + npad * cols);
         self.ptic();
         defer self.ptoc(.matmul);
         const w_db = try self.cachedWeight(w_bytes);
+        const q6_w8 = false;
         const f = switch (dt) {
-            .q5_k => try self.mmqPipe5Fn(),
-            .iq4_xs => try self.mmqPipeIq4Fn(),
-            .q6_k => try self.mmqPipe6Fn(),
+            .q5_k => try self.mmqPipeFnTile(.q5_k, tile, q5_bm),
+            .iq4_xs => try self.mmqPipeFnTile(.iq4_xs, tile, 128),
+            .q4_k => try self.mmqPipeFnTile(.q4_k, tile, q4_bm),
+            .q6_k => try self.mmqPipe6Fn(tile, q6_bm, q6_w8),
             .q1_0 => try self.mmqPipe1Fn(),
             .q8_0 => try self.mmqPipe8Fn(),
             .q2_0_g64, .q2_0_g128 => try self.mmqPipe2Fn(dt),
-            else => try self.mmqPipeFn(),
+            else => unreachable,
         };
         var pw = w_db.ptr();
         var px = self.q8_act.ptr();
@@ -3587,7 +3756,66 @@ pub const Backend = struct {
             @ptrCast(&prows),  @ptrCast(&pcols), @ptrCast(&pn),
             @ptrCast(&pscale), @ptrCast(&pnsig), @ptrCast(&pnseq),
         };
-        self.ctx.launch(f, .{ @intCast(npad / mmq_pipe_tile), @intCast(rows / mmq_pipe_tile), 1 }, .{ 128, 1, 1 }, 0, &params) catch return error.CudaError;
+        const block_threads: u32 = if (dt == .q6_k and q6_w8) 256 else 128;
+        const kquant = dt == .q4_k or dt == .q5_k or dt == .iq4_xs;
+        const split_capable = kquant or dt == .q6_k;
+        const pipe_q4 = dt == .q4_k and (tile == mmq_pipe_tile96 or tile == 16 or tile == 64) and std.c.getenv("TP_MMQ_SYNC") == null;
+        const kq_bm: usize = if (dt == .q4_k) q4_bm else if (dt == .q5_k) q5_bm else 128;
+        const row_tile: usize = if (kquant and kq_bm == 64) 64 else if (kquant) mmq_pipe_rows else if (dt == .q6_k) q6_bm else mmq_pipe_tile;
+        const sh_bytes: u32 = if (pipe_q4) @intCast(kernels.mmqPipeQ4KPipeShared(tile, q4_bm)) else 0;
+        if (split_capable) {
+            const nslab = cols / mmqPipeKstep(dt);
+            const blocks = (npad / tile) * (rows / row_tile);
+            var splits: usize = 1;
+            if (std.c.getenv("TP_MMQ_NO_SPLIT") == null) {
+                if (dt == .q6_k) {
+                    // Spread the blocks evenly over the SMs when the grid is small:
+                    // pick the split count minimizing ceil(blocks*splits/sm_count)/splits.
+                    // Splitting K costs an extra output plane per split, so large grids
+                    // cap the candidate count.
+                    const sms: usize = @intCast(self.ctx.sm_count);
+                    const max_splits = if (blocks * 2 <= sms)
+                        @min(nslab, @max(2, sms / blocks))
+                    else
+                        @min(nslab, 4);
+                    if (rows > 512) {
+                        splits = 1;
+                    } else {
+                        var best_score: f64 = @as(f64, @floatFromInt((blocks + sms - 1) / sms));
+                        var sp: usize = 2;
+                        while (sp <= max_splits) : (sp += 1) {
+                            const bps = (blocks * sp + sms - 1) / sms;
+                            const score = @as(f64, @floatFromInt(bps)) / @as(f64, @floatFromInt(sp));
+                            if (score < best_score - 1e-9) {
+                                best_score = score;
+                                splits = sp;
+                            }
+                        }
+                        if (splits < 2) splits = 1;
+                    }
+                } else if (std.c.getenv("TP_MMQ_SPLIT") != null and blocks < @as(usize, @intCast(self.ctx.sm_count)) * 2) {
+                    const want = @as(usize, @intCast(self.ctx.sm_count)) * 2 / blocks;
+                    splits = @min(want, nslab);
+                    if (splits < 2) splits = 1;
+                }
+            }
+            var py_target = py;
+            if (splits > 1) {
+                try self.ensureDeviceBuffer(&self.mmq_partial, splits * npad * rows * 4);
+                py_target = self.mmq_partial.ptr();
+            }
+            var psplits: u32 = @intCast(splits);
+            var params10 = [_]?*anyopaque{
+                @ptrCast(&pw),     @ptrCast(&px),    @ptrCast(&py_target),
+                @ptrCast(&prows),  @ptrCast(&pcols), @ptrCast(&pn),
+                @ptrCast(&pscale), @ptrCast(&pnsig), @ptrCast(&pnseq),
+                @ptrCast(&psplits),
+            };
+            self.ctx.launch(f, .{ @intCast(npad / tile), @intCast(rows / row_tile), @intCast(splits) }, .{ block_threads, 1, 1 }, sh_bytes, &params10) catch return error.CudaError;
+            if (splits > 1) try self.opMmqSplitSum(y, self.mmq_partial, npad * rows, splits);
+        } else {
+            self.ctx.launch(f, .{ @intCast(npad / tile), @intCast(rows / row_tile), 1 }, .{ block_threads, 1, 1 }, 0, &params) catch return error.CudaError;
+        }
     }
 
     pub fn opMmqQ6Experts(self: *Backend, y: DeviceBuffer, x: DeviceBuffer, first: []const u8, expert_count: usize, groups_d: DeviceBuffer, rows: usize, cols: usize, packed_rows: usize, groups: usize) Error!void {
@@ -4035,7 +4263,8 @@ pub const Backend = struct {
             // because the model this matters for (qwen3.5) has hd=256.
             const group = n_heads / kv_heads;
             const f_split = try self.attnGroupFn(hd, group, kv_fmt);
-            try self.eltLaunch(f_split, q, k, v, scratch, .{ @intCast(kv_len0), @intCast(n_heads), @intCast(kv_heads), @intCast(hd), @intCast(nsplit), @intCast(seq_q) }, .{ scale, 0 }, seq_q * kv_heads * nsplit * 32);
+            const seq_ring: u32 = @as(u32, @intCast(seq_q)) | (@as(u32, @intCast(ring)) << 16);
+            try self.eltLaunch(f_split, q, k, v, scratch, .{ @intCast(kv_len0), @intCast(n_heads), @intCast(kv_heads), @intCast(hd), @intCast(nsplit), seq_ring }, .{ scale, @floatFromInt(window) }, seq_q * kv_heads * nsplit * 32);
         } else if (hd == 256 or hd == 512) {
             // h256 (local, ring) and h512 (gemma4 global, ring=0) share one
             // generated kernel + param layout (u6=ring, u7=bidir), so both take
@@ -4345,8 +4574,9 @@ pub const Backend = struct {
     /// are bit-identical per head, so this predicate is a pure performance choice.
     pub fn attnSplitGroupOk(hd: usize, kv_fmt: KvFmt, window: usize, ring: usize, bidir: bool, seq_q: usize, n_heads: usize, kv_heads: usize) bool {
         _ = kv_fmt; // all three KV formats have a variant now
-        return (hd == 128 or hd == 256) and window == 0 and ring == 0 and !bidir and
-            seq_q > 1 and kv_heads > 0 and n_heads > kv_heads and n_heads % kv_heads == 0 and
+        _ = window;
+        return (hd == 128 or hd == 256) and !bidir and
+            seq_q > 1 and seq_q < (1 << 16) and ring < (1 << 16) and kv_heads > 0 and n_heads > kv_heads and n_heads % kv_heads == 0 and
             n_heads / kv_heads <= 16;
     }
 
@@ -6914,11 +7144,31 @@ pub const Backend = struct {
         // for one subgroup per row; the hand kernel puts a whole block on each row and
         // measures ~1.6x faster there. Everywhere else the shared kernel wins.
         std.debug.assert(x.dt == out.dt);
-        if (x.dt == .f32 and (rows < 64 and hd >= 1024 or !rms_dual)) {
+        if (x.dt == .f32 and (hd >= 1024 or !rms_dual)) {
+            const vec_ok = hd % 4 == 0 and x.ptr() % 16 == 0 and out.ptr() % 16 == 0 and weight.ptr() % 16 == 0;
+            if (vec_ok) {
+                const f = try self.eltFn(elt.qk_rmsnorm_par_vec_ptx, "qk_rmsnorm_par_vec");
+                return self.rowLaunch(f, x, out, weight, null, .{ @intCast(rows), @intCast(hd), 0, 0, 0, 0 }, .{ eps, 0 }, rows);
+            }
             const f = try self.eltFn(elt.qk_rmsnorm_par_ptx, "qk_rmsnorm_par");
             return self.rowLaunch(f, x, out, weight, null, .{ @intCast(rows), @intCast(hd), 0, 0, 0, 0 }, .{ eps, 0 }, rows);
         }
         try self.dualRowsAt("rmsnorm", x.dt, x, out, weight, null, .{ @intCast(rows), @intCast(hd), 0, 0, 0, 0, 0 }, .{ eps, 0 }, rows);
+    }
+
+    /// `out += rmsnorm(x) * weight` in one pass, bit-identical to `qkNorm`
+    /// followed by an elementwise add. `x` and `out` must be distinct f32 buffers.
+    pub fn qkNormAdd(self: *Backend, x: DeviceBuffer, out: DeviceBuffer, weight: DeviceBuffer, rows: usize, hd: usize, eps: f32) Error!void {
+        self.ptic();
+        defer self.ptoc(.elt);
+        std.debug.assert(x.dt == .f32 and out.dt == .f32 and x.ptr() != out.ptr());
+        const vec_ok = hd % 4 == 0 and x.ptr() % 16 == 0 and out.ptr() % 16 == 0 and weight.ptr() % 16 == 0;
+        if (vec_ok) {
+            const f = try self.eltFn(elt.qk_rmsnorm_par_vec_add_ptx, "qk_rmsnorm_par_vec_add");
+            return self.rowLaunch(f, x, out, weight, null, .{ @intCast(rows), @intCast(hd), 0, 0, 0, 0 }, .{ eps, 0 }, rows);
+        }
+        const f = try self.eltFn(elt.qk_rmsnorm_par_add_ptx, "qk_rmsnorm_par_add");
+        return self.rowLaunch(f, x, out, weight, null, .{ @intCast(rows), @intCast(hd), 0, 0, 0, 0 }, .{ eps, 0 }, rows);
     }
 
     pub fn groupRmsNorm(self: *Backend, x: DeviceBuffer, out: DeviceBuffer, weight: DeviceBuffer, rows: usize, dim: usize, groups: usize, eps: f32) Error!void {

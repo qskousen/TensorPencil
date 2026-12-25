@@ -330,6 +330,9 @@ const wnoise = @import("wnoise.zig");
 /// sigma and stream index; only some kernels read them (see
 /// `Backend.dtypeHonorsWeightNoise`), the rest declare them so the ABI stays one shape.
 const mmq_params = "    .param .u64 p_w,\n    .param .u64 p_x,\n    .param .u64 p_y,\n    .param .u32 p_rows,\n    .param .u32 p_cols,\n    .param .u32 p_n,\n    .param .f32 p_scale,\n    .param .f32 p_nsig,\n    .param .u32 p_nseq";
+/// The k-quant pipe kernels add a split-K count: grid.z is the K-slice index
+/// and each block writes its partial into plane `ctaid.z` of `p_y`.
+const mmq_params_split = mmq_params ++ ",\n    .param .u32 p_splits";
 const mmq_expert_params = "    .param .u64 p_w,\n    .param .u64 p_x,\n    .param .u64 p_y,\n    .param .u64 p_groups,\n    .param .u32 p_rows,\n    .param .u32 p_cols,\n    .param .u32 p_n,\n    .param .f32 p_scale,\n    .param .f32 p_nsig,\n    .param .u32 p_nseq";
 
 /// v1, shared-memory register-tiled IMMA GEMM. 128x128 block tile, 4 warps
@@ -5722,7 +5725,7 @@ pub const KQuant = enum {
     fn hasMin(kq: KQuant) bool {
         return kq != .iq4_xs;
     }
-    fn entry(kq: KQuant) [:0]const u8 {
+    pub fn entry(kq: KQuant) [:0]const u8 {
         return switch (kq) {
             .q4_k => "mmq_pipe_q4_k",
             .q5_k => "mmq_pipe_q5_k",
@@ -5735,7 +5738,9 @@ pub const KQuant = enum {
 /// words a `prmt` pair reads. Same table as `elt.gemv_iq4_nl_ptx` loads into shared.
 const iq4nl_words = [4]u32{ 0xBFAD9881, 0xF6EADDCF, 0x26190D01, 0x71594535 };
 
-pub fn buildMmqPipeQ4K(alloc: std.mem.Allocator, kq: KQuant) ![:0]u8 {
+pub fn buildMmqPipeQ4K(alloc: std.mem.Allocator, kq: KQuant, tile_j: usize, bm: usize) ![:0]u8 {
+    std.debug.assert(tile_j >= 16 and tile_j <= 128 and tile_j % 16 == 0);
+    std.debug.assert(bm == 64 or bm == 128);
     const five = kq == .q5_k;
     const iq4 = kq == .iq4_xs;
     // Both non-q4_k formats stage PLAIN s8 rather than raw nibbles: q5_k because a
@@ -5752,16 +5757,25 @@ pub fn buildMmqPipeQ4K(alloc: std.mem.Allocator, kq: KQuant) ![:0]u8 {
     // SLOWER. See the fold site. Kept switchable because "this kernel does not want
     // less arithmetic" is the sort of thing that gets re-litigated.
     const fold_min_rank1 = envSet("TP_MMQ_FOLD_RANK1");
-    const BM = 128;
-    const BN = 128;
-    // 64, not 128. A wider slab means fewer staging round-trips and it compiles with
-    // zero spill, but it MEASURED 24% SLOWER (475 vs 383 ms of GEMM per step): doubling
-    // the shared row stride doubles the fragment loads' bank conflicts, and this kernel
-    // is far more sensitive to those than to either staging latency or spill.
-    const kstep = 64;
+    // 4 warps, 2 row-blocks x 2 col-blocks over a 128-row tile: each warp owns
+    // 64 rows (MT=4) and tile_j/2 cols (NT = 6 or 8). The 96-wide token tile
+    // carries 96 accumulators per thread (down from 128 on the 128 tile) and
+    // avoids padding 167 upstream tokens to 256 (192 instead).
+    const MW = 2;
+    const NW = 2;
+    const BM = bm;
+    const BN = tile_j;
+    // q4_k stages two 64-element groups per slab (128 k), amortizing the global
+    // load latency and halving the barriers; q5_k's qh plane and iq4_xs's nibble
+    // mapping still assume one group (64 k). TP_MMQ_K64 forces the old slab for
+    // an interleaved A/B from one binary.
+    const kstep: usize = if (iq4 or envSet("TP_MMQ_K64")) 64 else 128;
     const KS = kstep / 32; // 32-k substeps == q4_k sub-blocks per slab
-    const MT = 4;
-    const NT = 8;
+    const MT = BM / (MW * 16);
+    const NT = BN / (NW * 8);
+    const ROWW = MT * 16; // rows per warp
+    const COLW = NT * 8; // cols per warp
+    const NTHREADS = MW * NW * 32;
     // A is staged as the RAW q4_k nibbles, two k per byte, and unpacked into the mma
     // fragments at load time. `kstep` is 64 = one q4_k 32-byte group, whose low nibbles
     // are sub-block 2*grp (substep 0) and high nibbles 2*grp+1 (substep 1), so both
@@ -5821,7 +5835,7 @@ pub fn buildMmqPipeQ4K(alloc: std.mem.Allocator, kq: KQuant) ![:0]u8 {
     defer b.deinit();
     var tuning_buf: [64]u8 = undefined;
     if (ctas_per_sm != 0)
-        b.tuning = std.mem.print(&tuning_buf, ".maxntid 128, 1, 1\n.minnctapersm {d}", .{ctas_per_sm}) catch unreachable;
+        b.tuning = std.mem.print(&tuning_buf, ".maxntid {d}, 1, 1\n.minnctapersm {d}", .{ NTHREADS, ctas_per_sm }) catch unreachable;
 
     const acc = try b.regs(.f32, MT * NT * 4);
     const af = try b.regs(.b32, MT * 4);
@@ -5838,6 +5852,7 @@ pub fn buildMmqPipeQ4K(alloc: std.mem.Allocator, kq: KQuant) ![:0]u8 {
     const r_rows = try b.reg(.b32);
     const r_cols = try b.reg(.b32);
     const r_n = try b.reg(.b32);
+    const r_splits = try b.reg(.b32);
     const f_scale = try b.reg(.f32);
     try b.linef("ld.param.u64 {s}, [p_w];", .{rd_w});
     try b.linef("ld.param.u64 {s}, [p_x];", .{rd_x});
@@ -5845,6 +5860,7 @@ pub fn buildMmqPipeQ4K(alloc: std.mem.Allocator, kq: KQuant) ![:0]u8 {
     try b.linef("ld.param.u32 {s}, [p_rows];", .{r_rows});
     try b.linef("ld.param.u32 {s}, [p_cols];", .{r_cols});
     try b.linef("ld.param.u32 {s}, [p_n];", .{r_n});
+    try b.linef("ld.param.u32 {s}, [p_splits];", .{r_splits});
     try b.linef("ld.param.f32 {s}, [p_scale];", .{f_scale});
     const nz = try wnoise.Scratch.init(&b, "p_nsig", "p_nseq");
     try b.linef("cvta.to.global.u64 {s}, {s};", .{ rd_w, rd_w });
@@ -5864,21 +5880,24 @@ pub fn buildMmqPipeQ4K(alloc: std.mem.Allocator, kq: KQuant) ![:0]u8 {
     const r_nsb = try b.reg(.b32);
     const r_rb = try b.reg(.b32);
     const r_bpt = try b.reg(.b32);
+    const r_split = try b.reg(.b32);
+    const r_end = try b.reg(.b32);
     const tm = try b.regs(.b32, 8);
     const rdt = try b.regs(.b64, 4);
 
     try b.linef("mov.u32 {s}, smem;", .{r_smem});
     try b.linef("mov.u32 {s}, %tid.x;", .{r_t});
+    try b.linef("mov.u32 {s}, %ctaid.z;", .{r_split});
     try b.linef("and.b32 {s}, {s}, 31;", .{ r_lane, r_t });
     try b.linef("shr.u32 {s}, {s}, 5;", .{ r_warp, r_t });
-    try b.linef("and.b32 {s}, {s}, 1;", .{ r_wm, r_warp });
-    try b.linef("shr.u32 {s}, {s}, 1;", .{ r_wn, r_warp });
+    try b.linef("and.b32 {s}, {s}, {d};", .{ r_wm, r_warp, MW - 1 });
+    try b.linef("shr.u32 {s}, {s}, {d};", .{ r_wn, r_warp, std.math.log2_int(usize, MW) });
     try b.linef("shr.u32 {s}, {s}, 2;", .{ r_gid, r_lane });
     try b.linef("and.b32 {s}, {s}, 3;", .{ r_tf, r_lane });
     try b.linef("mov.u32 {s}, %ctaid.y;", .{r_row0});
-    try b.linef("shl.b32 {s}, {s}, 7;", .{ r_row0, r_row0 });
+    try b.linef("shl.b32 {s}, {s}, {d};", .{ r_row0, r_row0, std.math.log2_int(usize, BM) });
     try b.linef("mov.u32 {s}, %ctaid.x;", .{r_col0});
-    try b.linef("shl.b32 {s}, {s}, 7;", .{ r_col0, r_col0 });
+    try b.linef("mul.lo.u32 {s}, {s}, {d};", .{ r_col0, r_col0, BN });
     try b.linef("shr.u32 {s}, {s}, 8;", .{ r_nsb, r_cols });
     try b.linef("mul.lo.u32 {s}, {s}, {d};", .{ r_rb, r_nsb, BLK });
     try b.linef("shr.u32 {s}, {s}, 5;", .{ r_bpt, r_cols });
@@ -5893,7 +5912,15 @@ pub fn buildMmqPipeQ4K(alloc: std.mem.Allocator, kq: KQuant) ![:0]u8 {
     try b.linef("mul.wide.u32 {s}, {s}, 1;", .{ rdt[0], tm[1] });
     try b.linef("add.s64 {s}, {s}, {s};", .{ rd_sm, rd_qs, rdt[0] });
 
-    // Staging identities: one thread per A row and per B column (BM=BN=128=nthreads).
+    // Split-K: each z-slice writes to its own [n][rows] plane.
+    try b.linef("mul.lo.u32 {s}, {s}, {s};", .{ tm[0], r_split, r_n });
+    try b.linef("mul.wide.u32 {s}, {s}, {s};", .{ rdt[0], tm[0], r_rows });
+    try b.linef("shl.b64 {s}, {s}, 2;", .{ rdt[0], rdt[0] });
+    try b.linef("add.s64 {s}, {s}, {s};", .{ rd_y, rd_y, rdt[0] });
+
+    // Staging identities: thread t < BM stages A row t; thread t < BN stages
+    // B column t. With BM=128 and BN=96/128, all threads stage A, and the first
+    // BN stage B (32 idle on the 96 tile).
     const rd_wrow = try b.reg(.b64); // W + (row0+tid)*row_bytes
     const rd_bcol = try b.reg(.b64); // qs + (col0+tid)*cols
     const r_gcol = try b.reg(.b32); // col0 + tid (for the activation scale gather)
@@ -5938,7 +5965,7 @@ pub fn buildMmqPipeQ4K(alloc: std.mem.Allocator, kq: KQuant) ![:0]u8 {
         try b.linef("and.b32 {s}, {s}, 1;", .{ r_asl, r_mtx });
         try b.linef("shl.b32 {s}, {s}, 3;", .{ r_asl, r_asl });
         try b.linef("add.u32 {s}, {s}, {s};", .{ r_asl, r_asl, r_l8 });
-        try b.linef("shl.b32 {s}, {s}, 6;", .{ tm[0], r_wm });
+        try b.linef("mul.lo.u32 {s}, {s}, {d};", .{ tm[0], r_wm, ROWW });
         try b.linef("add.u32 {s}, {s}, {s};", .{ r_asl, r_asl, tm[0] });
         try b.linef("mul.lo.u32 {s}, {s}, {d};", .{ r_asl, r_asl, ASTRIDE });
         try b.linef("and.b32 {s}, {s}, 2;", .{ tm[1], r_mtx });
@@ -5946,7 +5973,7 @@ pub fn buildMmqPipeQ4K(alloc: std.mem.Allocator, kq: KQuant) ![:0]u8 {
         try b.linef("add.u32 {s}, {s}, {s};", .{ r_asl, r_asl, tm[1] });
         try b.linef("add.u32 {s}, {s}, {s};", .{ r_asl, r_asl, r_smem });
         // B: row = lane&7, col_byte = (lane&8)<<1.
-        try b.linef("shl.b32 {s}, {s}, 6;", .{ tm[0], r_wn });
+        try b.linef("mul.lo.u32 {s}, {s}, {d};", .{ tm[0], r_wn, COLW });
         try b.linef("add.u32 {s}, {s}, {s};", .{ tm[0], tm[0], r_l8 });
         try b.linef("mul.lo.u32 {s}, {s}, {d};", .{ r_bsl, tm[0], BSTRIDE });
         try b.linef("and.b32 {s}, {s}, 8;", .{ tm[1], r_lane });
@@ -5955,13 +5982,13 @@ pub fn buildMmqPipeQ4K(alloc: std.mem.Allocator, kq: KQuant) ![:0]u8 {
         try b.linef("add.u32 {s}, {s}, {s};", .{ r_bsl, r_bsl, r_smem });
         try b.linef("add.u32 {s}, {s}, {d};", .{ r_bsl, r_bsl, B_OFF });
     } else {
-        try b.linef("shl.b32 {s}, {s}, 6;", .{ tm[0], r_wm });
+        try b.linef("mul.lo.u32 {s}, {s}, {d};", .{ tm[0], r_wm, ROWW });
         try b.linef("add.u32 {s}, {s}, {s};", .{ tm[0], tm[0], r_gid });
         try b.linef("mul.lo.u32 {s}, {s}, {d};", .{ r_asl, tm[0], ASTRIDE });
         try b.linef("shl.b32 {s}, {s}, 2;", .{ tm[1], r_tf });
         try b.linef("add.u32 {s}, {s}, {s};", .{ r_asl, r_asl, tm[1] });
         try b.linef("add.u32 {s}, {s}, {s};", .{ r_asl, r_asl, r_smem });
-        try b.linef("shl.b32 {s}, {s}, 6;", .{ tm[0], r_wn });
+        try b.linef("mul.lo.u32 {s}, {s}, {d};", .{ tm[0], r_wn, COLW });
         try b.linef("add.u32 {s}, {s}, {s};", .{ tm[0], tm[0], r_gid });
         try b.linef("mul.lo.u32 {s}, {s}, {d};", .{ r_bsl, tm[0], BSTRIDE });
         try b.linef("add.u32 {s}, {s}, {s};", .{ r_bsl, r_bsl, tm[1] });
@@ -5969,15 +5996,15 @@ pub fn buildMmqPipeQ4K(alloc: std.mem.Allocator, kq: KQuant) ![:0]u8 {
         try b.linef("add.u32 {s}, {s}, {d};", .{ r_bsl, r_bsl, B_OFF });
     }
 
-    // Scale-read bases: row (wm*64 + mi*16 + gid) and col (wn*64 + nj*8 + tf*2).
+    // Scale-read bases: row (wm*ROWW + mi*16 + gid) and col (wn*COLW + nj*8 + tf*2).
     const r_ascr = try b.reg(.b32);
     const r_bscr = try b.reg(.b32);
-    try b.linef("shl.b32 {s}, {s}, 6;", .{ tm[0], r_wm });
+    try b.linef("mul.lo.u32 {s}, {s}, {d};", .{ tm[0], r_wm, ROWW });
     try b.linef("add.u32 {s}, {s}, {s};", .{ tm[0], tm[0], r_gid });
     try b.linef("mul.lo.u32 {s}, {s}, {d};", .{ r_ascr, tm[0], KS * 8 });
     try b.linef("add.u32 {s}, {s}, {s};", .{ r_ascr, r_ascr, r_smem });
     try b.linef("add.u32 {s}, {s}, {d};", .{ r_ascr, r_ascr, ASC_OFF });
-    try b.linef("shl.b32 {s}, {s}, 6;", .{ tm[0], r_wn });
+    try b.linef("mul.lo.u32 {s}, {s}, {d};", .{ tm[0], r_wn, COLW });
     try b.linef("shl.b32 {s}, {s}, 1;", .{ tm[1], r_tf });
     try b.linef("add.u32 {s}, {s}, {s};", .{ tm[0], tm[0], tm[1] });
     try b.linef("mul.lo.u32 {s}, {s}, {d};", .{ r_bscr, tm[0], KS * 8 });
@@ -5991,13 +6018,22 @@ pub fn buildMmqPipeQ4K(alloc: std.mem.Allocator, kq: KQuant) ![:0]u8 {
     // ---- slab loop --------------------------------------------------------
     const r_i = try b.reg(.b32);
     const r_nslab = try b.reg(.b32);
-    const pr = try b.regs(.pred, 3);
+    const pr = try b.regs(.pred, 4);
     const lp = try b.newLabel("slab");
     const hi_lbl = try b.newLabel("schi");
     const sd_lbl = try b.newLabel("scdone");
+    const l_skip_a = try b.newLabel("skipa");
+    const l_skip_b = try b.newLabel("skipb");
     try b.linef("shr.u32 {s}, {s}, {d};", .{ r_nslab, r_cols, std.math.log2_int(usize, kstep) });
-    try b.linef("mov.u32 {s}, 0;", .{r_i});
+    // Split-K slab range [split*nslab/splits, (split+1)*nslab/splits).
+    try b.linef("mul.lo.u32 {s}, {s}, {s};", .{ tm[0], r_split, r_nslab });
+    try b.linef("div.u32 {s}, {s}, {s};", .{ r_i, tm[0], r_splits });
+    try b.linef("add.u32 {s}, {s}, 1;", .{ tm[1], r_split });
+    try b.linef("mul.lo.u32 {s}, {s}, {s};", .{ tm[1], tm[1], r_nslab });
+    try b.linef("div.u32 {s}, {s}, {s};", .{ r_end, tm[1], r_splits });
     try b.label(lp);
+    try b.linef("setp.ge.u32 {s}, {s}, {d};", .{ pr[3], r_t, BM });
+    try b.linef("@{s} bra {s};", .{ pr[3], l_skip_a });
 
     // -- stage A: copy this thread's row of PACKED q4_k nibbles into shared --
     //
@@ -6018,6 +6054,7 @@ pub fn buildMmqPipeQ4K(alloc: std.mem.Allocator, kq: KQuant) ![:0]u8 {
     // reason `bstg` has one: sharing `qw` is how a load count outgrows its
     // declaration unnoticed.
     const qhw = if (unpacked) try b.regs(.b32, 8) else &[_][]const u8{};
+    const qout = if (five and kstep == 128) try b.regs(.b32, 8) else &[_][]const u8{};
     const r_qhsh = if (five) try b.reg(.b32) else "";
     const r_ust = if (unpacked) try b.reg(.b32) else "";
     const r_ust2 = if (unpacked) try b.reg(.b32) else "";
@@ -6118,24 +6155,49 @@ pub fn buildMmqPipeQ4K(alloc: std.mem.Allocator, kq: KQuant) ![:0]u8 {
             // Unpacked, each byte is read once per substep and the traffic is q4_k's
             // exactly, at the price of ~70 staging ops per row per slab and a tile that
             // holds 64 bytes instead of 32. The inner loop then needs no unpack at all.
-            try b.linef("shl.b32 {s}, {s}, 1;", .{ r_qhsh, tm[1] }); // 2*grp
-            for (qhw) |r| try b.linef("shr.u32 {s}, {s}, {s};", .{ r, r, r_qhsh });
-            // qhw[w] becomes substep 0's bytes and qw[w] substep 1's, so the two v4
-            // groups below are already in place with one temp between them.
-            for (0..8) |w| {
-                try b.linef("and.b32 {s}, {s}, 0x0f0f0f0f;", .{ r_ust, qw[w] });
-                try b.linef("shl.b32 {s}, {s}, 4;", .{ r_ust2, qhw[w] });
-                try b.linef("and.b32 {s}, {s}, 0x10101010;", .{ r_ust2, r_ust2 });
-                try b.linef("or.b32 {s}, {s}, {s};", .{ r_ust, r_ust, r_ust2 });
-                try b.linef("shl.b32 {s}, {s}, 3;", .{ qhw[w], qhw[w] });
-                try b.linef("and.b32 {s}, {s}, 0x10101010;", .{ qhw[w], qhw[w] });
-                try b.linef("shr.u32 {s}, {s}, 4;", .{ qw[w], qw[w] });
-                try b.linef("and.b32 {s}, {s}, 0x0f0f0f0f;", .{ qw[w], qw[w] });
-                try b.linef("or.b32 {s}, {s}, {s};", .{ qw[w], qw[w], qhw[w] }); // substep 1
-                try b.linef("mov.b32 {s}, {s};", .{ qhw[w], r_ust }); // substep 0
+            if (kstep == 128) {
+                // Two 32-byte qs groups per slab: qh bits 4*grp..4*grp+3 in every byte.
+                try b.linef("shl.b32 {s}, {s}, 2;", .{ r_qhsh, tm[1] }); // 4*grp
+                for (qhw) |r| try b.linef("shr.u32 {s}, {s}, {s};", .{ r, r, r_qhsh });
+                // Substep s (0..3): low/high nibble of group s>>1, qh bit s.
+                for (0..4) |sub| {
+                    const src_base: usize = if (sub >= 2) 8 else 0;
+                    const high: bool = (sub & 1) == 1;
+                    for (0..8) |w| {
+                        const src = qw[src_base + w];
+                        const dst = qout[w];
+                        if (high) {
+                            try b.linef("shr.u32 {s}, {s}, 4;", .{ dst, src });
+                            try b.linef("and.b32 {s}, {s}, 0x0f0f0f0f;", .{ dst, dst });
+                        } else {
+                            try b.linef("and.b32 {s}, {s}, 0x0f0f0f0f;", .{ dst, src });
+                        }
+                        try b.linef("shl.b32 {s}, {s}, {d};", .{ r_ust, qhw[w], 4 - sub });
+                        try b.linef("and.b32 {s}, {s}, 0x10101010;", .{ r_ust, r_ust });
+                        try b.linef("or.b32 {s}, {s}, {s};", .{ dst, dst, r_ust });
+                    }
+                    for (0..2) |v| try b.linef("st.shared.v4.u32 [{s}+{d}], {{{s}, {s}, {s}, {s}}};", .{ r_adst, sub * 32 + v * 16, qout[v * 4], qout[v * 4 + 1], qout[v * 4 + 2], qout[v * 4 + 3] });
+                }
+            } else {
+                try b.linef("shl.b32 {s}, {s}, 1;", .{ r_qhsh, tm[1] }); // 2*grp
+                for (qhw) |r| try b.linef("shr.u32 {s}, {s}, {s};", .{ r, r, r_qhsh });
+                // qhw[w] becomes substep 0's bytes and qw[w] substep 1's, so the two v4
+                // groups below are already in place with one temp between them.
+                for (0..8) |w| {
+                    try b.linef("and.b32 {s}, {s}, 0x0f0f0f0f;", .{ r_ust, qw[w] });
+                    try b.linef("shl.b32 {s}, {s}, 4;", .{ r_ust2, qhw[w] });
+                    try b.linef("and.b32 {s}, {s}, 0x10101010;", .{ r_ust2, r_ust2 });
+                    try b.linef("or.b32 {s}, {s}, {s};", .{ r_ust, r_ust, r_ust2 });
+                    try b.linef("shl.b32 {s}, {s}, 3;", .{ qhw[w], qhw[w] });
+                    try b.linef("and.b32 {s}, {s}, 0x10101010;", .{ qhw[w], qhw[w] });
+                    try b.linef("shr.u32 {s}, {s}, 4;", .{ qw[w], qw[w] });
+                    try b.linef("and.b32 {s}, {s}, 0x0f0f0f0f;", .{ qw[w], qw[w] });
+                    try b.linef("or.b32 {s}, {s}, {s};", .{ qw[w], qw[w], qhw[w] }); // substep 1
+                    try b.linef("mov.b32 {s}, {s};", .{ qhw[w], r_ust }); // substep 0
+                }
+                for (0..2) |v| try b.linef("st.shared.v4.u32 [{s}+{d}], {{{s}, {s}, {s}, {s}}};", .{ r_adst, v * 16, qhw[v * 4], qhw[v * 4 + 1], qhw[v * 4 + 2], qhw[v * 4 + 3] });
+                for (0..2) |v| try b.linef("st.shared.v4.u32 [{s}+{d}], {{{s}, {s}, {s}, {s}}};", .{ r_adst, 32 + v * 16, qw[v * 4], qw[v * 4 + 1], qw[v * 4 + 2], qw[v * 4 + 3] });
             }
-            for (0..2) |v| try b.linef("st.shared.v4.u32 [{s}+{d}], {{{s}, {s}, {s}, {s}}};", .{ r_adst, v * 16, qhw[v * 4], qhw[v * 4 + 1], qhw[v * 4 + 2], qhw[v * 4 + 3] });
-            for (0..2) |v| try b.linef("st.shared.v4.u32 [{s}+{d}], {{{s}, {s}, {s}, {s}}};", .{ r_adst, 32 + v * 16, qw[v * 4], qw[v * 4 + 1], qw[v * 4 + 2], qw[v * 4 + 3] });
         } else {
             for (0..APACK / 16) |v| try b.linef("st.shared.v4.u32 [{s}+{d}], {{{s}, {s}, {s}, {s}}};", .{ r_adst, v * 16, qw[v * 4], qw[v * 4 + 1], qw[v * 4 + 2], qw[v * 4 + 3] });
         }
@@ -6231,6 +6293,11 @@ pub fn buildMmqPipeQ4K(alloc: std.mem.Allocator, kq: KQuant) ![:0]u8 {
         for (0..KS / 2) |v| try b.linef("st.shared.v4.f32 [{s}+{d}], {{{s}, {s}, {s}, {s}}};", .{ r_ascd, v * 16, fs[v * 4], fs[v * 4 + 1], fs[v * 4 + 2], fs[v * 4 + 3] });
     }
 
+    try b.label(l_skip_a);
+    // For tile_j=96, threads 96..127 have no B column.
+    try b.linef("setp.ge.u32 {s}, {s}, {d};", .{ pr[2], r_t, BN });
+    try b.linef("@{s} bra {s};", .{ pr[2], l_skip_b });
+
     // -- stage B: activation int8 (already in the right layout) + its scales --
     try b.linef("mul.lo.u32 {s}, {s}, {d};", .{ tm[0], r_i, kstep });
     try b.linef("cvt.u64.u32 {s}, {s};", .{ rdt[0], tm[0] });
@@ -6250,6 +6317,7 @@ pub fn buildMmqPipeQ4K(alloc: std.mem.Allocator, kq: KQuant) ![:0]u8 {
     }
     for (0..KS / 2) |v| try b.linef("st.shared.v4.f32 [{s}+{d}], {{{s}, {s}, {s}, {s}}};", .{ r_bscd, v * 16, fs[v * 4], fs[v * 4 + 1], fs[v * 4 + 2], fs[v * 4 + 3] });
 
+    try b.label(l_skip_b);
     try b.line("bar.sync 0;");
 
     // ---- compute: KS substeps of MT x NT mmas, folding scales each substep --
@@ -6379,16 +6447,16 @@ pub fn buildMmqPipeQ4K(alloc: std.mem.Allocator, kq: KQuant) ![:0]u8 {
     }
     try b.line("bar.sync 0;");
     try b.linef("add.u32 {s}, {s}, 1;", .{ r_i, r_i });
-    try b.linef("setp.lt.u32 {s}, {s}, {s};", .{ pr[1], r_i, r_nslab });
+    try b.linef("setp.lt.u32 {s}, {s}, {s};", .{ pr[1], r_i, r_end });
     try b.linef("@{s} bra {s};", .{ pr[1], lp });
 
     // ---- store: y[col*rows + row] -----------------------------------------
     const r_crow = try b.reg(.b32);
     const r_ccol = try b.reg(.b32);
-    try b.linef("shl.b32 {s}, {s}, 6;", .{ r_crow, r_wm });
+    try b.linef("mul.lo.u32 {s}, {s}, {d};", .{ r_crow, r_wm, ROWW });
     try b.linef("add.u32 {s}, {s}, {s};", .{ r_crow, r_crow, r_row0 });
     try b.linef("add.u32 {s}, {s}, {s};", .{ r_crow, r_crow, r_gid });
-    try b.linef("shl.b32 {s}, {s}, 6;", .{ r_ccol, r_wn });
+    try b.linef("mul.lo.u32 {s}, {s}, {d};", .{ r_ccol, r_wn, COLW });
     try b.linef("add.u32 {s}, {s}, {s};", .{ r_ccol, r_ccol, r_col0 });
     try b.linef("shl.b32 {s}, {s}, 1;", .{ tm[0], r_tf });
     try b.linef("add.u32 {s}, {s}, {s};", .{ r_ccol, r_ccol, tm[0] });
@@ -6415,12 +6483,510 @@ pub fn buildMmqPipeQ4K(alloc: std.mem.Allocator, kq: KQuant) ![:0]u8 {
     defer alloc.free(shared_decl);
     return b.build(
         kq.entry(),
-        mmq_params,
+        mmq_params_split,
         shared_decl,
     );
 }
 
-/// q8_0 MMQ, `buildMmqPipeQ4K`'s sibling at the same 128x128 / 2x2-warp / MT=4 / NT=8
+/// Shared bytes of `buildMmqPipeQ4KPipe` for tile `tile_j` and `bm` rows.
+pub fn mmqPipeQ4KPipeShared(tile_j: usize, bm: usize) usize {
+    const ATILE = bm * 80;
+    const ASC = bm * 4 * 8;
+    const BUF = tile_j * (144 + 32);
+    return ATILE + ASC + 2 * BUF;
+}
+
+/// q4_k MMQ with a software pipeline: kstep 128 (4 x 32-k substeps per slab),
+/// A prefetched into registers and B (tile + scales) copied with cp.async into
+/// the opposite shared buffer, so the global load latency of slab i+1 overlaps
+/// the compute of slab i. Supports split-K along the slab range.
+pub fn buildMmqPipeQ4KPipe(alloc: std.mem.Allocator, tile_j: usize, bm: usize) ![:0]u8 {
+    std.debug.assert(tile_j >= 16 and tile_j <= 128 and tile_j % 16 == 0);
+    std.debug.assert(bm == 64 or bm == 128);
+    const MW = 2;
+    const NW = 2;
+    const BM = bm;
+    const BN = tile_j;
+    const KS = 4;
+    const MT = BM / (MW * 16);
+    const NT = BN / (NW * 8);
+    const ROWW = MT * 16;
+    const COLW = NT * 8; // 48 or 64
+    const BLK = 144;
+    const ASTRIDE = 80;
+    const BSTRIDE = 144;
+    const ATILE = BM * ASTRIDE;
+    const ASC = BM * KS * 2 * 4;
+    const BTILE = BN * BSTRIDE;
+    const BSC_HALF = BN * KS * 8;
+    const BUF = BTILE + BSC_HALF;
+    const ASC_OFF = ATILE;
+    const B_OFF = ATILE + ASC;
+    const BSC_OFF = B_OFF + BTILE;
+    std.debug.assert(B_OFF + 2 * BUF == mmqPipeQ4KPipeShared(tile_j, bm));
+
+    var b = ptx.Builder.init(alloc);
+    defer b.deinit();
+
+    const acc = try b.regs(.f32, MT * NT * 4);
+    const af = try b.regs(.b32, MT * 4);
+    const bf = try b.regs(.b32, NT * 2);
+    const ct = try b.regs(.b32, 4);
+    const zq = try b.regs(.b32, 4);
+    const rsc = try b.regs(.f32, MT * 4);
+    const csc = try b.regs(.f32, 4);
+    const ah = try b.regs(.b32, 4);
+    const aq = try b.regs(.b32, 16);
+    const tm = try b.regs(.b32, 8);
+    const rdt = try b.regs(.b64, 4);
+    const scr = try b.regs(.b32, KS);
+    const mnr = try b.regs(.b32, KS);
+    const h16 = try b.regs(.b16, 2);
+    const fd = try b.reg(.f32);
+    const fdm = try b.reg(.f32);
+    const fs = try b.regs(.f32, 8);
+    const pr = try b.regs(.pred, 8);
+
+    const rd_w = try b.reg(.b64);
+    const rd_x = try b.reg(.b64);
+    const rd_y = try b.reg(.b64);
+    const rd_blk = try b.reg(.b64);
+    const r_rows = try b.reg(.b32);
+    const r_cols = try b.reg(.b32);
+    const r_n = try b.reg(.b32);
+    const r_splits = try b.reg(.b32);
+    const f_scale = try b.reg(.f32);
+    try b.linef("ld.param.u64 {s}, [p_w];", .{rd_w});
+    try b.linef("ld.param.u64 {s}, [p_x];", .{rd_x});
+    try b.linef("ld.param.u64 {s}, [p_y];", .{rd_y});
+    try b.linef("ld.param.u32 {s}, [p_rows];", .{r_rows});
+    try b.linef("ld.param.u32 {s}, [p_cols];", .{r_cols});
+    try b.linef("ld.param.u32 {s}, [p_n];", .{r_n});
+    try b.linef("ld.param.u32 {s}, [p_splits];", .{r_splits});
+    try b.linef("ld.param.f32 {s}, [p_scale];", .{f_scale});
+    const nz = try wnoise.Scratch.init(&b, "p_nsig", "p_nseq");
+    try b.linef("cvta.to.global.u64 {s}, {s};", .{ rd_w, rd_w });
+    try b.linef("cvta.to.global.u64 {s}, {s};", .{ rd_x, rd_x });
+    try b.linef("cvta.to.global.u64 {s}, {s};", .{ rd_y, rd_y });
+
+    const r_t = try b.reg(.b32);
+    const r_lane = try b.reg(.b32);
+    const r_warp = try b.reg(.b32);
+    const r_wm = try b.reg(.b32);
+    const r_wn = try b.reg(.b32);
+    const r_gid = try b.reg(.b32);
+    const r_tf = try b.reg(.b32);
+    const r_row0 = try b.reg(.b32);
+    const r_col0 = try b.reg(.b32);
+    const r_smem = try b.reg(.b32);
+    const r_nsb = try b.reg(.b32);
+    const r_rb = try b.reg(.b32);
+    const r_bpt = try b.reg(.b32);
+    const r_split = try b.reg(.b32);
+    const r_i = try b.reg(.b32);
+    const r_end = try b.reg(.b32);
+    const r_pf = try b.reg(.b32);
+    const r_par = try b.reg(.b32);
+
+    try b.linef("mov.u32 {s}, smem;", .{r_smem});
+    try b.linef("mov.u32 {s}, %tid.x;", .{r_t});
+    try b.linef("mov.u32 {s}, %ctaid.z;", .{r_split});
+    try b.linef("and.b32 {s}, {s}, 31;", .{ r_lane, r_t });
+    try b.linef("shr.u32 {s}, {s}, 5;", .{ r_warp, r_t });
+    try b.linef("and.b32 {s}, {s}, {d};", .{ r_wm, r_warp, MW - 1 });
+    try b.linef("shr.u32 {s}, {s}, {d};", .{ r_wn, r_warp, std.math.log2_int(usize, MW) });
+    try b.linef("shr.u32 {s}, {s}, 2;", .{ r_gid, r_lane });
+    try b.linef("and.b32 {s}, {s}, 3;", .{ r_tf, r_lane });
+    try b.linef("mov.u32 {s}, %ctaid.y;", .{r_row0});
+    try b.linef("shl.b32 {s}, {s}, {d};", .{ r_row0, r_row0, std.math.log2_int(usize, BM) });
+    try b.linef("mov.u32 {s}, %ctaid.x;", .{r_col0});
+    try b.linef("mul.lo.u32 {s}, {s}, {d};", .{ r_col0, r_col0, BN });
+    try b.linef("shr.u32 {s}, {s}, 8;", .{ r_nsb, r_cols });
+    try b.linef("mul.lo.u32 {s}, {s}, {d};", .{ r_rb, r_nsb, BLK });
+    try b.linef("shr.u32 {s}, {s}, 5;", .{ r_bpt, r_cols });
+
+    // Activation layout: d/qs/s legacy regions + interleaved (d,s) pairs at
+    // nblk*40 bytes; split planes on y.
+    const rd_qs = try b.reg(.b64);
+    const rd_sc = try b.reg(.b64);
+    try b.linef("mul.lo.u32 {s}, {s}, {s};", .{ tm[0], r_n, r_bpt });
+    try b.linef("mul.wide.u32 {s}, {s}, 4;", .{ rd_qs, tm[0] });
+    try b.linef("add.s64 {s}, {s}, {s};", .{ rd_qs, rd_x, rd_qs });
+    try b.linef("mul.lo.u32 {s}, {s}, {d};", .{ tm[1], tm[0], 40 });
+    try b.linef("cvt.u64.u32 {s}, {s};", .{ rdt[0], tm[1] });
+    try b.linef("add.s64 {s}, {s}, {s};", .{ rd_sc, rd_x, rdt[0] });
+    try b.linef("mul.lo.u32 {s}, {s}, {s};", .{ tm[0], r_split, r_n });
+    try b.linef("mul.wide.u32 {s}, {s}, {s};", .{ rdt[0], tm[0], r_rows });
+    try b.linef("shl.b64 {s}, {s}, 2;", .{ rdt[0], rdt[0] });
+    try b.linef("add.s64 {s}, {s}, {s};", .{ rd_y, rd_y, rdt[0] });
+
+    const rd_wrow = try b.reg(.b64);
+    const rd_bcol = try b.reg(.b64);
+    const r_gcol = try b.reg(.b32);
+    try b.linef("add.u32 {s}, {s}, {s};", .{ tm[0], r_row0, r_t });
+    try b.linef("mul.wide.u32 {s}, {s}, {s};", .{ rd_wrow, tm[0], r_rb });
+    try b.linef("add.s64 {s}, {s}, {s};", .{ rd_wrow, rd_w, rd_wrow });
+    try b.linef("add.u32 {s}, {s}, {s};", .{ r_gcol, r_col0, r_t });
+    try b.linef("mul.wide.u32 {s}, {s}, {s};", .{ rd_bcol, r_gcol, r_cols });
+    try b.linef("add.s64 {s}, {s}, {s};", .{ rd_bcol, rd_qs, rd_bcol });
+
+    const r_adst = try b.reg(.b32);
+    const r_bdst = try b.reg(.b32);
+    const r_ascd = try b.reg(.b32);
+    const r_bscd = try b.reg(.b32);
+    try b.linef("mul.lo.u32 {s}, {s}, {d};", .{ r_adst, r_t, ASTRIDE });
+    try b.linef("add.u32 {s}, {s}, {s};", .{ r_adst, r_adst, r_smem });
+    try b.linef("mul.lo.u32 {s}, {s}, {d};", .{ r_bdst, r_t, BSTRIDE });
+    try b.linef("add.u32 {s}, {s}, {s};", .{ r_bdst, r_bdst, r_smem });
+    try b.linef("add.u32 {s}, {s}, {d};", .{ r_bdst, r_bdst, B_OFF });
+    try b.linef("mul.lo.u32 {s}, {s}, {d};", .{ r_ascd, r_t, KS * 8 });
+    try b.linef("add.u32 {s}, {s}, {s};", .{ r_ascd, r_ascd, r_smem });
+    try b.linef("add.u32 {s}, {s}, {d};", .{ r_ascd, r_ascd, ASC_OFF });
+    try b.linef("mul.lo.u32 {s}, {s}, {d};", .{ r_bscd, r_t, KS * 8 });
+    try b.linef("add.u32 {s}, {s}, {s};", .{ r_bscd, r_bscd, r_smem });
+    try b.linef("add.u32 {s}, {s}, {d};", .{ r_bscd, r_bscd, BSC_OFF });
+
+    const r_asl = try b.reg(.b32);
+    const r_bsl = try b.reg(.b32);
+    const r_ascr = try b.reg(.b32);
+    const r_bscr = try b.reg(.b32);
+    try b.linef("mul.lo.u32 {s}, {s}, {d};", .{ tm[0], r_wm, ROWW });
+    try b.linef("add.u32 {s}, {s}, {s};", .{ tm[0], tm[0], r_gid });
+    try b.linef("mul.lo.u32 {s}, {s}, {d};", .{ r_asl, tm[0], ASTRIDE });
+    try b.linef("shl.b32 {s}, {s}, 2;", .{ tm[1], r_tf });
+    try b.linef("add.u32 {s}, {s}, {s};", .{ r_asl, r_asl, tm[1] });
+    try b.linef("add.u32 {s}, {s}, {s};", .{ r_asl, r_asl, r_smem });
+    try b.linef("mul.lo.u32 {s}, {s}, {d};", .{ tm[0], r_wn, COLW });
+    try b.linef("add.u32 {s}, {s}, {s};", .{ tm[0], tm[0], r_gid });
+    try b.linef("mul.lo.u32 {s}, {s}, {d};", .{ r_bsl, tm[0], BSTRIDE });
+    try b.linef("add.u32 {s}, {s}, {s};", .{ r_bsl, r_bsl, tm[1] });
+    try b.linef("add.u32 {s}, {s}, {s};", .{ r_bsl, r_bsl, r_smem });
+    try b.linef("add.u32 {s}, {s}, {d};", .{ r_bsl, r_bsl, B_OFF });
+    try b.linef("mul.lo.u32 {s}, {s}, {d};", .{ tm[0], r_wm, ROWW });
+    try b.linef("add.u32 {s}, {s}, {s};", .{ tm[0], tm[0], r_gid });
+    try b.linef("mul.lo.u32 {s}, {s}, {d};", .{ r_ascr, tm[0], KS * 8 });
+    try b.linef("add.u32 {s}, {s}, {s};", .{ r_ascr, r_ascr, r_smem });
+    try b.linef("add.u32 {s}, {s}, {d};", .{ r_ascr, r_ascr, ASC_OFF });
+    try b.linef("mul.lo.u32 {s}, {s}, {d};", .{ tm[0], r_wn, COLW });
+    try b.linef("shl.b32 {s}, {s}, 1;", .{ tm[1], r_tf });
+    try b.linef("add.u32 {s}, {s}, {s};", .{ tm[0], tm[0], tm[1] });
+    try b.linef("mul.lo.u32 {s}, {s}, {d};", .{ r_bscr, tm[0], KS * 8 });
+    try b.linef("add.u32 {s}, {s}, {s};", .{ r_bscr, r_bscr, r_smem });
+    try b.linef("add.u32 {s}, {s}, {d};", .{ r_bscr, r_bscr, BSC_OFF });
+
+    for (acc) |r| try b.linef("mov.f32 {s}, 0f00000000;", .{r});
+    for (zq) |r| try b.linef("mov.u32 {s}, 0;", .{r});
+
+    const A = .{
+        .BM = BM,
+        .BN = BN,
+        .KS = KS,
+        .B_OFF = B_OFF,
+        .BSC_OFF = BSC_OFF,
+        .BUF = BUF,
+        .ASTRIDE = ASTRIDE,
+        .BSTRIDE = BSTRIDE,
+        .MT = MT,
+        .NT = NT,
+        .ah = ah,
+        .aq = aq,
+        .tm = tm,
+        .rdt = rdt,
+        .acc = acc,
+        .af = af,
+        .bf = bf,
+        .ct = ct,
+        .zq = zq,
+        .rsc = rsc,
+        .csc = csc,
+        .scr = scr,
+        .mnr = mnr,
+        .h16 = h16,
+        .fd = fd,
+        .fdm = fdm,
+        .fs = fs,
+        .pr = pr,
+        .rd_w = rd_w,
+        .rd_x = rd_x,
+        .rd_sc = rd_sc,
+        .rd_blk = rd_blk,
+        .rd_wrow = rd_wrow,
+        .rd_bcol = rd_bcol,
+        .r_gcol = r_gcol,
+        .r_adst = r_adst,
+        .r_bdst = r_bdst,
+        .r_ascd = r_ascd,
+        .r_bscd = r_bscd,
+        .r_asl = r_asl,
+        .r_bsl = r_bsl,
+        .r_ascr = r_ascr,
+        .r_bscr = r_bscr,
+        .r_n = r_n,
+        .r_rows = r_rows,
+        .r_cols = r_cols,
+        .r_bpt = r_bpt,
+        .r_i = r_i,
+        .r_pf = r_pf,
+        .r_par = r_par,
+        .r_t = r_t,
+        .r_gid = r_gid,
+        .r_tf = r_tf,
+        .r_wm = r_wm,
+        .r_wn = r_wn,
+        .nz = nz,
+    };
+
+    const Prefetch = struct {
+        fn emit(bb: *ptx.Builder, a: anytype) !void {
+            const l_pfb = try bb.newLabel("pf64b");
+            if (a.BM == 64) {
+                const pa = try bb.reg(.pred);
+                try bb.linef("setp.ge.u32 {s}, {s}, {d};", .{ pa, a.r_t, a.BM });
+                try bb.linef("@{s} bra {s};", .{ pa, l_pfb });
+            }
+            // A: header (16 B) + this slab's 64 nibble bytes into registers.
+            try bb.linef("shr.u32 {s}, {s}, 1;", .{ a.tm[0], a.r_pf });
+            try bb.linef("mul.lo.u32 {s}, {s}, 144;", .{ a.tm[1], a.tm[0] });
+            try bb.linef("cvt.u64.u32 {s}, {s};", .{ a.rdt[0], a.tm[1] });
+            try bb.linef("add.s64 {s}, {s}, {s};", .{ a.rdt[1], a.rd_wrow, a.rdt[0] });
+            try bb.linef("ld.global.v4.u32 {{{s}, {s}, {s}, {s}}}, [{s}];", .{ a.ah[0], a.ah[1], a.ah[2], a.ah[3], a.rdt[1] });
+            try bb.linef("and.b32 {s}, {s}, 1;", .{ a.tm[2], a.r_pf });
+            try bb.linef("shl.b32 {s}, {s}, 6;", .{ a.tm[2], a.tm[2] });
+            try bb.linef("add.u32 {s}, {s}, 16;", .{ a.tm[2], a.tm[2] });
+            try bb.linef("cvt.u64.u32 {s}, {s};", .{ a.rdt[0], a.tm[2] });
+            try bb.linef("add.s64 {s}, {s}, {s};", .{ a.rdt[2], a.rdt[1], a.rdt[0] });
+            for (0..4) |v| try bb.linef("ld.global.v4.u32 {{{s}, {s}, {s}, {s}}}, [{s}+{d}];", .{ a.aq[v * 4], a.aq[v * 4 + 1], a.aq[v * 4 + 2], a.aq[v * 4 + 3], a.rdt[2], v * 16 });
+            if (a.BM == 64) try bb.label(l_pfb);
+            // B: qs + d/s scales for threads with a column.
+            const l_skip = try bb.newLabel("pfskip");
+            try bb.linef("setp.ge.u32 {s}, {s}, {d};", .{ a.pr[2], a.r_t, a.BN });
+            try bb.linef("@{s} bra {s};", .{ a.pr[2], l_skip });
+            try bb.linef("shl.b32 {s}, {s}, 7;", .{ a.tm[0], a.r_pf });
+            try bb.linef("cvt.u64.u32 {s}, {s};", .{ a.rdt[0], a.tm[0] });
+            try bb.linef("add.s64 {s}, {s}, {s};", .{ a.rdt[1], a.rd_bcol, a.rdt[0] });
+            for (0..8) |q4| try bb.linef("cp.async.ca.shared.global [{s}+{d}], [{s}+{d}], 16;", .{ a.r_bdst, q4 * 16, a.rdt[1], q4 * 16 });
+            try bb.linef("mul.lo.u32 {s}, {s}, {d};", .{ a.tm[0], a.r_pf, a.KS });
+            try bb.linef("mad.lo.u32 {s}, {s}, {s}, {s};", .{ a.tm[1], a.r_gcol, a.r_bpt, a.tm[0] });
+            try bb.linef("mul.wide.u32 {s}, {s}, 8;", .{ a.rdt[0], a.tm[1] });
+            try bb.linef("add.s64 {s}, {s}, {s};", .{ a.rdt[1], a.rd_sc, a.rdt[0] });
+            try bb.linef("cp.async.ca.shared.global [{s}], [{s}], 16;", .{ a.r_bscd, a.rdt[1] });
+            try bb.linef("cp.async.ca.shared.global [{s}+16], [{s}+16], 16;", .{ a.r_bscd, a.rdt[1] });
+            try bb.label(l_skip);
+            try bb.line("cp.async.commit_group;");
+        }
+    }.emit;
+
+    const CommitA = struct {
+        fn emit(bb: *ptx.Builder, a: anytype) !void {
+            const l_ca_end = try bb.newLabel("ca64end");
+            if (a.BM == 64) {
+                const pa = try bb.reg(.pred);
+                try bb.linef("setp.ge.u32 {s}, {s}, {d};", .{ pa, a.r_t, a.BM });
+                try bb.linef("@{s} bra {s};", .{ pa, l_ca_end });
+            }
+            for (0..4) |v| try bb.linef("st.shared.v4.u32 [{s}+{d}], {{{s}, {s}, {s}, {s}}};", .{ a.r_adst, v * 16, a.aq[v * 4], a.aq[v * 4 + 1], a.aq[v * 4 + 2], a.aq[v * 4 + 3] });
+            const l_hi = try bb.newLabel("sc6hi");
+            const l_sd = try bb.newLabel("sc6sd");
+            try bb.linef("shr.u32 {s}, {s}, 1;", .{ a.tm[0], a.r_pf });
+            try bb.linef("mul.lo.u32 {s}, {s}, 144;", .{ a.tm[1], a.tm[0] });
+            try bb.linef("cvt.u64.u32 {s}, {s};", .{ a.rdt[0], a.tm[1] });
+            try bb.linef("add.s64 {s}, {s}, {s};", .{ a.rd_blk, a.rd_wrow, a.rdt[0] });
+            try bb.linef("and.b32 {s}, {s}, 1;", .{ a.tm[1], a.r_pf });
+            try bb.linef("mul.lo.u32 {s}, {s}, {d};", .{ a.tm[4], a.tm[1], a.KS });
+            try bb.linef("shl.b32 {s}, {s}, 3;", .{ a.tm[5], a.tm[4] });
+            try bb.linef("setp.ge.u32 {s}, {s}, 4;", .{ a.pr[0], a.tm[4] });
+            try bb.linef("@{s} bra {s};", .{ a.pr[0], l_hi });
+            try bb.linef("mov.u32 {s}, {s};", .{ a.tm[6], a.tm[5] });
+            var jj: usize = 0;
+            while (jj < a.KS) : (jj += 1) {
+                if (jj != 0) try bb.linef("add.u32 {s}, {s}, 8;", .{ a.tm[6], a.tm[6] });
+                try bb.linef("shr.u32 {s}, {s}, {s};", .{ a.scr[jj], a.ah[1], a.tm[6] });
+                try bb.linef("and.b32 {s}, {s}, 63;", .{ a.scr[jj], a.scr[jj] });
+                try bb.linef("shr.u32 {s}, {s}, {s};", .{ a.mnr[jj], a.ah[2], a.tm[6] });
+                try bb.linef("and.b32 {s}, {s}, 63;", .{ a.mnr[jj], a.mnr[jj] });
+            }
+            try bb.linef("bra {s};", .{l_sd});
+            try bb.label(l_hi);
+            try bb.linef("add.u32 {s}, {s}, -32;", .{ a.tm[6], a.tm[5] });
+            jj = 0;
+            while (jj < a.KS) : (jj += 1) {
+                const sc = a.scr[jj];
+                const mn = a.mnr[jj];
+                if (jj != 0) try bb.linef("add.u32 {s}, {s}, 8;", .{ a.tm[6], a.tm[6] });
+                try bb.linef("shr.u32 {s}, {s}, {s};", .{ a.tm[7], a.ah[3], a.tm[6] });
+                try bb.linef("and.b32 {s}, {s}, 15;", .{ sc, a.tm[7] });
+                try bb.linef("shr.u32 {s}, {s}, 4;", .{ mn, a.tm[7] });
+                try bb.linef("and.b32 {s}, {s}, 15;", .{ mn, mn });
+                try bb.linef("shr.u32 {s}, {s}, {s};", .{ a.tm[7], a.ah[1], a.tm[6] });
+                try bb.linef("shr.u32 {s}, {s}, 6;", .{ a.tm[7], a.tm[7] });
+                try bb.linef("and.b32 {s}, {s}, 3;", .{ a.tm[7], a.tm[7] });
+                try bb.linef("shl.b32 {s}, {s}, 4;", .{ a.tm[7], a.tm[7] });
+                try bb.linef("or.b32 {s}, {s}, {s};", .{ sc, sc, a.tm[7] });
+                try bb.linef("shr.u32 {s}, {s}, {s};", .{ a.tm[7], a.ah[2], a.tm[6] });
+                try bb.linef("shr.u32 {s}, {s}, 6;", .{ a.tm[7], a.tm[7] });
+                try bb.linef("and.b32 {s}, {s}, 3;", .{ a.tm[7], a.tm[7] });
+                try bb.linef("shl.b32 {s}, {s}, 4;", .{ a.tm[7], a.tm[7] });
+                try bb.linef("or.b32 {s}, {s}, {s};", .{ mn, mn, a.tm[7] });
+            }
+            try bb.label(l_sd);
+            try bb.linef("mov.b32 {{{s}, {s}}}, {s};", .{ a.h16[0], a.h16[1], a.ah[0] });
+            try bb.linef("cvt.f32.f16 {s}, {s};", .{ a.fd, a.h16[0] });
+            try bb.linef("cvt.f32.f16 {s}, {s};", .{ a.fdm, a.h16[1] });
+            try wnoise.emitJitter(bb, a.nz, a.fd, a.rd_blk, a.rd_w, .d);
+            try wnoise.emitJitter(bb, a.nz, a.fdm, a.rd_blk, a.rd_w, .dmin);
+            jj = 0;
+            while (jj < a.KS) : (jj += 1) {
+                try bb.linef("cvt.rn.f32.u32 {s}, {s};", .{ a.fs[jj * 2], a.scr[jj] });
+                try bb.linef("mul.f32 {s}, {s}, {s};", .{ a.fs[jj * 2], a.fs[jj * 2], a.fd });
+                try bb.linef("cvt.rn.f32.u32 {s}, {s};", .{ a.fs[jj * 2 + 1], a.mnr[jj] });
+                try bb.linef("mul.f32 {s}, {s}, {s};", .{ a.fs[jj * 2 + 1], a.fs[jj * 2 + 1], a.fdm });
+            }
+            try bb.linef("st.shared.v4.f32 [{s}], {{{s}, {s}, {s}, {s}}};", .{ a.r_ascd, a.fs[0], a.fs[1], a.fs[2], a.fs[3] });
+            try bb.linef("st.shared.v4.f32 [{s}+16], {{{s}, {s}, {s}, {s}}};", .{ a.r_ascd, a.fs[4], a.fs[5], a.fs[6], a.fs[7] });
+            if (a.BM == 64) try bb.label(l_ca_end);
+        }
+    }.emit;
+
+    const Compute = struct {
+        fn emit(bb: *ptx.Builder, a: anytype) !void {
+            var ks: usize = 0;
+            while (ks < a.KS) : (ks += 1) {
+                var mi: usize = 0;
+                while (mi < a.MT) : (mi += 1) {
+                    const o = mi * 16 * a.ASTRIDE + (ks / 2) * 32;
+                    try bb.linef("ld.shared.u32 {s}, [{s}+{d}];", .{ a.af[mi * 4 + 0], a.r_asl, o });
+                    try bb.linef("ld.shared.u32 {s}, [{s}+{d}];", .{ a.af[mi * 4 + 1], a.r_asl, o + 8 * a.ASTRIDE });
+                    try bb.linef("ld.shared.u32 {s}, [{s}+{d}];", .{ a.af[mi * 4 + 2], a.r_asl, o + 16 });
+                    try bb.linef("ld.shared.u32 {s}, [{s}+{d}];", .{ a.af[mi * 4 + 3], a.r_asl, o + 8 * a.ASTRIDE + 16 });
+                    for (0..4) |j| {
+                        if (ks % 2 == 1) try bb.linef("shr.u32 {s}, {s}, 4;", .{ a.af[mi * 4 + j], a.af[mi * 4 + j] });
+                        try bb.linef("and.b32 {s}, {s}, 0x0f0f0f0f;", .{ a.af[mi * 4 + j], a.af[mi * 4 + j] });
+                    }
+                    const so = mi * 16 * a.KS * 8 + ks * 8;
+                    try bb.linef("ld.shared.v2.f32 {{{s}, {s}}}, [{s}+{d}];", .{ a.rsc[mi * 4 + 0], a.rsc[mi * 4 + 1], a.r_ascr, so });
+                    try bb.linef("ld.shared.v2.f32 {{{s}, {s}}}, [{s}+{d}];", .{ a.rsc[mi * 4 + 2], a.rsc[mi * 4 + 3], a.r_ascr, so + 8 * a.KS * 8 });
+                }
+                var nj: usize = 0;
+                while (nj < a.NT) : (nj += 1) {
+                    const o = nj * 8 * a.BSTRIDE + ks * 32;
+                    try bb.linef("ld.shared.u32 {s}, [{s}+{d}];", .{ a.bf[nj * 2 + 0], a.r_bsl, o });
+                    try bb.linef("ld.shared.u32 {s}, [{s}+{d}];", .{ a.bf[nj * 2 + 1], a.r_bsl, o + 16 });
+                }
+                nj = 0;
+                while (nj < a.NT) : (nj += 1) {
+                    const co = nj * 8 * a.KS * 8 + ks * 8;
+                    try bb.linef("ld.shared.v2.f32 {{{s}, {s}}}, [{s}+{d}];", .{ a.csc[0], a.csc[1], a.r_bscr, co });
+                    try bb.linef("ld.shared.v2.f32 {{{s}, {s}}}, [{s}+{d}];", .{ a.csc[2], a.csc[3], a.r_bscr, co + a.KS * 8 });
+                    mi = 0;
+                    while (mi < a.MT) : (mi += 1) {
+                        try bb.linef("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {{{s},{s},{s},{s}}}, {{{s},{s},{s},{s}}}, {{{s},{s}}}, {{{s},{s},{s},{s}}};", .{
+                            a.ct[0],          a.ct[1],          a.ct[2],          a.ct[3],
+                            a.af[mi * 4 + 0], a.af[mi * 4 + 1], a.af[mi * 4 + 2], a.af[mi * 4 + 3],
+                            a.bf[nj * 2 + 0], a.bf[nj * 2 + 1], a.zq[0],          a.zq[1],
+                            a.zq[2],          a.zq[3],
+                        });
+                        const acc_a = a.acc[(mi * a.NT + nj) * 4 ..][0..4];
+                        const rows2 = [_]usize{ 0, 0, 2, 2 };
+                        const cols2 = [_]usize{ 0, 2, 0, 2 };
+                        for (0..4) |ci| {
+                            const dsc = a.rsc[mi * 4 + rows2[ci]];
+                            const dm = a.rsc[mi * 4 + rows2[ci] + 1];
+                            const da = a.csc[cols2[ci]];
+                            try bb.linef("cvt.rn.f32.s32 {s}, {s};", .{ a.fs[0], a.ct[ci] });
+                            try bb.linef("mul.f32 {s}, {s}, {s};", .{ a.fs[1], dsc, da });
+                            try bb.linef("fma.rn.f32 {s}, {s}, {s}, {s};", .{ acc_a[ci], a.fs[1], a.fs[0], acc_a[ci] });
+                            try bb.linef("mul.f32 {s}, {s}, {s};", .{ a.fs[1], dm, da });
+                            try bb.linef("mul.f32 {s}, {s}, {s};", .{ a.fs[1], a.fs[1], a.csc[cols2[ci] + 1] });
+                            try bb.linef("sub.f32 {s}, {s}, {s};", .{ acc_a[ci], acc_a[ci], a.fs[1] });
+                        }
+                    }
+                }
+            }
+        }
+    }.emit;
+
+    // Split slab range.
+    const r_nslab = try b.reg(.b32);
+    try b.linef("shr.u32 {s}, {s}, 7;", .{ r_nslab, r_cols });
+    try b.linef("mul.lo.u32 {s}, {s}, {s};", .{ tm[0], r_split, r_nslab });
+    try b.linef("div.u32 {s}, {s}, {s};", .{ r_i, tm[0], r_splits });
+    try b.linef("add.u32 {s}, {s}, 1;", .{ tm[1], r_split });
+    try b.linef("mul.lo.u32 {s}, {s}, {s};", .{ tm[1], tm[1], r_nslab });
+    try b.linef("div.u32 {s}, {s}, {s};", .{ r_end, tm[1], r_splits });
+
+    // Prologue: slab r_i into buffer 0.
+    try b.linef("mov.u32 {s}, {s};", .{ r_pf, r_i });
+    try Prefetch(&b, A);
+    try b.line("cp.async.wait_group 0;");
+    try b.line("bar.sync 0;");
+    try CommitA(&b, A);
+    try b.line("bar.sync 0;");
+    // Staging bases now point at buffer 1 for the next slab.
+    try b.linef("add.u32 {s}, {s}, {d};", .{ r_bdst, r_bdst, BUF });
+    try b.linef("add.u32 {s}, {s}, {d};", .{ r_bscd, r_bscd, BUF });
+    try b.linef("mov.u32 {s}, 0;", .{r_par});
+
+    const lp = try b.newLabel("slabp");
+    try b.label(lp);
+    try b.linef("add.u32 {s}, {s}, 1;", .{ tm[0], r_i });
+    try b.linef("add.u32 {s}, {s}, -1;", .{ tm[1], r_end });
+    try b.linef("min.u32 {s}, {s}, {s};", .{ r_pf, tm[0], tm[1] });
+    try Prefetch(&b, A);
+    try Compute(&b, A);
+    try b.line("bar.sync 0;");
+    try b.line("cp.async.wait_group 0;");
+    try CommitA(&b, A);
+    try b.line("bar.sync 0;");
+    try b.linef("setp.eq.u32 {s}, {s}, 0;", .{ pr[4], r_par });
+    // Compute bases move to the buffer just prefetched; staging bases swap back.
+    const compute_bases = [_][]const u8{ r_bsl, r_bscr };
+    for (compute_bases) |rb| {
+        try b.linef("@{s} add.u32 {s}, {s}, {d};", .{ pr[4], rb, rb, BUF });
+        try b.linef("@!{s} sub.u32 {s}, {s}, {d};", .{ pr[4], rb, rb, BUF });
+    }
+    const staging_bases = [_][]const u8{ r_bdst, r_bscd };
+    for (staging_bases) |rb| {
+        try b.linef("@{s} sub.u32 {s}, {s}, {d};", .{ pr[4], rb, rb, BUF });
+        try b.linef("@!{s} add.u32 {s}, {s}, {d};", .{ pr[4], rb, rb, BUF });
+    }
+    try b.linef("xor.b32 {s}, {s}, 1;", .{ r_par, r_par });
+    try b.linef("add.u32 {s}, {s}, 1;", .{ r_i, r_i });
+    try b.linef("setp.lt.u32 {s}, {s}, {s};", .{ pr[1], r_i, r_end });
+    try b.linef("@{s} bra {s};", .{ pr[1], lp });
+
+    // Store.
+    const r_crow = try b.reg(.b32);
+    const r_ccol = try b.reg(.b32);
+    try b.linef("mul.lo.u32 {s}, {s}, {d};", .{ r_crow, r_wm, ROWW });
+    try b.linef("add.u32 {s}, {s}, {s};", .{ r_crow, r_crow, r_row0 });
+    try b.linef("add.u32 {s}, {s}, {s};", .{ r_crow, r_crow, r_gid });
+    try b.linef("mul.lo.u32 {s}, {s}, {d};", .{ r_ccol, r_wn, COLW });
+    try b.linef("add.u32 {s}, {s}, {s};", .{ r_ccol, r_ccol, r_col0 });
+    try b.linef("shl.b32 {s}, {s}, 1;", .{ tm[0], r_tf });
+    try b.linef("add.u32 {s}, {s}, {s};", .{ r_ccol, r_ccol, tm[0] });
+    var mi2: usize = 0;
+    while (mi2 < MT) : (mi2 += 1) {
+        var nj2: usize = 0;
+        while (nj2 < NT) : (nj2 += 1) {
+            const a = acc[(mi2 * NT + nj2) * 4 ..][0..4];
+            const rowoff = [_]usize{ 0, 0, 8, 8 };
+            const coloff = [_]usize{ 0, 1, 0, 1 };
+            for (0..4) |ci| {
+                try b.linef("add.u32 {s}, {s}, {d};", .{ tm[1], r_crow, mi2 * 16 + rowoff[ci] });
+                try b.linef("add.u32 {s}, {s}, {d};", .{ tm[2], r_ccol, nj2 * 8 + coloff[ci] });
+                try b.linef("mad.lo.u32 {s}, {s}, {s}, {s};", .{ tm[3], tm[2], r_rows, tm[1] });
+                try b.linef("mul.wide.u32 {s}, {s}, 4;", .{ rdt[0], tm[3] });
+                try b.linef("add.s64 {s}, {s}, {s};", .{ rdt[0], rd_y, rdt[0] });
+                try b.linef("mul.f32 {s}, {s}, {s};", .{ fs[0], a[ci], f_scale });
+                try b.linef("st.global.f32 [{s}], {s};", .{ rdt[0], fs[0] });
+            }
+        }
+    }
+
+    const shared_decl = ".extern .shared .align 16 .b8 smem[];";
+    return b.build("mmq_pipe_q4_k_pipe", mmq_params_split, shared_decl);
+}
+
 /// shape. q8_0's stored values ARE the s8 the tensor cores want, so this is the only path
 /// that reaches them without re-quantizing: `opI8GemmBlockQ` costs q8_0 84% more weight
 /// error and `opMatmulQuant` spends the f16 tensor cores, 3.06x the int8 ones.
@@ -6776,23 +7342,39 @@ pub fn buildMmqPipeQ8_0(alloc: std.mem.Allocator) ![:0]u8 {
 ///
 /// Requires cols % 256 == 0 and rows % 128 == 0; `n` padded to 128 by the caller.
 /// Entry `mmq_pipe_q6_k`.
-pub fn buildMmqPipeQ6K(alloc: std.mem.Allocator) ![:0]u8 {
-    return buildMmqPipeQ6KMode(alloc, false);
+pub fn buildMmqPipeQ6K(alloc: std.mem.Allocator, tile_j: usize, bm: usize) ![:0]u8 {
+    std.debug.assert(tile_j == 96 or tile_j == 128);
+    std.debug.assert(bm == 64 or bm == 128);
+    return buildMmqPipeQ6KMode(alloc, false, tile_j, bm, false);
+}
+
+pub fn buildMmqPipeQ6KW8(alloc: std.mem.Allocator, tile_j: usize, bm: usize) ![:0]u8 {
+    std.debug.assert(tile_j == 96 or tile_j == 128);
+    std.debug.assert(bm == 64 or bm == 128);
+    return buildMmqPipeQ6KMode(alloc, false, tile_j, bm, true);
 }
 
 pub fn buildMmqPipeQ6KExperts(alloc: std.mem.Allocator) ![:0]u8 {
-    return buildMmqPipeQ6KMode(alloc, true);
+    return buildMmqPipeQ6KMode(alloc, true, 128, 128, false);
 }
 
-fn buildMmqPipeQ6KMode(alloc: std.mem.Allocator, comptime experts: bool) ![:0]u8 {
-    const BM = 128;
-    const BN = if (experts) 32 else 128;
-    const kstep = 64;
-    const KS = kstep / 16; // 16-k substeps == q6_k sub-blocks per slab
-    const MT = 4;
-    const NT = if (experts) 2 else 8;
-    const ATILE = BM * kstep;
-    const BTILE = BN * kstep;
+fn buildMmqPipeQ6KMode(alloc: std.mem.Allocator, comptime experts: bool, tile_j: usize, bm: usize, comptime w8: bool) ![:0]u8 {
+    const BM = bm;
+    const MW = 2;
+    const NW = if (experts) 2 else if (w8) 4 else 2;
+    const BN = if (experts) 32 else tile_j;
+    const kstep = 128;
+    const KS = kstep / 16; // 8 substeps == q6_k sub-blocks per slab
+    const MT = BM / (MW * 16);
+    const NT = BN / (NW * 8);
+    const COLW = NT * 8;
+    const ROWW = MT * 16;
+    // Row strides padded by 16 bytes: a 128-byte stride lands every row on
+    // the same bank set, which makes the ldmatrix/fragment loads conflict.
+    const ASTRIDE = kstep + 16;
+    const BSTRIDE = kstep + 16;
+    const ATILE = BM * ASTRIDE;
+    const BTILE = BN * BSTRIDE;
     const ASC = BM * KS * 4; // d*sc f32 per row per substep
     const BSC = BN * KS * 4; // da f32 per col per substep
     const B_OFF = ATILE;
@@ -6802,6 +7384,7 @@ fn buildMmqPipeQ6KMode(alloc: std.mem.Allocator, comptime experts: bool) ![:0]u8
 
     var b = ptx.Builder.init(alloc);
     defer b.deinit();
+    if (w8) b.tuning = ".maxntid 256, 1, 1\n.minnctapersm 2";
 
     const acc = try b.regs(.f32, MT * NT * 4);
     const af = try b.regs(.b32, MT * 2);
@@ -6853,15 +7436,15 @@ fn buildMmqPipeQ6KMode(alloc: std.mem.Allocator, comptime experts: bool) ![:0]u8
     try b.linef("mov.u32 {s}, %tid.x;", .{r_t});
     try b.linef("and.b32 {s}, {s}, 31;", .{ r_lane, r_t });
     try b.linef("shr.u32 {s}, {s}, 5;", .{ r_warp, r_t });
-    try b.linef("and.b32 {s}, {s}, 1;", .{ r_wm, r_warp });
-    try b.linef("shr.u32 {s}, {s}, 1;", .{ r_wn, r_warp });
+    try b.linef("and.b32 {s}, {s}, {d};", .{ r_wm, r_warp, MW - 1 });
+    try b.linef("shr.u32 {s}, {s}, {d};", .{ r_wn, r_warp, std.math.log2_int(usize, MW) });
     try b.linef("shr.u32 {s}, {s}, 2;", .{ r_gid, r_lane });
     try b.linef("and.b32 {s}, {s}, 3;", .{ r_tf, r_lane });
     try b.linef("mov.u32 {s}, %ctaid.y;", .{r_row0});
-    try b.linef("shl.b32 {s}, {s}, 7;", .{ r_row0, r_row0 });
+    try b.linef("shl.b32 {s}, {s}, {d};", .{ r_row0, r_row0, std.math.log2_int(usize, BM) });
     if (!experts) {
         try b.linef("mov.u32 {s}, %ctaid.x;", .{r_col0});
-        try b.linef("shl.b32 {s}, {s}, 7;", .{ r_col0, r_col0 });
+        try b.linef("mul.lo.u32 {s}, {s}, {d};", .{ r_col0, r_col0, BN });
     }
     try b.linef("shr.u32 {s}, {s}, 8;", .{ r_nsb, r_cols });
     try b.linef("mul.lo.u32 {s}, {s}, 210;", .{ r_rb, r_nsb });
@@ -6883,10 +7466,18 @@ fn buildMmqPipeQ6KMode(alloc: std.mem.Allocator, comptime experts: bool) ![:0]u8
     try b.linef("mul.wide.u32 {s}, {s}, 4;", .{ rd_qs, tm[0] });
     try b.linef("add.s64 {s}, {s}, {s};", .{ rd_qs, rd_x, rd_qs });
 
+    // Threads 64..127 own A rows 0..63 when BM=64; otherwise thread t owns row t.
+    const r_arow = try b.reg(.b32);
+    if (BM == 64) {
+        try b.linef("and.b32 {s}, {s}, {d};", .{ r_arow, r_t, BM - 1 });
+    } else {
+        try b.linef("mov.u32 {s}, {s};", .{ r_arow, r_t });
+    }
+
     const rd_wrow = try b.reg(.b64);
     const rd_bcol = try b.reg(.b64);
     const r_gcol = try b.reg(.b32);
-    try b.linef("add.u32 {s}, {s}, {s};", .{ tm[0], r_row0, r_t });
+    try b.linef("add.u32 {s}, {s}, {s};", .{ tm[0], r_row0, r_arow });
     try b.linef("mul.wide.u32 {s}, {s}, {s};", .{ rd_wrow, tm[0], r_rb });
     try b.linef("add.s64 {s}, {s}, {s};", .{ rd_wrow, rd_w, rd_wrow });
     try b.linef("add.u32 {s}, {s}, {s};", .{ r_gcol, r_col0, r_t });
@@ -6897,44 +7488,92 @@ fn buildMmqPipeQ6KMode(alloc: std.mem.Allocator, comptime experts: bool) ![:0]u8
     const r_bdst = try b.reg(.b32);
     const r_ascd = try b.reg(.b32);
     const r_bscd = try b.reg(.b32);
-    try b.linef("mul.lo.u32 {s}, {s}, {d};", .{ r_adst, r_t, kstep });
+    try b.linef("mul.lo.u32 {s}, {s}, {d};", .{ r_adst, r_arow, ASTRIDE });
     try b.linef("add.u32 {s}, {s}, {s};", .{ r_adst, r_adst, r_smem });
-    try b.linef("mul.lo.u32 {s}, {s}, {d};", .{ r_bdst, r_t, kstep });
-    try b.linef("add.u32 {s}, {s}, {s};", .{ r_bdst, r_bdst, r_smem });
-    try b.linef("add.u32 {s}, {s}, {d};", .{ r_bdst, r_bdst, B_OFF });
-    try b.linef("mul.lo.u32 {s}, {s}, {d};", .{ r_ascd, r_t, KS * 4 });
-    try b.linef("add.u32 {s}, {s}, {s};", .{ r_ascd, r_ascd, r_smem });
-    try b.linef("add.u32 {s}, {s}, {d};", .{ r_ascd, r_ascd, ASC_OFF });
-    try b.linef("mul.lo.u32 {s}, {s}, {d};", .{ r_bscd, r_t, KS * 4 });
+    if (BM == 64) {
+        // B staging owns the first 64 threads, each loading 8-column-spaced
+        // 16-byte chunks: col0 = t>>3, seg = t&7.
+        try b.linef("shr.u32 {s}, {s}, 3;", .{ tm[0], r_t });
+        try b.linef("mul.lo.u32 {s}, {s}, {d};", .{ r_bdst, tm[0], BSTRIDE });
+        try b.linef("add.u32 {s}, {s}, {s};", .{ r_bdst, r_bdst, r_smem });
+        try b.linef("add.u32 {s}, {s}, {d};", .{ r_bdst, r_bdst, B_OFF });
+        try b.linef("and.b32 {s}, {s}, 7;", .{ tm[1], r_t });
+        try b.linef("shl.b32 {s}, {s}, 4;", .{ tm[1], tm[1] });
+        try b.linef("add.u32 {s}, {s}, {s};", .{ r_bdst, r_bdst, tm[1] });
+    } else {
+        try b.linef("mul.lo.u32 {s}, {s}, {d};", .{ r_bdst, r_t, BSTRIDE });
+        try b.linef("add.u32 {s}, {s}, {s};", .{ r_bdst, r_bdst, r_smem });
+        try b.linef("add.u32 {s}, {s}, {d};", .{ r_bdst, r_bdst, B_OFF });
+    }
+    // Pair layout for A scales: for lane (gid, mi, warp row group) the two
+    // rows gid and gid+8 of a substep sit adjacent, so the compute loop reads
+    // both scales with one v2 load.
+    if (!experts) {
+        try b.linef("shr.u32 {s}, {s}, {d};", .{ tm[0], r_arow, std.math.log2_int(usize, ROWW) }); // wm
+        try b.linef("shr.u32 {s}, {s}, 4;", .{ tm[2], r_arow });
+        try b.linef("and.b32 {s}, {s}, {d};", .{ tm[2], tm[2], MT - 1 }); // mi
+        try b.linef("and.b32 {s}, {s}, 7;", .{ tm[3], r_arow }); // gid
+        try b.linef("shr.u32 {s}, {s}, 3;", .{ tm[4], r_arow });
+        try b.linef("and.b32 {s}, {s}, 1;", .{ tm[4], tm[4] }); // hi
+        try b.linef("mad.lo.u32 {s}, {s}, {d}, {s};", .{ tm[0], tm[0], MT, tm[2] });
+        try b.linef("mad.lo.u32 {s}, {s}, 8, {s};", .{ tm[0], tm[0], tm[3] });
+        try b.linef("mul.lo.u32 {s}, {s}, {d};", .{ r_ascd, tm[0], KS * 8 });
+        try b.linef("add.u32 {s}, {s}, {s};", .{ r_ascd, r_ascd, r_smem });
+        try b.linef("add.u32 {s}, {s}, {d};", .{ r_ascd, r_ascd, ASC_OFF });
+        try b.linef("shl.b32 {s}, {s}, 2;", .{ tm[4], tm[4] });
+        try b.linef("add.u32 {s}, {s}, {s};", .{ r_ascd, r_ascd, tm[4] });
+    } else {
+        try b.linef("mul.lo.u32 {s}, {s}, {d};", .{ r_ascd, r_t, KS * 4 });
+        try b.linef("add.u32 {s}, {s}, {s};", .{ r_ascd, r_ascd, r_smem });
+        try b.linef("add.u32 {s}, {s}, {d};", .{ r_ascd, r_ascd, ASC_OFF });
+    }
+    try b.linef("mul.lo.u32 {s}, {s}, 4;", .{ r_bscd, r_t });
     try b.linef("add.u32 {s}, {s}, {s};", .{ r_bscd, r_bscd, r_smem });
     try b.linef("add.u32 {s}, {s}, {d};", .{ r_bscd, r_bscd, BSC_OFF });
 
+    // ldmatrix lane bases: A (x2) row = wm*ROWW + (lane&15); B (x4) token
+    // column = wn*COLW + lane, and the x2 remainder masks the lane to 15.
+    const r_ld = try b.reg(.b32);
+    const r_bst = try b.reg(.b32);
     const r_asl = try b.reg(.b32);
     const r_bsl = try b.reg(.b32);
-    try b.linef("shl.b32 {s}, {s}, 6;", .{ tm[0], r_wm });
-    try b.linef("add.u32 {s}, {s}, {s};", .{ tm[0], tm[0], r_gid });
-    try b.linef("mul.lo.u32 {s}, {s}, {d};", .{ r_asl, tm[0], kstep });
-    try b.linef("shl.b32 {s}, {s}, 2;", .{ tm[1], r_tf });
-    try b.linef("add.u32 {s}, {s}, {s};", .{ r_asl, r_asl, tm[1] });
+    try b.linef("and.b32 {s}, {s}, 15;", .{ tm[1], r_lane });
+    try b.linef("mul.lo.u32 {s}, {s}, {d};", .{ tm[0], r_wm, ROWW });
+    try b.linef("add.u32 {s}, {s}, {s};", .{ tm[0], tm[0], tm[1] });
+    try b.linef("mul.lo.u32 {s}, {s}, {d};", .{ r_asl, tm[0], ASTRIDE });
     try b.linef("add.u32 {s}, {s}, {s};", .{ r_asl, r_asl, r_smem });
-    try b.linef("shl.b32 {s}, {s}, {d};", .{ tm[0], r_wn, if (experts) 4 else 6 });
-    try b.linef("add.u32 {s}, {s}, {s};", .{ tm[0], tm[0], r_gid });
-    try b.linef("mul.lo.u32 {s}, {s}, {d};", .{ r_bsl, tm[0], kstep });
-    try b.linef("add.u32 {s}, {s}, {s};", .{ r_bsl, r_bsl, tm[1] });
+    try b.linef("mul.lo.u32 {s}, {s}, {d};", .{ tm[0], r_wn, COLW });
+    try b.linef("add.u32 {s}, {s}, {s};", .{ tm[0], tm[0], r_lane });
+    try b.linef("mul.lo.u32 {s}, {s}, {d};", .{ r_bsl, tm[0], BSTRIDE });
     try b.linef("add.u32 {s}, {s}, {s};", .{ r_bsl, r_bsl, r_smem });
     try b.linef("add.u32 {s}, {s}, {d};", .{ r_bsl, r_bsl, B_OFF });
+    const r_bsl2 = if (NT % 4 == 2) try b.reg(.b32) else "";
+    if (NT % 4 == 2) {
+        try b.linef("and.b32 {s}, {s}, 15;", .{ tm[1], r_lane });
+        try b.linef("mul.lo.u32 {s}, {s}, {d};", .{ tm[0], r_wn, COLW });
+        try b.linef("add.u32 {s}, {s}, {s};", .{ tm[0], tm[0], tm[1] });
+        try b.linef("mul.lo.u32 {s}, {s}, {d};", .{ r_bsl2, tm[0], BSTRIDE });
+        try b.linef("add.u32 {s}, {s}, {s};", .{ r_bsl2, r_bsl2, r_smem });
+        try b.linef("add.u32 {s}, {s}, {d};", .{ r_bsl2, r_bsl2, B_OFF });
+    }
 
     const r_ascr = try b.reg(.b32);
     const r_bscr = try b.reg(.b32);
-    try b.linef("shl.b32 {s}, {s}, 6;", .{ tm[0], r_wm });
-    try b.linef("add.u32 {s}, {s}, {s};", .{ tm[0], tm[0], r_gid });
-    try b.linef("mul.lo.u32 {s}, {s}, {d};", .{ r_ascr, tm[0], KS * 4 });
+    if (!experts) {
+        try b.linef("mul.lo.u32 {s}, {s}, {d};", .{ tm[0], r_wm, MT * 8 });
+        try b.linef("add.u32 {s}, {s}, {s};", .{ tm[0], tm[0], r_gid });
+        try b.linef("mul.lo.u32 {s}, {s}, {d};", .{ r_ascr, tm[0], KS * 8 });
+    } else {
+        try b.linef("mul.lo.u32 {s}, {s}, {d};", .{ tm[0], r_wm, ROWW });
+        try b.linef("add.u32 {s}, {s}, {s};", .{ tm[0], tm[0], r_gid });
+        try b.linef("mul.lo.u32 {s}, {s}, {d};", .{ r_ascr, tm[0], KS * 4 });
+    }
     try b.linef("add.u32 {s}, {s}, {s};", .{ r_ascr, r_ascr, r_smem });
     try b.linef("add.u32 {s}, {s}, {d};", .{ r_ascr, r_ascr, ASC_OFF });
-    try b.linef("shl.b32 {s}, {s}, {d};", .{ tm[0], r_wn, if (experts) 4 else 6 });
+    try b.linef("mul.lo.u32 {s}, {s}, {d};", .{ tm[0], r_wn, COLW });
     try b.linef("shl.b32 {s}, {s}, 1;", .{ tm[1], r_tf });
     try b.linef("add.u32 {s}, {s}, {s};", .{ tm[0], tm[0], tm[1] });
-    try b.linef("mul.lo.u32 {s}, {s}, {d};", .{ r_bscr, tm[0], KS * 4 });
+    try b.linef("mul.lo.u32 {s}, {s}, 4;", .{ r_bscr, tm[0] });
     try b.linef("add.u32 {s}, {s}, {s};", .{ r_bscr, r_bscr, r_smem });
     try b.linef("add.u32 {s}, {s}, {d};", .{ r_bscr, r_bscr, BSC_OFF });
 
@@ -6942,34 +7581,58 @@ fn buildMmqPipeQ6KMode(alloc: std.mem.Allocator, comptime experts: bool) ![:0]u8
     for (zq) |r| try b.linef("mov.u32 {s}, 0;", .{r});
 
     const r_i = try b.reg(.b32);
+    const r_end = try b.reg(.b32);
     const r_nslab = try b.reg(.b32);
     const pr = try b.regs(.pred, 2);
     const lp = try b.newLabel("slab6");
     const lp_bdone = try b.newLabel("b6done");
-    try b.linef("shr.u32 {s}, {s}, 6;", .{ r_nslab, r_cols });
-    try b.linef("mov.u32 {s}, 0;", .{r_i});
+    try b.linef("shr.u32 {s}, {s}, 7;", .{ r_nslab, r_cols });
+    if (experts) {
+        try b.linef("mov.u32 {s}, 0;", .{r_i});
+        try b.linef("mov.u32 {s}, {s};", .{ r_end, r_nslab });
+    } else {
+        const r_splits = try b.reg(.b32);
+        const r_split = try b.reg(.b32);
+        try b.linef("ld.param.u32 {s}, [p_splits];", .{r_splits});
+        try b.linef("mov.u32 {s}, %ctaid.z;", .{r_split});
+        try b.linef("mul.lo.u32 {s}, {s}, {s};", .{ tm[0], r_split, r_nslab });
+        try b.linef("div.u32 {s}, {s}, {s};", .{ r_i, tm[0], r_splits });
+        try b.linef("add.u32 {s}, {s}, 1;", .{ tm[1], r_split });
+        try b.linef("mul.lo.u32 {s}, {s}, {s};", .{ tm[1], tm[1], r_nslab });
+        try b.linef("div.u32 {s}, {s}, {s};", .{ r_end, tm[1], r_splits });
+        // Split plane base.
+        try b.linef("mul.lo.u32 {s}, {s}, {s};", .{ tm[0], r_split, r_n });
+        try b.linef("mul.wide.u32 {s}, {s}, {s};", .{ rdt[0], tm[0], r_rows });
+        try b.linef("shl.b64 {s}, {s}, 2;", .{ rdt[0], rdt[0] });
+        try b.linef("add.s64 {s}, {s}, {s};", .{ rd_y, rd_y, rdt[0] });
+    }
     try b.label(lp);
 
     // -- stage A: decode this thread's row of q6_k into shared ---------------
+    if (!experts) {
+        const pa = try b.reg(.pred);
+        if (BM == 64) {
+            try b.linef("setp.lt.u32 {s}, {s}, {d};", .{ pa, r_t, BM });
+        } else {
+            try b.linef("setp.ge.u32 {s}, {s}, {d};", .{ pa, r_t, BM });
+        }
+        try b.linef("@{s} bra A6SKIP;", .{pa});
+    }
     const rs = try b.regs(.b16, 2);
-    const qh = try b.regs(.b32, 8); // qh groups g=0..7, reused by g=8..15
-    const gw = try b.regs(.b32, 4); // one v4 store's worth of decoded bytes
-    const r_par = try b.reg(.b32);
-    const r_sh4 = try b.reg(.b32);
+    const qh = try b.regs(.b32, 8); // 32-byte qh half of the block
+    const gw = try b.regs(.b32, 4); // low-nibble 4-byte groups of one v4
+    const gwh = try b.regs(.b32, 4); // high-nibble groups
     const rd_ql = try b.reg(.b64);
     const rd_qh = try b.reg(.b64);
-    try b.linef("shr.u32 {s}, {s}, 2;", .{ tm[0], r_i }); // sb
-    try b.linef("and.b32 {s}, {s}, 3;", .{ tm[1], r_i }); // i_local
+    try b.linef("shr.u32 {s}, {s}, 1;", .{ tm[0], r_i }); // super-block
+    try b.linef("and.b32 {s}, {s}, 1;", .{ tm[1], r_i }); // half within block
     try b.linef("mul.lo.u32 {s}, {s}, 210;", .{ tm[2], tm[0] });
     try b.linef("cvt.u64.u32 {s}, {s};", .{ rdt[0], tm[2] });
     try b.linef("add.s64 {s}, {s}, {s};", .{ rdt[1], rd_wrow, rdt[0] }); // super-block base
-    try b.linef("shr.u32 {s}, {s}, 1;", .{ tm[3], tm[1] }); // h
-    try b.linef("and.b32 {s}, {s}, 1;", .{ r_par, tm[1] }); // parity
-    try b.linef("shl.b32 {s}, {s}, 2;", .{ r_sh4, r_par }); // 4*parity
-    try b.linef("shl.b32 {s}, {s}, 6;", .{ tm[4], tm[3] }); // h*64
+    try b.linef("shl.b32 {s}, {s}, 6;", .{ tm[4], tm[1] }); // half*64
     try b.linef("cvt.u64.u32 {s}, {s};", .{ rdt[0], tm[4] });
     try b.linef("add.s64 {s}, {s}, {s};", .{ rd_ql, rdt[1], rdt[0] });
-    try b.linef("shl.b32 {s}, {s}, 5;", .{ tm[4], tm[3] }); // h*32
+    try b.linef("shl.b32 {s}, {s}, 5;", .{ tm[4], tm[1] }); // half*32
     try b.linef("add.u32 {s}, {s}, 128;", .{ tm[4], tm[4] });
     try b.linef("cvt.u64.u32 {s}, {s};", .{ rdt[0], tm[4] });
     try b.linef("add.s64 {s}, {s}, {s};", .{ rd_qh, rdt[1], rdt[0] });
@@ -6979,53 +7642,61 @@ fn buildMmqPipeQ6KMode(alloc: std.mem.Allocator, comptime experts: bool) ![:0]u8
     const rd_qla = try b.reg(.b64);
     const rd_qha = try b.reg(.b64);
     const wcar = try b.reg(.b32);
-    const wnew = try b.regs(.b32, 4);
+    const wcur = try b.reg(.b32);
     try b.linef("cvt.u32.u64 {s}, {s};", .{ tm[5], rd_ql });
     try b.linef("and.b32 {s}, {s}, 3;", .{ tm[5], tm[5] });
     try b.linef("shl.b32 {s}, {s}, 3;", .{ r_shb, tm[5] });
     try b.linef("and.b64 {s}, {s}, -4;", .{ rd_qla, rd_ql });
     try b.linef("and.b64 {s}, {s}, -4;", .{ rd_qha, rd_qh });
-    // qh groups (8 u32 = 32 bytes): 9 aligned loads feed 8 funnels.
+    // qh: 8 aligned u32 = 32 bytes (9 loads feed 8 funnels).
     try b.linef("ld.global.u32 {s}, [{s}];", .{ wcar, rd_qha });
     for (0..8) |g| {
-        try b.linef("ld.global.u32 {s}, [{s}+{d}];", .{ wnew[0], rd_qha, g * 4 + 4 });
-        try b.linef("shf.r.clamp.b32 {s}, {s}, {s}, {s};", .{ qh[g], wcar, wnew[0], r_shb });
-        try b.linef("mov.b32 {s}, {s};", .{ wcar, wnew[0] });
+        try b.linef("ld.global.u32 {s}, [{s}+{d}];", .{ wcur, rd_qha, g * 4 + 4 });
+        try b.linef("shf.r.clamp.b32 {s}, {s}, {s}, {s};", .{ qh[g], wcar, wcur, r_shb });
+        try b.linef("mov.b32 {s}, {s};", .{ wcar, wcur });
     }
-    // 16 groups of 4 elements; 4 groups per v4.u32 shared store.
+    // 16 ql words (64 bytes = 128 nibbles): each yields 4 low-nibble values and
+    // 4 high-nibble values. Store low values at 0..63 and high at 64..127 bytes.
     for (0..4) |gg| {
         for (0..4) |k| {
             const g = gg * 4 + k;
             if (g == 0) try b.linef("ld.global.u32 {s}, [{s}];", .{ wcar, rd_qla });
-            try b.linef("ld.global.u32 {s}, [{s}+{d}];", .{ wnew[k], rd_qla, g * 4 + 4 });
-            try b.linef("shf.r.clamp.b32 {s}, {s}, {s}, {s};", .{ gw[k], wcar, wnew[k], r_shb });
-            try b.linef("mov.b32 {s}, {s};", .{ wcar, wnew[k] });
-            // low nibble when parity==0, high when 1 -> one runtime shift
-            try b.linef("shr.u32 {s}, {s}, {s};", .{ gw[k], gw[k], r_sh4 });
+            try b.linef("ld.global.u32 {s}, [{s}+{d}];", .{ wcur, rd_qla, g * 4 + 4 });
+            try b.linef("shf.r.clamp.b32 {s}, {s}, {s}, {s};", .{ gw[k], wcar, wcur, r_shb });
+            try b.linef("mov.b32 {s}, {s};", .{ wcar, wcur });
+            // hi nibble word parked in gwh[k] then split into lo/hi below.
+            try b.linef("shr.u32 {s}, {s}, 4;", .{ gwh[k], gw[k] });
+            try b.linef("and.b32 {s}, {s}, 0x0f0f0f0f;", .{ gwh[k], gwh[k] });
             try b.linef("and.b32 {s}, {s}, 0x0f0f0f0f;", .{ gw[k], gw[k] });
-            // qh bits: shift = 4*parity + 2*(e>>5); e>>5 is 0 for g<8, 1 for g>=8
-            try b.linef("add.u32 {s}, {s}, {d};", .{ tm[5], r_sh4, if (g >= 8) @as(usize, 2) else 0 });
-            try b.linef("shr.u32 {s}, {s}, {s};", .{ tm[6], qh[g & 7], tm[5] });
+            const sh_lo = if (g >= 8) @as(usize, 2) else 0;
+            // low-nibble high bits (parity 0)
+            try b.linef("shr.u32 {s}, {s}, {d};", .{ tm[5], qh[g & 7], sh_lo });
+            try b.linef("and.b32 {s}, {s}, 0x03030303;", .{ tm[5], tm[5] });
+            try b.linef("shl.b32 {s}, {s}, 4;", .{ tm[5], tm[5] });
+            try b.linef("or.b32 {s}, {s}, {s};", .{ gw[k], gw[k], tm[5] });
+            // high-nibble high bits (parity 1)
+            try b.linef("shr.u32 {s}, {s}, {d};", .{ tm[6], qh[g & 7], sh_lo + 4 });
             try b.linef("and.b32 {s}, {s}, 0x03030303;", .{ tm[6], tm[6] });
             try b.linef("shl.b32 {s}, {s}, 4;", .{ tm[6], tm[6] });
-            try b.linef("or.b32 {s}, {s}, {s};", .{ gw[k], gw[k], tm[6] });
-            // byte-wise -32. Each byte is in [0,63] so bit7 is clear; setting it
-            // first stops the borrow crossing into the next byte, and the final
-            // XOR removes it again. (v|0x80)-0x20 never borrows, and
-            // ((b+96)^128) == (b-32) mod 256 for b in [0,63].
+            try b.linef("or.b32 {s}, {s}, {s};", .{ gwh[k], gwh[k], tm[6] });
+            // byte-wise -32, applied to both words.
             try b.linef("or.b32 {s}, {s}, 0x80808080;", .{ gw[k], gw[k] });
             try b.linef("sub.u32 {s}, {s}, 0x20202020;", .{ gw[k], gw[k] });
             try b.linef("xor.b32 {s}, {s}, 0x80808080;", .{ gw[k], gw[k] });
+            try b.linef("or.b32 {s}, {s}, 0x80808080;", .{ gwh[k], gwh[k] });
+            try b.linef("sub.u32 {s}, {s}, 0x20202020;", .{ gwh[k], gwh[k] });
+            try b.linef("xor.b32 {s}, {s}, 0x80808080;", .{ gwh[k], gwh[k] });
         }
         try b.linef("st.shared.v4.u32 [{s}+{d}], {{{s}, {s}, {s}, {s}}};", .{ r_adst, gg * 16, gw[0], gw[1], gw[2], gw[3] });
+        try b.linef("st.shared.v4.u32 [{s}+{d}], {{{s}, {s}, {s}, {s}}};", .{ r_adst, 64 + gg * 16, gwh[0], gwh[1], gwh[2], gwh[3] });
     }
-    // -- stage A scales: d * (signed int8) sc[i_local*4 + s] -----------------
+    // -- stage A scales: d * (signed int8) sc[half*8 + s] for s = 0..7 --------
     const fd6 = try b.reg(.f32);
-    const fsv = try b.regs(.f32, 4);
+    const fsv = try b.regs(.f32, 8);
     try b.linef("ld.global.u16 {s}, [{s}+208];", .{ rs[0], rdt[1] });
     try b.linef("cvt.f32.f16 {s}, {s};", .{ fd6, rs[0] });
     try wnoise.emitJitter(&b, nz, fd6, rdt[1], rd_w, .d);
-    try b.linef("shl.b32 {s}, {s}, 2;", .{ tm[5], tm[1] }); // i_local*4
+    try b.linef("shl.b32 {s}, {s}, 3;", .{ tm[5], tm[1] }); // half*8
     try b.linef("add.u32 {s}, {s}, 192;", .{ tm[5], tm[5] });
     try b.linef("cvt.u64.u32 {s}, {s};", .{ rdt[0], tm[5] });
     try b.linef("add.s64 {s}, {s}, {s};", .{ rdt[2], rdt[1], rdt[0] });
@@ -7035,40 +7706,85 @@ fn buildMmqPipeQ6KMode(alloc: std.mem.Allocator, comptime experts: bool) ![:0]u8
     try b.linef("and.b64 {s}, {s}, -4;", .{ rdt[3], rdt[2] });
     try b.linef("ld.global.u32 {s}, [{s}];", .{ tm[6], rdt[3] });
     try b.linef("ld.global.u32 {s}, [{s}+4];", .{ wcar, rdt[3] });
+    try b.linef("ld.global.u32 {s}, [{s}+8];", .{ wcur, rdt[3] });
     try b.linef("shf.r.clamp.b32 {s}, {s}, {s}, {s};", .{ tm[6], tm[6], wcar, tm[7] });
+    try b.linef("shf.r.clamp.b32 {s}, {s}, {s}, {s};", .{ wcar, wcar, wcur, tm[7] });
     for (0..4) |s| {
-        try b.linef("shl.b32 {s}, {s}, {d};", .{ tm[7], tm[6], 24 - 8 * s });
-        try b.linef("shr.s32 {s}, {s}, 24;", .{ tm[7], tm[7] }); // sign-extend
-        try b.linef("cvt.rn.f32.s32 {s}, {s};", .{ fsv[s], tm[7] });
+        try b.linef("shl.b32 {s}, {s}, {d};", .{ tm[5], tm[6], 24 - 8 * s });
+        try b.linef("shr.s32 {s}, {s}, 24;", .{ tm[5], tm[5] });
+        try b.linef("cvt.rn.f32.s32 {s}, {s};", .{ fsv[s], tm[5] });
         try b.linef("mul.f32 {s}, {s}, {s};", .{ fsv[s], fsv[s], fd6 });
     }
-    try b.linef("st.shared.v4.f32 [{s}], {{{s}, {s}, {s}, {s}}};", .{ r_ascd, fsv[0], fsv[1], fsv[2], fsv[3] });
+    for (0..4) |s| {
+        try b.linef("shl.b32 {s}, {s}, {d};", .{ tm[5], wcar, 24 - 8 * s });
+        try b.linef("shr.s32 {s}, {s}, 24;", .{ tm[5], tm[5] });
+        try b.linef("cvt.rn.f32.s32 {s}, {s};", .{ fsv[4 + s], tm[5] });
+        try b.linef("mul.f32 {s}, {s}, {s};", .{ fsv[4 + s], fsv[4 + s], fd6 });
+    }
+    if (experts) {
+        try b.linef("st.shared.v4.f32 [{s}], {{{s}, {s}, {s}, {s}}};", .{ r_ascd, fsv[0], fsv[1], fsv[2], fsv[3] });
+        try b.linef("st.shared.v4.f32 [{s}+16], {{{s}, {s}, {s}, {s}}};", .{ r_ascd, fsv[4], fsv[5], fsv[6], fsv[7] });
+    } else {
+        for (0..8) |ss| try b.linef("st.shared.f32 [{s}+{d}], {s};", .{ r_ascd, ss * 8, fsv[ss] });
+        try b.label("A6SKIP");
+    }
 
     // -- stage B: activations (16-byte aligned) + their per-32-block scale ----
-    if (experts) {
-        try b.linef("setp.ge.u32 {s}, {s}, 32;", .{ pr[1], r_t });
+    if (BM == 64) {
+        // Threads 0..63 load B: thread t owns segment t&7 of columns t>>3 + 8*i.
+        const lp_bdata = try b.newLabel("bd6");
+        try b.linef("setp.ge.u32 {s}, {s}, {d};", .{ pr[1], r_t, BM });
+        try b.linef("@{s} bra {s};", .{ pr[1], lp_bdata });
+        try b.linef("mov.u32 {s}, {s};", .{ r_bst, r_bdst });
+        // Base for column t>>3, segment t&7, slab r_i.
+        try b.linef("shr.u32 {s}, {s}, 3;", .{ tm[0], r_t });
+        try b.linef("add.u32 {s}, {s}, {s};", .{ tm[0], tm[0], r_col0 });
+        try b.linef("mul.wide.u32 {s}, {s}, {s};", .{ rdt[0], tm[0], r_cols });
+        try b.linef("add.s64 {s}, {s}, {s};", .{ rdt[1], rd_qs, rdt[0] });
+        try b.linef("shl.b32 {s}, {s}, 7;", .{ tm[1], r_i });
+        try b.linef("cvt.u64.u32 {s}, {s};", .{ rdt[0], tm[1] });
+        try b.linef("add.s64 {s}, {s}, {s};", .{ rdt[1], rdt[1], rdt[0] });
+        try b.linef("and.b32 {s}, {s}, 7;", .{ tm[2], r_t });
+        try b.linef("shl.b32 {s}, {s}, 4;", .{ tm[2], tm[2] });
+        try b.linef("cvt.u64.u32 {s}, {s};", .{ rdt[0], tm[2] });
+        try b.linef("add.s64 {s}, {s}, {s};", .{ rdt[1], rdt[1], rdt[0] });
+        try b.linef("mul.wide.u32 {s}, {s}, 8;", .{ rdt[2], r_cols });
+        const chunks = BN / 8;
+        var i: usize = 0;
+        while (i < chunks) : (i += 1) {
+            try b.linef("ld.global.v4.u32 {{{s}, {s}, {s}, {s}}}, [{s}];", .{ qh[0], qh[1], qh[2], qh[3], rdt[1] });
+            try b.linef("st.shared.v4.u32 [{s}], {{{s}, {s}, {s}, {s}}};", .{ r_bst, qh[0], qh[1], qh[2], qh[3] });
+            try b.linef("add.s64 {s}, {s}, {s};", .{ rdt[1], rdt[1], rdt[2] });
+            try b.linef("add.u32 {s}, {s}, {d};", .{ r_bst, r_bst, 8 * BSTRIDE });
+        }
+        try b.label(lp_bdata);
+    } else {
+        try b.linef("setp.ge.u32 {s}, {s}, {d};", .{ pr[1], r_t, BN });
         try b.linef("@{s} bra {s};", .{ pr[1], lp_bdone });
+        try b.linef("shl.b32 {s}, {s}, 7;", .{ tm[0], r_i });
+        try b.linef("cvt.u64.u32 {s}, {s};", .{ rdt[0], tm[0] });
+        try b.linef("add.s64 {s}, {s}, {s};", .{ rdt[1], rd_bcol, rdt[0] });
+        for (0..8) |q| {
+            try b.linef("ld.global.v4.u32 {{{s}, {s}, {s}, {s}}}, [{s}+{d}];", .{ qh[0], qh[1], qh[2], qh[3], rdt[1], q * 16 });
+            try b.linef("st.shared.v4.u32 [{s}+{d}], {{{s}, {s}, {s}, {s}}};", .{ r_bdst, q * 16, qh[0], qh[1], qh[2], qh[3] });
+        }
     }
-    try b.linef("shl.b32 {s}, {s}, 6;", .{ tm[0], r_i });
-    try b.linef("cvt.u64.u32 {s}, {s};", .{ rdt[0], tm[0] });
-    try b.linef("add.s64 {s}, {s}, {s};", .{ rdt[1], rd_bcol, rdt[0] });
-    for (0..4) |q| {
-        try b.linef("ld.global.v4.u32 {{{s}, {s}, {s}, {s}}}, [{s}+{d}];", .{ qh[0], qh[1], qh[2], qh[3], rdt[1], q * 16 });
-        try b.linef("st.shared.v4.u32 [{s}+{d}], {{{s}, {s}, {s}, {s}}};", .{ r_bdst, q * 16, qh[0], qh[1], qh[2], qh[3] });
-    }
-    // Substeps 0,1 fall in activation block i*2 and 2,3 in i*2+1 (q8_1 blocks are
-    // 32 elements, q6_k sub-blocks 16), so each da is used by two substeps.
-    try b.linef("shl.b32 {s}, {s}, 1;", .{ tm[0], r_i });
+    // 4 q8_1 blocks of 32 k per 128-k slab; each da covers two 16-k substeps.
+    try b.linef("setp.ge.u32 {s}, {s}, {d};", .{ pr[1], r_t, BN });
+    try b.linef("@{s} bra {s};", .{ pr[1], lp_bdone });
+    try b.linef("shl.b32 {s}, {s}, 2;", .{ tm[0], r_i });
     try b.linef("mad.lo.u32 {s}, {s}, {s}, {s};", .{ tm[1], r_gcol, r_bpt, tm[0] });
     try b.linef("mul.wide.u32 {s}, {s}, 4;", .{ rdt[0], tm[1] });
     try b.linef("add.s64 {s}, {s}, {s};", .{ rdt[2], rd_x, rdt[0] });
     try b.linef("ld.global.f32 {s}, [{s}];", .{ fsv[0], rdt[2] });
-    try b.linef("ld.global.f32 {s}, [{s}+4];", .{ fsv[2], rdt[2] });
-    try b.linef("mov.f32 {s}, {s};", .{ fsv[1], fsv[0] });
-    try b.linef("mov.f32 {s}, {s};", .{ fsv[3], fsv[2] });
-    try b.linef("st.shared.v4.f32 [{s}], {{{s}, {s}, {s}, {s}}};", .{ r_bscd, fsv[0], fsv[1], fsv[2], fsv[3] });
+    try b.linef("ld.global.f32 {s}, [{s}+4];", .{ fsv[1], rdt[2] });
+    try b.linef("ld.global.f32 {s}, [{s}+8];", .{ fsv[2], rdt[2] });
+    try b.linef("ld.global.f32 {s}, [{s}+12];", .{ fsv[3], rdt[2] });
+    for (0..8) |ss| {
+        try b.linef("st.shared.f32 [{s}+{d}], {s};", .{ r_bscd, ss * BN * 4, fsv[ss / 2] });
+    }
 
-    if (experts) try b.label(lp_bdone);
+    try b.label(lp_bdone);
 
     try b.line("bar.sync 0;");
 
@@ -7077,22 +7793,38 @@ fn buildMmqPipeQ6KMode(alloc: std.mem.Allocator, comptime experts: bool) ![:0]u8
     while (s < KS) : (s += 1) {
         var mi: usize = 0;
         while (mi < MT) : (mi += 1) {
-            const o = mi * 16 * kstep + s * 16;
-            try b.linef("ld.shared.u32 {s}, [{s}+{d}];", .{ af[mi * 2 + 0], r_asl, o });
-            try b.linef("ld.shared.u32 {s}, [{s}+{d}];", .{ af[mi * 2 + 1], r_asl, o + 8 * kstep });
-            const so = mi * 16 * KS * 4 + s * 4;
-            try b.linef("ld.shared.f32 {s}, [{s}+{d}];", .{ rsc[mi * 2 + 0], r_ascr, so });
-            try b.linef("ld.shared.f32 {s}, [{s}+{d}];", .{ rsc[mi * 2 + 1], r_ascr, so + 8 * KS * 4 });
+            const o = mi * 16 * ASTRIDE + s * 16;
+            try b.linef("add.u32 {s}, {s}, {d};", .{ r_ld, r_asl, o });
+            try b.linef("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {{{s}, {s}}}, [{s}];", .{ af[mi * 2 + 0], af[mi * 2 + 1], r_ld });
+            const so = if (experts) mi * 16 * KS * 4 + s * 4 else mi * 8 * KS * 8 + s * 8;
+            if (experts) {
+                try b.linef("ld.shared.f32 {s}, [{s}+{d}];", .{ rsc[mi * 2 + 0], r_ascr, so });
+                try b.linef("ld.shared.f32 {s}, [{s}+{d}];", .{ rsc[mi * 2 + 1], r_ascr, so + 8 * KS * 4 });
+            } else {
+                try b.linef("ld.shared.v2.f32 {{{s}, {s}}}, [{s}+{d}];", .{ rsc[mi * 2 + 0], rsc[mi * 2 + 1], r_ascr, so });
+            }
+        }
+        // B fragments: x4 covers four 8-token blocks (32 tokens), x2 two blocks.
+        const n4 = NT / 4;
+        var nb: usize = 0;
+        while (nb < n4) : (nb += 1) {
+            const o = nb * 32 * BSTRIDE + s * 16;
+            try b.linef("add.u32 {s}, {s}, {d};", .{ r_ld, r_bsl, o });
+            try b.linef("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {{{s}, {s}, {s}, {s}}}, [{s}];", .{
+                bfr[nb * 4 + 0], bfr[nb * 4 + 1], bfr[nb * 4 + 2], bfr[nb * 4 + 3], r_ld,
+            });
+        }
+        if (NT % 4 == 2) {
+            const o = n4 * 32 * BSTRIDE + s * 16;
+            try b.linef("add.u32 {s}, {s}, {d};", .{ r_ld, r_bsl2, o });
+            try b.linef("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {{{s}, {s}}}, [{s}];", .{
+                bfr[n4 * 4 + 0], bfr[n4 * 4 + 1], r_ld,
+            });
         }
         var nj: usize = 0;
         while (nj < NT) : (nj += 1) {
-            try b.linef("ld.shared.u32 {s}, [{s}+{d}];", .{ bfr[nj], r_bsl, nj * 8 * kstep + s * 16 });
-        }
-        nj = 0;
-        while (nj < NT) : (nj += 1) {
-            const co = nj * 8 * KS * 4 + s * 4;
-            try b.linef("ld.shared.f32 {s}, [{s}+{d}];", .{ csc[0], r_bscr, co });
-            try b.linef("ld.shared.f32 {s}, [{s}+{d}];", .{ csc[1], r_bscr, co + KS * 4 });
+            const co = s * BN * 4 + nj * 8 * 4;
+            try b.linef("ld.shared.v2.f32 {{{s}, {s}}}, [{s}+{d}];", .{ csc[0], csc[1], r_bscr, co });
             mi = 0;
             while (mi < MT) : (mi += 1) {
                 try b.linef("mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 {{{s},{s},{s},{s}}}, {{{s},{s}}}, {{{s}}}, {{{s},{s},{s},{s}}};", .{
@@ -7113,16 +7845,16 @@ fn buildMmqPipeQ6KMode(alloc: std.mem.Allocator, comptime experts: bool) ![:0]u8
     }
     try b.line("bar.sync 0;");
     try b.linef("add.u32 {s}, {s}, 1;", .{ r_i, r_i });
-    try b.linef("setp.lt.u32 {s}, {s}, {s};", .{ pr[0], r_i, r_nslab });
+    try b.linef("setp.lt.u32 {s}, {s}, {s};", .{ pr[0], r_i, r_end });
     try b.linef("@{s} bra {s};", .{ pr[0], lp });
 
     // ---- store -------------------------------------------------------------
     const r_crow = try b.reg(.b32);
     const r_ccol = try b.reg(.b32);
-    try b.linef("shl.b32 {s}, {s}, 6;", .{ r_crow, r_wm });
+    try b.linef("mul.lo.u32 {s}, {s}, {d};", .{ r_crow, r_wm, ROWW });
     try b.linef("add.u32 {s}, {s}, {s};", .{ r_crow, r_crow, r_row0 });
     try b.linef("add.u32 {s}, {s}, {s};", .{ r_crow, r_crow, r_gid });
-    try b.linef("shl.b32 {s}, {s}, {d};", .{ r_ccol, r_wn, if (experts) 4 else 6 });
+    try b.linef("mul.lo.u32 {s}, {s}, {d};", .{ r_ccol, r_wn, COLW });
     try b.linef("add.u32 {s}, {s}, {s};", .{ r_ccol, r_ccol, r_col0 });
     try b.linef("shl.b32 {s}, {s}, 1;", .{ tm[0], r_tf });
     try b.linef("add.u32 {s}, {s}, {s};", .{ r_ccol, r_ccol, tm[0] });
@@ -7149,7 +7881,7 @@ fn buildMmqPipeQ6KMode(alloc: std.mem.Allocator, comptime experts: bool) ![:0]u8
     defer alloc.free(shared_decl);
     return b.build(
         if (experts) "mmq_pipe_q6_k_experts" else "mmq_pipe_q6_k",
-        if (experts) mmq_expert_params else mmq_params,
+        if (experts) mmq_expert_params else mmq_params_split,
         shared_decl,
     );
 }
@@ -7258,12 +7990,13 @@ pub fn buildAttnSplitGroup(alloc: std.mem.Allocator, hd: usize, group: usize, kv
     const v4 = try b.regs(.f32, dims);
     const ft = try b.regs(.f32, 6); // dot, shfl temp, m2, corr, p, scratch
     const f_scale = try b.reg(.f32);
+    const f_win = try b.reg(.f32);
     // f16 widening / q8_0 dequant temporaries (unused for f32 KV).
     const kt = try b.regs(.b32, 4);
     const hs = if (kvf == .f32) &[_][]const u8{} else try b.regs(.b16, 2);
     const f_kd = try b.reg(.f32); // q8_0 block scale
 
-    const r = try b.regs(.b32, 20);
+    const r = try b.regs(.b32, 23);
     const rd = try b.regs(.b64, 12);
     const pr = try b.regs(.pred, 4);
 
@@ -7276,6 +8009,8 @@ pub fn buildAttnSplitGroup(alloc: std.mem.Allocator, hd: usize, group: usize, kv
     try b.linef("ld.param.u32 {s}, [p_kvheads];", .{r[8]});
     try b.linef("ld.param.u32 {s}, [p_nsplit];", .{r[9]});
     try b.linef("ld.param.u32 {s}, [p_seqq];", .{r[10]});
+    try b.linef("shr.u32 {s}, {s}, 16;", .{ r[20], r[10] }); // ring
+    try b.linef("and.b32 {s}, {s}, 0xffff;", .{ r[10], r[10] }); // seq_q
     try b.linef("ld.param.f32 {s}, [p_scale];", .{f_scale});
     try b.linef("mul.lo.s32 {s}, {s}, {s};", .{ r[11], r[8], r[9] }); // warps per query
     try b.linef("mul.lo.s32 {s}, {s}, {s};", .{ r[12], r[11], r[10] });
@@ -7290,9 +8025,19 @@ pub fn buildAttnSplitGroup(alloc: std.mem.Allocator, hd: usize, group: usize, kv
     try b.linef("div.u32 {s}, {s}, {s};", .{ r[15], r[14], r[9] }); // kv head
     try b.linef("rem.u32 {s}, {s}, {s};", .{ r[16], r[14], r[9] }); // split
     try b.linef("add.u32 {s}, {s}, {s};", .{ r[6], r[6], r[13] }); // causal kv_len = kv_len0 + t
-    // Split the causal range evenly: chunk = ceil(kv_len / nsplit).
-    try b.linef("add.u32 {s}, {s}, {s}; add.u32 {s}, {s}, -1; div.u32 {s}, {s}, {s};", .{ r[17], r[6], r[9], r[17], r[17], r[17], r[17], r[9] });
-    try b.linef("mul.lo.s32 {s}, {s}, {s};", .{ r[18], r[16], r[17] }); // kv0
+    // Sliding window (p_window, 0 = full causal): kv_start = max(0, kv_len - window).
+    try b.linef("ld.param.f32 {s}, [p_window];", .{f_win});
+    try b.linef("cvt.rzi.u32.f32 {s}, {s};", .{ r[10], f_win });
+    try b.linef("mov.u32 {s}, 0;", .{r[12]});
+    const win_nowin = try b.newLabel("wnw");
+    try b.linef("setp.eq.u32 {s}, {s}, 0; @{s} bra {s};", .{ pr[0], r[10], pr[0], win_nowin });
+    try b.linef("setp.le.u32 {s}, {s}, {s}; @{s} bra {s};", .{ pr[0], r[6], r[10], pr[0], win_nowin });
+    try b.linef("sub.u32 {s}, {s}, {s};", .{ r[12], r[6], r[10] });
+    try b.label(win_nowin);
+    // span = kv_len - kv_start; chunk = ceil(span / nsplit); kv0 = kv_start + split*chunk.
+    try b.linef("sub.u32 {s}, {s}, {s};", .{ r[17], r[6], r[12] });
+    try b.linef("add.u32 {s}, {s}, {s}; add.u32 {s}, {s}, -1; div.u32 {s}, {s}, {s};", .{ r[17], r[17], r[9], r[17], r[17], r[17], r[17], r[9] });
+    try b.linef("mad.lo.s32 {s}, {s}, {s}, {s};", .{ r[18], r[16], r[17], r[12] }); // kv0 = kv_start + split*chunk
     try b.linef("add.u32 {s}, {s}, {s}; min.u32 {s}, {s}, {s};", .{ r[19], r[18], r[17], r[19], r[19], r[6] }); // kv1
     try b.linef("shl.b32 {s}, {s}, {d};", .{ r[1], r[5], dshl }); // lane*dims (dim offset)
     if (kvf == .q8_0) {
@@ -7315,11 +8060,18 @@ pub fn buildAttnSplitGroup(alloc: std.mem.Allocator, hd: usize, group: usize, kv
 
     const lp = try b.newLabel("j");
     const done = try b.newLabel("jd");
+    const rinit = try b.newLabel("ri");
+    const rnext = try b.newLabel("rn");
+    // Ring-buffer row index: row = j % ring when ring != 0.
+    try b.linef("mov.u32 {s}, {s};", .{ r[21], r[18] });
+    try b.linef("setp.eq.u32 {s}, {s}, 0; @{s} bra {s};", .{ pr[0], r[20], pr[0], rinit });
+    try b.linef("rem.u32 {s}, {s}, {s};", .{ r[21], r[18], r[20] });
+    try b.label(rinit);
     try b.label(lp);
     try b.linef("setp.ge.u32 {s}, {s}, {s}; @{s} bra {s};", .{ pr[1], r[18], r[19], pr[1], done });
     // The shared fragment: k and v at ((j*kv_heads + kvh)*hd + lane*4), read ONCE
     // for the whole group, this is the entire point of the kernel.
-    try b.linef("mad.lo.s32 {s}, {s}, {s}, {s}; mul.lo.s32 {s}, {s}, {d}; add.u32 {s}, {s}, {s};", .{ r[2], r[18], r[8], r[15], r[2], r[2], hd, r[2], r[2], r[1] });
+    try b.linef("mad.lo.s32 {s}, {s}, {s}, {s}; mul.lo.s32 {s}, {s}, {d}; add.u32 {s}, {s}, {s};", .{ r[2], r[21], r[8], r[15], r[2], r[2], hd, r[2], r[2], r[1] });
     // Byte offset of the lane's fragment, per KV format. q8_0 addresses the row's
     // 34-byte block; f16/f32 are a plain element stride.
     switch (kvf) {
@@ -7346,7 +8098,13 @@ pub fn buildAttnSplitGroup(alloc: std.mem.Allocator, hd: usize, group: usize, kv
         try b.linef("mov.f32 {s}, {s};", .{ fm[g], ft[2] });
         for (0..dims) |i| try b.linef("mul.f32 {s}, {s}, {s}; fma.rn.f32 {s}, {s}, {s}, {s};", .{ ac[g * dims + i], ac[g * dims + i], ft[3], ac[g * dims + i], ft[4], v4[i], ac[g * dims + i] });
     }
-    try b.linef("add.u32 {s}, {s}, 1; bra {s};", .{ r[18], r[18], lp });
+    try b.linef("add.u32 {s}, {s}, 1;", .{ r[18], r[18] });
+    try b.linef("add.u32 {s}, {s}, 1;", .{ r[21], r[21] });
+    try b.linef("setp.eq.u32 {s}, {s}, 0; @{s} bra {s};", .{ pr[0], r[20], pr[0], rnext });
+    try b.linef("setp.lt.u32 {s}, {s}, {s}; @{s} bra {s};", .{ pr[0], r[21], r[20], pr[0], rnext });
+    try b.linef("mov.u32 {s}, 0;", .{r[21]});
+    try b.label(rnext);
+    try b.linef("bra {s};", .{lp});
     try b.label(done);
 
     // Scratch row ((t*heads + h)*nsplit + split)*(hd+4), attn_split's own layout.
@@ -7373,7 +8131,7 @@ pub fn buildAttnSplitGroup(alloc: std.mem.Allocator, hd: usize, group: usize, kv
             .f16 => "attn_split_g_f16",
             .q8_0 => "attn_split_g_q8",
         },
-        "    .param .u64 p_q,\n    .param .u64 p_k,\n    .param .u64 p_v,\n    .param .u64 p_sc,\n    .param .u32 p_kvlen0,\n    .param .u32 p_heads,\n    .param .u32 p_kvheads,\n    .param .u32 p_hd,\n    .param .u32 p_nsplit,\n    .param .u32 p_seqq,\n    .param .f32 p_scale",
+        "    .param .u64 p_q,\n    .param .u64 p_k,\n    .param .u64 p_v,\n    .param .u64 p_sc,\n    .param .u32 p_kvlen0,\n    .param .u32 p_heads,\n    .param .u32 p_kvheads,\n    .param .u32 p_hd,\n    .param .u32 p_nsplit,\n    .param .u32 p_seqq,\n    .param .f32 p_scale,\n    .param .f32 p_window",
         "",
     );
 }

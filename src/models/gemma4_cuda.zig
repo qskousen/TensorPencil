@@ -155,6 +155,8 @@ pub const CudaLM = struct {
     lm: *const gemma4.Model,
     /// What `lin_cuda.plan` decided for this checkpoint, passed to every linear.
     lin_plan: lin_cuda.Plan,
+    /// Activation prep shared between projectQKV and projectAttnGate (same input).
+    qkv_group: ?lin_cuda.Group = null,
     be: *Backend,
     gpa: std.mem.Allocator,
     cfg: gemma4.Config,
@@ -1352,7 +1354,11 @@ pub const CudaLM = struct {
         const cfg = self.cfg;
         const b = &self.bufs;
         const kv_dim = cfg.kvDim(l);
-        const g = try lin_cuda.prep(self.be, self.lin_plan, b.normed, seq, cfg.hidden, &.{ layer.q, layer.k, layer.v orelse layer.k });
+        const group = if (layer.attn_gate) |gw|
+            &.{ layer.q, layer.k, layer.v orelse layer.k, gw }
+        else
+            &.{ layer.q, layer.k, layer.v orelse layer.k };
+        const g = try lin_cuda.prep(self.be, self.lin_plan, b.normed, seq, cfg.hidden, group);
         try lin_cuda.gemm(self.be, self.lin_plan, g, b.q, layer.q, null);
         try lin_cuda.gemm(self.be, self.lin_plan, g, b.k, layer.k, null);
         // V: its own projection, or (global layers) the RAW K projection copied
@@ -1362,6 +1368,7 @@ pub const CudaLM = struct {
         } else {
             try self.be.tensorCopy(b.v, 0, b.k, 0, seq * kv_dim * 4);
         }
+        if (layer.attn_gate != null) self.qkv_group = g;
     }
     pub fn normQK(self: *CudaLM, l: usize, layer: anytype, seq: usize) !void {
         const cfg = self.cfg;
@@ -1457,6 +1464,11 @@ pub const CudaLM = struct {
         const cfg = self.cfg;
         try self.be.qkNorm(self.bufs.t, self.bufs.t, try nbuf(self.be, layer.post_attn_norm), seq, cfg.hidden, cfg.post_norm_eps);
     }
+    /// Fused post-attention norm + residual add into `x`.
+    pub fn postAttnNormFuse(self: *CudaLM, layer: anytype, seq: usize) !void {
+        const cfg = self.cfg;
+        try self.be.qkNormAdd(self.bufs.t, self.bufs.x, try nbuf(self.be, layer.post_attn_norm), seq, cfg.hidden, cfg.post_norm_eps);
+    }
     pub fn addResidual(self: *CudaLM, seq: usize) !void {
         try self.be.opAdd(self.bufs.x, self.bufs.t, seq * self.cfg.hidden);
     }
@@ -1484,12 +1496,22 @@ pub const CudaLM = struct {
         const cfg = self.cfg;
         try self.be.qkNorm(self.bufs.t, self.bufs.t, try nbuf(self.be, layer.post_ffn_norm), seq, cfg.hidden, cfg.post_norm_eps);
     }
+    /// Fused post-FFN norm + residual add into `x`.
+    pub fn postFfnNormFuse(self: *CudaLM, layer: anytype, seq: usize) !void {
+        const cfg = self.cfg;
+        try self.be.qkNormAdd(self.bufs.t, self.bufs.x, try nbuf(self.be, layer.post_ffn_norm), seq, cfg.hidden, cfg.post_norm_eps);
+    }
     pub fn outScale(self: *CudaLM, layer: anytype, seq: usize) !void {
         if (layer.out_scale != 1.0) try self.be.opScale(self.bufs.x, layer.out_scale, seq * self.cfg.hidden);
     }
     pub fn projectAttnGate(self: *CudaLM, l: usize, layer: anytype, seq: usize) !void {
         _ = l;
-        try lin_cuda.linear(self.be, self.lin_plan, self.bufs.gate, self.bufs.normed, seq, layer.attn_gate.?, null);
+        if (self.qkv_group) |g| {
+            self.qkv_group = null;
+            try lin_cuda.gemm(self.be, self.lin_plan, g, self.bufs.gate, layer.attn_gate.?, null);
+        } else {
+            try lin_cuda.linear(self.be, self.lin_plan, self.bufs.gate, self.bufs.normed, seq, layer.attn_gate.?, null);
+        }
     }
     pub fn gateAttn(self: *CudaLM, l: usize, seq: usize) !void {
         try self.be.sigmoidMul(self.bufs.attn, self.bufs.gate, seq * self.cfg.qDim(l));

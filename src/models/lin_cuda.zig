@@ -221,10 +221,12 @@ pub fn prep(be: *Backend, p: Plan, x: Buf, m: usize, cols: usize, group: []const
     var want: Prep = .none;
     var bq = false;
     var widen = false;
+    var mmq_allow96 = true;
     var smooth: ?[]const f32 = null;
     for (group) |w| {
         const r = routeOn(be, p, w, m) orelse return error.UnsupportedDType;
         std.debug.assert(w.cols == cols);
+        if (r == .blockq_mmq and !Backend.mmqPipeTile96Supported(w.dtype)) mmq_allow96 = false;
         if (r == .svdq) {
             // One smoothed activation serves the group: views of one fused tensor share
             // their vector, and two different ones would need two preps.
@@ -296,8 +298,9 @@ pub fn prep(be: *Backend, p: Plan, x: Buf, m: usize, cols: usize, group: []const
             g.serial = serial_q8;
         },
         .mmq => {
-            try be.opMatmulQuantMmqPipePrep(xf, m, cols);
-            g.layout_rows = std.mem.alignForward(usize, m, Backend.mmq_pipe_tile);
+            const npad = Backend.mmqPipeNpad(m, mmq_allow96);
+            try be.opMatmulQuantMmqPipePrepPad(xf, m, cols, npad);
+            g.layout_rows = npad;
             serial_q8 +%= 1;
             g.serial = serial_q8;
         },
@@ -719,7 +722,8 @@ pub fn exec(be: *Backend, r: dual_lin.Route, o: Opts, y: Buf, x: Buf, m: usize, 
         // The packed s8 straight to the int8 tensor cores, scale folded per 32-k substep,
         // against the q8_1 activation the prep staged.
         .blockq_mmq => {
-            try be.opMatmulQuantMmqPipePrepped(w.dtype, y, m, w.bytes, w.rows, w.cols);
+            const layout = o.layout_rows orelse std.mem.alignForward(usize, m, Backend.mmq_pipe_tile);
+            try be.opMatmulQuantMmqPipePreppedAt(w.dtype, y, m, layout, w.bytes, w.rows, w.cols);
             folded = bias == null;
         },
         .gemv_q => {
@@ -1273,8 +1277,8 @@ test "block quants route by row count: dp4a decode, grouped small batches, MMQ o
     try std.testing.expectEqual(@as(?Route, .gemv_q8n), llmRoute(q4, 8));
     try std.testing.expectEqual(@as(?Route, .gemv_q8n), llmRoute(q6, grouped_max));
     try std.testing.expectEqual(@as(?Route, .blockq_mmq), llmRoute(q4, grouped_max + 1));
-    // q6_k's MMQ kernel exists but loses to dequant+f16 on real shapes.
-    try std.testing.expectEqual(@as(?Route, .blockq_f16), llmRoute(q6, 256));
+    // q6_k's inline MMQ (padded shared, padded 64-row tiles) beats dequant+f16.
+    try std.testing.expectEqual(@as(?Route, .blockq_mmq), llmRoute(q6, 256));
     // The isolation switch sends decode through the f32 kernel.
     dual_lin.decode_dp4a = false;
     try std.testing.expectEqual(@as(?Route, .gemv_q), llmRoute(q4, 1));
@@ -1291,7 +1295,7 @@ test "--llm-gemm forces the batched route where the weight can take it" {
     try std.testing.expectEqual(@as(?Route, .gemv_q8batch), llmRoute(fake(.q1_0, 4096, 4096), 512));
     dual_lin.force = .mmq;
     try std.testing.expectEqual(@as(?Route, .blockq_mmq), llmRoute(q4, 8));
-    // q6_k has a pipe kernel that `mmqPipeFaster` leaves off; forcing reaches it.
+    // Forcing reaches q6_k's pipe kernel too.
     try std.testing.expectEqual(@as(?Route, .blockq_mmq), llmRoute(q6, 256));
     dual_lin.force = .dequant;
     try std.testing.expectEqual(@as(?Route, .blockq_f16), llmRoute(q4, 8));

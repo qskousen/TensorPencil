@@ -102,16 +102,43 @@ pub fn attention(
     const n_threads = std.Thread.getCpuCount() catch 1;
     const small = p.seq_q * p.seq_kv * hd < (1 << 16);
     const want_tasks: usize = if (small or n_threads == 1) 1 else 2 * n_threads;
+    const rep = p.n_heads / p.n_kv_heads;
+    const kv_grouped = rep >= 4 and rep <= 64 and rep % 4 == 0 and p.seq_q >= 16 and n_threads > 1;
+    const tok = cancel.token;
+
+    if (kv_grouped) {
+        // One task owns a KV head's whole GQA group and a query chunk: every
+        // key/value row is loaded once and shared by the group's query heads.
+        const want_kv_tasks = 4 * n_threads;
+        const q_chunks = @max(1, std.math.divCeil(usize, want_kv_tasks, p.n_kv_heads) catch unreachable);
+        const q_chunk_len = std.math.divCeil(usize, p.seq_q, q_chunks) catch unreachable;
+        const q_blocks = std.math.divCeil(usize, p.seq_q, q_chunk_len) catch unreachable;
+        const n_tasks = p.n_kv_heads * q_blocks;
+        const scratch = try gpa.alloc(f32, n_tasks * rep * p.seq_kv);
+        defer gpa.free(scratch);
+        var group: std.Io.Group = .init;
+        defer group.cancel(io);
+        var task: usize = 0;
+        for (0..p.n_kv_heads) |hk| {
+            var q_start: usize = 0;
+            while (q_start < p.seq_q) : (q_start += q_chunk_len) {
+                const q_end = @min(q_start + q_chunk_len, p.seq_q);
+                const sl = rep * p.seq_kv;
+                group.async(io, kvHeadTask, .{ out, q, k, v, p, hk, q_start, q_end, scratch[task * sl ..][0..sl], tok });
+                task += 1;
+            }
+        }
+        try group.await(io);
+        if (cancel.canceled(tok)) return error.Canceled;
+        return;
+    }
+
     const q_chunks = @max(1, std.math.divCeil(usize, want_tasks, p.n_heads) catch unreachable);
     const q_chunk_len = std.math.divCeil(usize, p.seq_q, q_chunks) catch unreachable;
     const n_tasks = p.n_heads * q_chunks;
 
     const scratch = try gpa.alloc(f32, n_tasks * p.seq_kv);
     defer gpa.free(scratch);
-
-    // Cooperative cancel (see ops/cancel.zig): captured once on the calling
-    // thread, polled per query row inside the head tasks.
-    const tok = cancel.token;
 
     if (n_tasks == 1) {
         headTask(out, q, k, v, p, 0, 0, p.seq_q, scratch, tok);
@@ -132,6 +159,151 @@ pub fn attention(
     }
     try group.await(io);
     if (cancel.canceled(tok)) return error.Canceled;
+}
+
+/// GQA-grouped twin of `headTask`: one KV head's `rep` query heads share each
+/// loaded K/V row. Scores stay [rep][seq_kv] per task, and every vector dot and
+/// value accumulation runs in the same d/j order as `headTask`, so the
+/// result is bit-identical to running each head separately.
+fn kvHeadTask(
+    out: []f32,
+    q: []const f32,
+    k: []const f32,
+    v: []const f32,
+    p: Params,
+    hk: usize,
+    q_start: usize,
+    q_end: usize,
+    scores: []f32,
+    tok: cancel.Token,
+) void {
+    const hd = p.head_dim;
+    const rep = p.n_heads / p.n_kv_heads;
+    const q_stride = p.n_heads * hd;
+    const kv_stride = p.n_kv_heads * hd;
+    const scale = p.scale orelse 1.0 / @sqrt(@as(f32, @floatFromInt(hd)));
+    const vlen = comptime std.simd.suggestVectorLength(f32) orelse 8;
+    const Vec = @Vector(vlen, f32);
+    const G = 4;
+    const zero: Vec = @splat(0);
+    var maxs_buf: [64]f32 = undefined;
+    var invs_buf: [64]f32 = undefined;
+    const maxs = maxs_buf[0..rep];
+    const invs = invs_buf[0..rep];
+
+    for (q_start..q_end) |i| {
+        if (cancel.canceled(tok)) return;
+        const causal_end = if (p.causal) p.seq_kv - p.seq_q + i + 1 else p.seq_kv;
+        var kv_end = if (p.kv_end) |e| @as(usize, e[i]) else if (p.bidirectional) p.seq_kv else causal_end;
+        var kv_start = if (p.window != 0 and causal_end > p.window) causal_end - p.window else 0;
+        if (p.radius != 0) {
+            kv_start = i -| p.radius;
+            kv_end = @min(kv_end, i + p.radius + 1);
+        }
+        @memset(maxs, -std.math.inf(f32));
+
+        var j = kv_start;
+        while (j < kv_end) : (j += 1) {
+            if (p.key_mask) |mask| if (!mask[j]) {
+                for (0..rep) |r| scores[r * p.seq_kv + j] = -std.math.inf(f32);
+                continue;
+            };
+            const jr = if (p.ring != 0) j % p.ring else j;
+            const krow = k[jr * kv_stride + hk * hd ..][0..hd];
+            var grp: usize = 0;
+            while (grp < rep / G) : (grp += 1) {
+                var acc: [G]Vec = .{ zero, zero, zero, zero };
+                var d: usize = 0;
+                while (d + vlen <= hd) : (d += vlen) {
+                    const kvv: Vec = krow[d..][0..vlen].*;
+                    inline for (0..G) |hh| {
+                        const r = grp * G + hh;
+                        const qrow = q[i * q_stride + (hk * rep + r) * hd ..][0..hd];
+                        const qv: Vec = qrow[d..][0..vlen].*;
+                        acc[hh] += qv * kvv;
+                    }
+                }
+                inline for (0..G) |hh| {
+                    const r = grp * G + hh;
+                    var sum: f32 = @reduce(.Add, acc[hh]);
+                    const qrow = q[i * q_stride + (hk * rep + r) * hd ..][0..hd];
+                    var dd: usize = d;
+                    while (dd < hd) : (dd += 1) sum += qrow[dd] * krow[dd];
+                    const sc = sum * scale;
+                    scores[r * p.seq_kv + j] = sc;
+                    maxs[r] = @max(maxs[r], sc);
+                }
+            }
+        }
+
+        for (0..rep) |r| {
+            const row = scores[r * p.seq_kv ..][0..p.seq_kv];
+            if (maxs[r] == -std.math.inf(f32)) {
+                invs[r] = 0;
+                continue;
+            }
+            const mx: Vec = @splat(maxs[r]);
+            var acc: Vec = zero;
+            var jj: usize = kv_start;
+            while (jj + vlen <= kv_end) : (jj += vlen) {
+                const e = vmath.expVec(@as(Vec, row[jj..][0..vlen].*) - mx);
+                row[jj..][0..vlen].* = e;
+                acc += e;
+            }
+            var denom: f32 = @reduce(.Add, acc);
+            while (jj < kv_end) : (jj += 1) {
+                const e = @exp(row[jj] - maxs[r]);
+                row[jj] = e;
+                denom += e;
+            }
+            invs[r] = 1.0 / denom;
+        }
+
+        var grp2: usize = 0;
+        while (grp2 < rep / G) : (grp2 += 1) {
+            var d: usize = 0;
+            while (d < hd) {
+                if (d + vlen <= hd) {
+                    var accv: [G]Vec = .{ zero, zero, zero, zero };
+                    var jj: usize = kv_start;
+                    while (jj < kv_end) : (jj += 1) {
+                        const jr = if (p.ring != 0) jj % p.ring else jj;
+                        const vvec: Vec = v[jr * kv_stride + hk * hd + d ..][0..vlen].*;
+                        inline for (0..G) |hh| {
+                            const r = grp2 * G + hh;
+                            const inv = invs[r];
+                            const w = if (inv == 0) 0.0 else scores[r * p.seq_kv + jj] * inv;
+                            if (w != 0) accv[hh] += @as(Vec, @splat(w)) * vvec;
+                        }
+                    }
+                    inline for (0..G) |hh| {
+                        const r = grp2 * G + hh;
+                        const orow = out[i * q_stride + (hk * rep + r) * hd + d ..][0..vlen];
+                        orow.* = accv[hh];
+                    }
+                    d += vlen;
+                } else {
+                    var sums: [G]f32 = .{ 0, 0, 0, 0 };
+                    var jj: usize = kv_start;
+                    while (jj < kv_end) : (jj += 1) {
+                        const jr = if (p.ring != 0) jj % p.ring else jj;
+                        const vv = v[jr * kv_stride + hk * hd + d];
+                        inline for (0..G) |hh| {
+                            const r = grp2 * G + hh;
+                            const inv = invs[r];
+                            const w = if (inv == 0) 0.0 else scores[r * p.seq_kv + jj] * inv;
+                            if (w != 0) sums[hh] += w * vv;
+                        }
+                    }
+                    inline for (0..G) |hh| {
+                        const r = grp2 * G + hh;
+                        out[i * q_stride + (hk * rep + r) * hd + d] = sums[hh];
+                    }
+                    d += 1;
+                }
+            }
+        }
+    }
 }
 
 /// Per KV head: K `[seq_kv][hd]` and V transposed `[hd][seq_kv]` gathered once, then

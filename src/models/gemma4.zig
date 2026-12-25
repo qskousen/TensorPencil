@@ -457,6 +457,12 @@ pub const Model = struct {
         const seq = x.len / cfg.hidden;
         std.debug.assert(seq > 0 and seq <= cache.remaining());
         std.debug.assert(!bidirectional or seq <= cfg.image_budget);
+        // CPU inference prefills through ggml's tiled quantized mul_mat, matching
+        // llama.cpp's prefill arithmetic; exact_activations callers still take the
+        // exact packed path.
+        const prev_fast = ops.matmul.fast_ggml_prefill;
+        ops.matmul.fast_ggml_prefill = true;
+        defer ops.matmul.fast_ggml_prefill = prev_fast;
 
         // Prefill in prefill_chunk-sized batches so a LOCAL layer's ring never
         // has to hold more than `window + prefill_chunk` live positions at once
@@ -679,6 +685,11 @@ pub const CpuModel = struct {
         }, cap.initial);
         errdefer rope.deinit(gpa);
         const last_hidden = try gpa.alloc(f32, cfg.hidden);
+        if (!ops.matmul.exact_activations) {
+            const lins = try lm.deviceLins(gpa);
+            defer gpa.free(lins);
+            ops.matmul.prepareGgmlPrefill(lins) catch {};
+        }
         return .{ .lm = lm, .gpa = gpa, .io = io, .cache = cache, .rope = rope, .last_hidden = last_hidden, .max_capacity = cap.max };
     }
 

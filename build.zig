@@ -40,6 +40,8 @@ pub fn build(b: *std.Build) !void {
     // `serve/log.zig`'s compile-time refusal of `{any}` and of raw byte strings
     // in tp-serve's log lines. `-Dprivacy-audit=false` is for a debugging build.
     const privacy_audit = b.option(bool, "privacy-audit", "Refuse {any} and raw byte strings in tp-serve's log lines at compile time (default true)") orelse true;
+    // Iteration switch: build only tp-llm, skipping the TensorPencil exe.
+    const llm_only = b.option(bool, "llm-only", "Build/install only tp-llm") orelse false;
     // Where the real-model tests and device commands look for checkpoints.
     const model_root = b.option([]const u8, "model-root", "Root of the diffusion model folders (checkpoints/, vae/, text_encoders/, ...)") orelse "/mnt/watch/models/diffusion";
     const test_filter = b.option([]const u8, "test-filter", "Only run tests whose name matches this substring");
@@ -191,10 +193,18 @@ pub fn build(b: *std.Build) !void {
     // The static lib + libc++ are linked into `mod`, so every artifact that
     // transitively uses the TensorPencil module picks them up.
     const have_ggml = b.option(bool, "ggml", "Link ggml for GGUF block-quant support (default true)") orelse true;
+    // OpenMP CPU threading for ggml's graph compute, wired where clang's
+    // bundled libomp is present (its ABI matches the code Zig's clang emits).
+    const omp: ?ggml_build.Omp = blk: {
+        if (std.Io.Dir.cwd().access(b.graph.io, "/usr/lib/llvm-15/lib/libomp.so", .{})) |_| {
+            break :blk .{ .include = "/usr/lib/llvm-15/lib/clang/15.0.7/include", .lib = "omp", .lib_dir = "/usr/lib/llvm-15/lib" };
+        } else |_| {}
+        break :blk null;
+    };
     var ggml_mod: ?*std.Build.Module = null;
     if (have_ggml) {
         const ggml_dep = try b.dependencyLazy("ggml", .{});
-        const ggml_lib = ggml_build.buildLib(b, target, .fast, ggml_dep);
+        const ggml_lib = ggml_build.buildLib(b, target, .fast, ggml_dep, omp);
         const ggml_c: Translator = .init(translate_c, .{
             .name = "ggml_c",
             .c_source_file = b.addWriteFiles().add("ggml_c.h",
@@ -217,14 +227,23 @@ pub fn build(b: *std.Build) !void {
         mod.addImport("ggml", gm);
         mod.linkLibrary(ggml_lib);
         mod.link_libcpp = true;
+        if (omp) |o| {
+            mod.addLibraryPath(.{ .cwd_relative = o.lib_dir });
+        }
         // quants lives in tp_core, so ggml is wired there too (matmul in the
         // umbrella still needs its own `ggml` import above).
         core_mod.addImport("ggml", gm);
         core_mod.linkLibrary(ggml_lib);
         core_mod.link_libcpp = true;
+        if (omp) |o| {
+            core_mod.addLibraryPath(.{ .cwd_relative = o.lib_dir });
+        }
         // matmul (tp_ops) also calls ggml directly; the static lib + libc++
         // reach the final link via tp_core, but the module import is needed here.
         ops_mod.addImport("ggml", gm);
+        if (omp) |o| {
+            ops_mod.addLibraryPath(.{ .cwd_relative = o.lib_dir });
+        }
         ggml_mod = gm;
     }
 
@@ -291,8 +310,12 @@ pub fn build(b: *std.Build) !void {
     };
     if (av_dlls) |l| l.installWith(b.getInstallStep());
     exe.root_module.addImport("av", av_module);
+    if (omp) |o| {
+        exe.root_module.addLibraryPath(.{ .cwd_relative = o.lib_dir });
+        if (ggml_mod != null) exe.root_module.linkSystemLibrary(o.lib, .{});
+    }
 
-    b.installArtifact(exe);
+    if (!llm_only) b.installArtifact(exe);
 
     const run_step = b.step("run", "Run the app");
     const run_cmd = b.addRunArtifact(exe);
@@ -316,6 +339,10 @@ pub fn build(b: *std.Build) !void {
             },
         }),
     });
+    if (omp) |o| {
+        llm_exe.root_module.addLibraryPath(.{ .cwd_relative = o.lib_dir });
+        if (ggml_mod != null) llm_exe.root_module.linkSystemLibrary(o.lib, .{});
+    }
     // Image DECODE for tp-llm (--image / @mentions): libvips behind a tiny C
     // shim (its varargs C API cannot be called from Zig), ported from DiffKeep.
     // Linked into the executables only; the TensorPencil library module stays

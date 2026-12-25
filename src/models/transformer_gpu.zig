@@ -129,16 +129,24 @@ pub fn decoderLayerAttnMlp(comptime spec: LayerSpec, st: anytype, layer: anytype
     if (trace) traceBuf(st, "sub attn_out", st.bufs.attn, seq * st.cfg.qDim(l));
     try st.projectO(l, layer, seq);
     if (trace) traceBuf(st, "sub proj_o", st.bufs.t, seq * st.cfg.hidden);
-    if (comptime spec.sandwich_norms) try st.postAttnNorm(layer, seq);
-    try st.addResidual(seq);
+    if (comptime spec.sandwich_norms) {
+        if (comptime @hasDecl(@TypeOf(st.*), "postAttnNormFuse")) try st.postAttnNormFuse(layer, seq) else {
+            try st.postAttnNorm(layer, seq);
+            try st.addResidual(seq);
+        }
+    } else try st.addResidual(seq);
 
     // --- MLP ---
     try st.normPreFfn(layer, seq);
     try st.projectGateUp(layer, seq);
     try st.activate(spec.activation, seq);
     try st.projectDown(layer, seq);
-    if (comptime spec.sandwich_norms) try st.postFfnNorm(layer, seq);
-    try st.addResidual(seq);
+    if (comptime spec.sandwich_norms) {
+        if (comptime @hasDecl(@TypeOf(st.*), "postFfnNormFuse")) try st.postFfnNormFuse(layer, seq) else {
+            try st.postFfnNorm(layer, seq);
+            try st.addResidual(seq);
+        }
+    } else try st.addResidual(seq);
 
     if (comptime spec.out_scale) try st.outScale(layer, seq);
 }

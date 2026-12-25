@@ -1001,7 +1001,14 @@ pub const VulkanLM = struct {
         const b = &self.bufs;
         const kv = try self.kvOut(l, seq);
         if (layer.v) |vw| {
-            if (seq == 1) return self.lin.linearGroup(self.lin_plan, &.{ b.q, kv[0], kv[1] }, b.normed, &.{ layer.q, layer.k, vw });
+            if (seq == 1) {
+                // `attn_gate` reads the same normed row: folding it into the q8
+                // group quantizes that row once instead of twice.
+                if (layer.attn_gate) |ag| {
+                    return self.lin.linearGroup(self.lin_plan, &.{ b.q, kv[0], kv[1], b.gate }, b.normed, &.{ layer.q, layer.k, vw, ag });
+                }
+                return self.lin.linearGroup(self.lin_plan, &.{ b.q, kv[0], kv[1] }, b.normed, &.{ layer.q, layer.k, vw });
+            }
             const g = try self.lin.prep(self.lin_plan, b.normed, seq, self.cfg.hidden, &.{ layer.q, layer.k, vw });
             try self.lin.gemm(self.lin_plan, g, b.q, layer.q, .{});
             try self.lin.gemm(self.lin_plan, g, kv[0], layer.k, .{});
@@ -1009,7 +1016,11 @@ pub const VulkanLM = struct {
             return;
         }
         if (seq == 1) {
-            try self.lin.linearGroup(self.lin_plan, &.{ b.q, kv[0] }, b.normed, &.{ layer.q, layer.k });
+            if (layer.attn_gate) |ag| {
+                try self.lin.linearGroup(self.lin_plan, &.{ b.q, kv[0], b.gate }, b.normed, &.{ layer.q, layer.k, ag });
+            } else {
+                try self.lin.linearGroup(self.lin_plan, &.{ b.q, kv[0] }, b.normed, &.{ layer.q, layer.k });
+            }
         } else {
             const g = try self.lin.prep(self.lin_plan, b.normed, seq, self.cfg.hidden, &.{ layer.q, layer.k });
             try self.lin.gemm(self.lin_plan, g, b.q, layer.q, .{});
@@ -1136,6 +1147,8 @@ pub const VulkanLM = struct {
     }
     pub fn projectAttnGate(self: *VulkanLM, l: usize, layer: anytype, seq: usize) !void {
         _ = l;
+        // At seq 1 `projectQKV` folded it into the q8 group that shares `normed`.
+        if (seq == 1) return;
         try self.lin.linear(self.lin_plan, self.bufs.gate, 0, self.bufs.normed, seq, layer.attn_gate.?);
     }
     pub fn gateAttn(self: *VulkanLM, l: usize, seq: usize) !void {
