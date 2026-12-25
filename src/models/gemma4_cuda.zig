@@ -380,7 +380,8 @@ pub const CudaLM = struct {
 
         // A buffer of its own: a small-buffer entry would be keyed on the host
         // address freed here, and served to whatever upload lands there next.
-        const ones_host = try gpa.alloc(f32, cfg.head_dim_global);
+        const ones_len = @max(cfg.head_dim_global, if (cfg.embed_norm) cfg.hidden else 0);
+        const ones_host = try gpa.alloc(f32, ones_len);
         defer gpa.free(ones_host);
         @memset(ones_host, 1.0);
         self.ones = try be.tensorCreate(ones_host.len * 4);
@@ -541,9 +542,13 @@ pub const CudaLM = struct {
     pub fn checkpointBytes(self: *const CudaLM) usize {
         const cfg = self.cfg;
         const dt = self.kv_dtype;
+        // A session whose context ceiling is below the ring can never wrap it:
+        // only `max_capacity` rows are ever allocated/addressable, so snapshot
+        // that prefix (the live capacity may still be smaller while growing).
+        const ring = @min(self.ring_rows, self.max_capacity);
         var total: usize = 0;
         for (0..cfg.n_layers) |l| {
-            if (usesRing(cfg, l)) total += 2 * dt.sizeBytes(self.ring_rows * cfg.kvDim(l));
+            if (usesRing(cfg, l)) total += 2 * dt.sizeBytes(ring * cfg.kvDim(l));
         }
         return total;
     }
@@ -581,7 +586,7 @@ pub const CudaLM = struct {
     /// a raw memcpy of the shadow's identical ring block.
     fn checkpointRings(self: *CudaLM, comptime dir: CheckpointDir, buf: if (dir == .save) []u8 else []const u8) !void {
         const cfg = self.cfg;
-        const ring = self.ring_rows;
+        const ring = @min(self.ring_rows, self.max_capacity);
         const dt = self.kv_dtype;
         var off: usize = 0;
         for (0..cfg.n_layers) |l| {
@@ -622,8 +627,9 @@ pub const CudaLM = struct {
     /// naming gemma4's private `Layer` type.
     fn layerDeviceBytes(layer: anytype) usize {
         const v_bytes = if (layer.v) |vw| vw.bytes.len else 0;
+        const g_bytes = if (layer.attn_gate) |gw| gw.bytes.len else 0;
         return layer.q.bytes.len + layer.k.bytes.len + v_bytes + layer.o.bytes.len +
-            layer.gate.bytes.len + layer.up.bytes.len + layer.down.bytes.len;
+            layer.gate.bytes.len + layer.up.bytes.len + layer.down.bytes.len + g_bytes;
     }
 
     /// Move layer `l`'s live K/V device->host, free its device K/V + weights,
@@ -652,6 +658,7 @@ pub const CudaLM = struct {
         self.be.evictWeightBytes(layer.gate.bytes);
         self.be.evictWeightBytes(layer.up.bytes);
         self.be.evictWeightBytes(layer.down.bytes);
+        if (layer.attn_gate) |gw| self.be.evictWeightBytes(gw.bytes);
         sp.on_gpu[l] = false;
         sp.n_cpu += 1;
         std.log.debug("[offload] layer {d} (attn) -> CPU at ctx {d} ({d}/{d} on CPU)", .{ l, self.len, sp.n_cpu, cfg.n_layers });
@@ -702,6 +709,7 @@ pub const CudaLM = struct {
             be.warmWeight(layer.gate.bytes);
             be.warmWeight(layer.up.bytes);
             be.warmWeight(layer.down.bytes);
+            if (layer.attn_gate) |gw| be.warmWeight(gw.bytes);
         }
     }
 
@@ -1282,6 +1290,17 @@ pub const CudaLM = struct {
         _ = grid_h;
         const cfg = self.cfg;
         const total = embeds.len / cfg.hidden;
+        if (cfg.variant == .muse_glimmer) {
+            // Causal image tokens: chunk like text, no ring or buffer growth.
+            var off: usize = 0;
+            while (off < total) {
+                try bnd.check(self);
+                const n: usize = @min(prefill_chunk, total - off);
+                try self.forwardRows(embeds[off * cfg.hidden ..][0 .. n * cfg.hidden], .none);
+                off += n;
+            }
+            return;
+        }
         // A bidirectional image block must be one batch (a later chunk's KV is
         // not committed when an earlier chunk runs); it fits in maxBatch rows.
         std.debug.assert(total <= cfg.maxBatch());
@@ -1309,8 +1328,12 @@ pub const CudaLM = struct {
         const x = try self.gpa.alloc(f32, n * cfg.hidden);
         defer self.gpa.free(x);
         try qwen3.embedTokens(self.lm.embed, ids, x);
-        const scale = cfg.embedScale();
-        for (x) |*v| v.* *= scale;
+        if (cfg.embed_norm) {
+            ops.norm.rmsNormUnit(x, x, cfg.hidden, cfg.rms_eps);
+        } else {
+            const scale = cfg.embedScale();
+            for (x) |*v| v.* *= scale;
+        }
         try self.forwardRows(x, out);
     }
 
@@ -1343,8 +1366,20 @@ pub const CudaLM = struct {
     pub fn normQK(self: *CudaLM, l: usize, layer: anytype, seq: usize) !void {
         const cfg = self.cfg;
         const b = &self.bufs;
-        try self.be.qkNorm(b.q, b.q, try nbuf(self.be, layer.q_norm), seq * cfg.n_heads, cfg.headDim(l), cfg.rms_eps);
-        try self.be.qkNorm(b.k, b.k, try nbuf(self.be, layer.k_norm), seq * cfg.nKv(l), cfg.headDim(l), cfg.rms_eps);
+        const hd = cfg.headDim(l);
+        if (cfg.variant == .muse_glimmer and !(cfg.nope_global and cfg.isGlobal(l))) {
+            // Muse weights keep the GGUF NORM layout and rope rotates adjacent
+            // pairs: fuse per-head norm + interleaved rope in one pass (applyRope
+            // then skips Muse), including the position offset for cached steps.
+            const global = cfg.isGlobal(l);
+            const freqs = if (global) self.freqs_global else self.freqs_local;
+            const sin_off = if (global) self.sin_off_global else self.sin_off_local;
+            try self.be.normRope(b.q, b.q, try nbuf(self.be, layer.q_norm), freqs, .{ .rows = seq * cfg.n_heads, .dim = hd, .heads = cfg.n_heads, .pairs = hd / 2, .sin_off = sin_off, .eps = cfg.rms_eps, .pos0 = self.len, .interleaved = true });
+            try self.be.normRope(b.k, b.k, try nbuf(self.be, layer.k_norm), freqs, .{ .rows = seq * cfg.nKv(l), .dim = hd, .heads = cfg.nKv(l), .pairs = hd / 2, .sin_off = sin_off, .eps = cfg.rms_eps, .pos0 = self.len, .interleaved = true });
+            return;
+        }
+        try self.be.qkNorm(b.q, b.q, try nbuf(self.be, layer.q_norm), seq * cfg.n_heads, hd, cfg.rms_eps);
+        try self.be.qkNorm(b.k, b.k, try nbuf(self.be, layer.k_norm), seq * cfg.nKv(l), hd, cfg.rms_eps);
     }
     pub fn normV(self: *CudaLM, l: usize, seq: usize) !void {
         const cfg = self.cfg;
@@ -1355,6 +1390,8 @@ pub const CudaLM = struct {
         const cfg = self.cfg;
         const b = &self.bufs;
         const global = cfg.isGlobal(l);
+        if (cfg.variant == .muse_glimmer) return; // fused interleaved norm+rope in normQK
+        if (cfg.nope_global and global) return;
         const freqs = if (global) self.freqs_global else self.freqs_local;
         const sin_off = if (global) self.sin_off_global else self.sin_off_local;
         const hd = cfg.headDim(l);
@@ -1410,7 +1447,7 @@ pub const CudaLM = struct {
                 l, pos0 + 1, seq, cfg.n_heads, cfg.nKv(l), cfg.headDim(l), ns, window, ring, self.bidir_prefill, kvFmt(self.kv_dtype),
             });
         }
-        try self.be.opAttnDecode(b.q, self.k_cache[l].buf, self.v_cache[l].buf, b.attn, b.attn_scratch, pos0 + 1, seq, cfg.n_heads, cfg.nKv(l), cfg.headDim(l), ns, 1.0, window, ring, self.bidir_prefill, kvFmt(self.kv_dtype));
+        try self.be.opAttnDecode(b.q, self.k_cache[l].buf, self.v_cache[l].buf, b.attn, b.attn_scratch, pos0 + 1, seq, cfg.n_heads, cfg.nKv(l), cfg.headDim(l), ns, cfg.attn_scale, window, ring, self.bidir_prefill, kvFmt(self.kv_dtype));
     }
     pub fn projectO(self: *CudaLM, l: usize, layer: anytype, seq: usize) !void {
         _ = l;
@@ -1418,7 +1455,7 @@ pub const CudaLM = struct {
     }
     pub fn postAttnNorm(self: *CudaLM, layer: anytype, seq: usize) !void {
         const cfg = self.cfg;
-        try self.be.qkNorm(self.bufs.t, self.bufs.t, try nbuf(self.be, layer.post_attn_norm), seq, cfg.hidden, cfg.rms_eps);
+        try self.be.qkNorm(self.bufs.t, self.bufs.t, try nbuf(self.be, layer.post_attn_norm), seq, cfg.hidden, cfg.post_norm_eps);
     }
     pub fn addResidual(self: *CudaLM, seq: usize) !void {
         try self.be.opAdd(self.bufs.x, self.bufs.t, seq * self.cfg.hidden);
@@ -1445,10 +1482,17 @@ pub const CudaLM = struct {
     }
     pub fn postFfnNorm(self: *CudaLM, layer: anytype, seq: usize) !void {
         const cfg = self.cfg;
-        try self.be.qkNorm(self.bufs.t, self.bufs.t, try nbuf(self.be, layer.post_ffn_norm), seq, cfg.hidden, cfg.rms_eps);
+        try self.be.qkNorm(self.bufs.t, self.bufs.t, try nbuf(self.be, layer.post_ffn_norm), seq, cfg.hidden, cfg.post_norm_eps);
     }
     pub fn outScale(self: *CudaLM, layer: anytype, seq: usize) !void {
         if (layer.out_scale != 1.0) try self.be.opScale(self.bufs.x, layer.out_scale, seq * self.cfg.hidden);
+    }
+    pub fn projectAttnGate(self: *CudaLM, l: usize, layer: anytype, seq: usize) !void {
+        _ = l;
+        try lin_cuda.linear(self.be, self.lin_plan, self.bufs.gate, self.bufs.normed, seq, layer.attn_gate.?, null);
+    }
+    pub fn gateAttn(self: *CudaLM, l: usize, seq: usize) !void {
+        try self.be.sigmoidMul(self.bufs.attn, self.bufs.gate, seq * self.cfg.qDim(l));
     }
 
     /// Forward a batch, offloading layers to the CPU and retrying if the device
@@ -1519,7 +1563,11 @@ pub const CudaLM = struct {
                     sp.on_host = false;
                 }
             }
-            try transformer_gpu.decoderLayer(transformer.gemma4_spec, self, layer, l, n, pos0);
+            if (cfg.attn_gate) {
+                try transformer_gpu.decoderLayer(transformer.muse_glimmer_spec, self, layer, l, n, pos0);
+            } else {
+                try transformer_gpu.decoderLayer(transformer.gemma4_spec, self, layer, l, n, pos0);
+            }
         }
 
         // If the last layers ran on the host (the descending order migrates
@@ -1886,7 +1934,6 @@ test "cpu split prefill before any step needs a seeded io" {
     const next = try model.stepArgmax(io, prompt[prompt.len - 1 ..]);
     try std.testing.expect(next < lm.cfg.vocab);
 }
-
 
 /// One text prefill + one image block + a step, on a fresh model, returning the
 /// final RAW logits. `pregrow` sizes the activation buffers for the image block

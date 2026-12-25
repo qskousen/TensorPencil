@@ -2476,7 +2476,9 @@ fn cycleReasoningEffort() void {
         .medium => .low,
         .low => .high,
     };
+    g_config.reasoning_effort_explicit = true;
     g_config_baseline.reasoning_effort = g_config.reasoning_effort;
+    g_config_baseline.reasoning_effort_explicit = true;
     g_config.save(g_io, g_gpa, g_environ, g_config_path) catch |err| std.log.err("save settings failed: {t}", .{err});
     postSettings();
 }

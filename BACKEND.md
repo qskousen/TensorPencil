@@ -948,6 +948,7 @@ The LLM architectures `tp-llm` and tp-gui chat run, per backend.
 | **k2-horizon** (MoE + MoVA) | ✅ | ✅ | ✅ | ✅ | `k2_horizon{,_dev,_gpu,_cuda}.zig` |
 | **gemma3** (sandwich norms, dual RoPE) | ✅ | ✅ | ✅ | ✅ | `gemma3{,_gpu,_cuda}.zig` |
 | **gemma4** (per-layer geometry, factored RoPE) | ✅ | ✅ | ✅ | ✅ | `gemma4{,_gpu,_cuda}.zig` |
+| **muse-glimmer** (Gemma sandwich norms, attention gate, NoPE globals) | ✅ | ✅ | ✅ | ✅ | `gemma4{,_gpu,_cuda}.zig`, `muse_glimmer_vit{,_dev,_gpu,_cuda}.zig` |
 | **nemotron_h_moe** (Mamba2 + MoE + NoPE attention; Nemotron-Labs-Image) | ✅ | ❌ | ✅ | ✅ | `nemotron_h{,_dev,_cuda}.zig` |
 
 - **qwen3** also runs the generalized `llama`/Mistral arch (un-permuted q/k at load,
@@ -993,6 +994,20 @@ The LLM architectures `tp-llm` and tp-gui chat run, per backend.
   ring sized window plus one chunk, and an image prefilled as one batch.
 - **gemma4** config is metadata-driven (12B Q4_0 48L, 31B mixed Q4_K/Q6_K 60L load with no
   code change). Vision via `gemma4uv` / `gemma4v` towers (§5).
+- **muse-glimmer** (GGUF arch `muse-glimmer`, e.g. TheDrummer/Amuse-Glummer-30B-v1) reuses
+  the Gemma 4 dense decoder stack: sandwich norms with post-norm eps `1e-8`, weightless
+  embedding RMSNorm, SiLU FFN, attention output gate `sigmoid(gate_proj(x))`, NoPE
+  full-attention layers (every 4th, plus global sliding-window geometry), attention scale
+  `1/sqrt(head_dim)`, and an output multiplier before the tanh softcap (`logit_scale`).
+  GGUF Q/K weights stay in llama.cpp's NORM (interleaved) layout and RoPE rotates
+  adjacent pairs directly, fused with the per-head QK norm on CUDA/Vulkan (no load-time
+  row copy). Prompting uses the model's embedded Muse template (recipient protocol
+  `to=self` / `to=user`, embedded fallback for GGUFs without one; `<|patch|>` expands
+  to `<|image_start|>` + merged pad rows + `<|image_end|>`, and `llama4` GPT-4o style
+  pretokenization). Reasoning markers are
+  `to=self<|message|>` … `<|eom|><|start|>assistant to=user<|message|>`. Vision uses
+  `muse_glimmer_vit` (§5); image token rows prefill causally, unlike Gemma 4's
+  bidirectional image block.
 - ⚠️ `engine.prefill_gate_chunk` and a stepper's `prefill_chunk` change together or not at
   all: the engine slices prefill at the gate chunk, so a larger stepper chunk is dead code.
   A stepper declares its preferred size as `prefill_batch` (`engine.prefillBatchOf`). Pause
@@ -1098,9 +1113,16 @@ per-backend adapter.
 | **Gemma 3 `gemma_vit`** (SigLIP-So400m) | ✅ | ✅ | ✅ | ✅ | `gemma_vit{,_dev,_gpu,_cuda}.zig` | f16 blocks (vulkan: →f32 at load) |
 | **Gemma 4 `gemma4_vit`** (shallow `gemma4uv` embedder, 12B) | ✅ | ✅ | ✅ | ✅ | `gemma4_vit{,_dev,_gpu,_cuda}.zig` | f32 patch, bf16 proj |
 | **Gemma 4 `gemma4v_vit`** (full SigLIP tower, 31B; EmbeddingGemma 2's) | ✅ | ✅ | ✅ | ✅ | `gemma4v_vit{,_dev,_gpu,_cuda}.zig` | Q8_0/F16 blocks (GGUF), bf16 (safetensors), f32 patch |
+| **Muse Glimmer `muse_glimmer_vit`** (projectors `muse-glimmer`, `muse-glimmer-1.5`) | ✅ | ✅ | ✅ | ✅ | `muse_glimmer_vit{,_dev,_gpu,_cuda}.zig` | F16 blocks/proj, F32 patch/pos |
 
-- tp-gui image chat runs on Vulkan for qwen35, gemma3 and gemma4. tp-llm's interactive
-  `@image` is CUDA-only; a one-shot `--image` takes the Vulkan tower.
+- tp-gui image chat runs on Vulkan for qwen35, gemma3, gemma4 and muse-glimmer. tp-llm's
+  interactive `@image` is CUDA-only; a one-shot `--image` takes the Vulkan tower.
+- **Muse Glimmer** (`projector_type "muse-glimmer"` / `"muse-glimmer-1.5"`): smart-resize
+  to a 28-aligned patch grid under 4096 merged tokens with Lanczos resampling, two patch
+  slabs summed, bilinearly interpolated learned 32x32 positions, 50 pre-LN blocks with
+  biases and 2D RoPE over adjacent pairs (32x32-patch window attention except every 4th
+  and last), exact-erf GELU FFN, post-LN, 2x2 pixel shuffle, three-layer GELU MLP and a
+  weightless perception RMSNorm. The projector MLP runs on the host after the blocks.
 - A Vulkan tower leaves nothing resident after an encode (`tower_gpu.Scope`).
 - **`gemma4v`** (`projector_type "gemma4v"`): 27-block SigLIP, per-head QK-RMSNorm, 2-D neox
   RoPE θ=100, weightless V-norm, `kq_scale = 1.0`, GeGLU FFN, RMS sandwich norms, 3×3
@@ -1123,8 +1145,8 @@ per-backend adapter.
   on the 31B at 24 GB need `--kv-dtype q8_0` and/or a smaller `--max-context`.
 - `TP_VIT_DUMP=<path.png>` writes the pixels the tower ingests.
 
-Gates: `vit35-test`, `gemma-vit-test`, `gemma4-vit-test` (every arm against the CPU, a hash
-per arm).
+Gates: `vit35-test`, `gemma-vit-test`, `gemma4-vit-test`, and `zig build test -Dintegration
+-Dtest-filter="muse glimmer vit"` (every arm against the CPU, a hash per arm).
 
 ### 5A. Embedding encoders (`tp.embed`, `src/embed.zig`)
 
@@ -1216,7 +1238,7 @@ multiplied by `1 + sigma*u`, u uniform in [-1,1], redrawn every forward. The has
   and `llm.session.archSupportsWeightNoise(arch)` (stepper declares `noiseAtLayer`);
   `llm.session.weightNoiseSupported(gguf)` combines them by majority over the block-quant
   weights under `layers.`. ⚠️ `Gguf.names()` returns canonical `layers.N.…`, not `blk.N.…`.
-- Steppers: gemma3, gemma4, qwen3 (and llama) and qwen35; not k2-horizon. ⚠️ A stepper that
+- Steppers: gemma3, gemma4 (and muse-glimmer), qwen3 (and llama) and qwen35; not k2-horizon. ⚠️ A stepper that
   captures a decode graph must refuse capture while noise is on (a graph freezes key and
   sigma).
 - ⚠️ Not perturbed: `buildMmqQ4K`, the dequant-f16 fallback (so q4_0 and iq4_nl only at
@@ -1240,8 +1262,9 @@ declarations agree.
 The thought/answer delimiters come from the model's own chat template
 (`chat.observeReasoning`, which needs both halves), else from the architecture
 (`chat.reasoningFor`). `tp-llm --reasoning-markers "<open>,<close>"` overrides both. A family
-with selectable effort (K2 Horizon) keeps the family answer. Defaults: qwen35 `<think>`,
-gemma4 `<|channel>thought`, gemma3 none.
+with selectable effort (K2 Horizon, Muse Glimmer) keeps the family answer. Defaults: qwen35
+`<think>`, gemma4 `<|channel>thought`, muse-glimmer
+`to=self<|message|>` … `<|eom|><|start|>assistant to=user<|message|>`, gemma3 none.
 
 ### Speculative decoding (qwen3 only)
 

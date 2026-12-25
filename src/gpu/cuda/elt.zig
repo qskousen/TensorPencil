@@ -3889,7 +3889,7 @@ pub const attn_split_ptx: [:0]const u8 = ptx.preamble ++
     \\  .param .u32 u0,.param .u32 u1,.param .u32 u2,.param .u32 u3,.param .u32 u4,.param .u32 u5,.param .f32 f0,.param .f32 f1)
     \\{
     \\  .reg .pred %p<5>;
-    \\  .reg .b32 %r<32>;
+    \\  .reg .b32 %r<34>;
     \\  .reg .f32 %f<40>;
     \\  .reg .b64 %rd<24>;
     \\  mov.u32 %r1,%ctaid.x; mov.u32 %r2,%ntid.x; mov.u32 %r3,%tid.x;
@@ -3899,7 +3899,9 @@ pub const attn_split_ptx: [:0]const u8 = ptx.preamble ++
     \\  ld.param.u32 %r5,[u0];                // kv_len0
     \\  ld.param.u32 %r6,[u1];                // heads
     \\  ld.param.u32 %r26,[u4];               // nsplit
-    \\  ld.param.u32 %r30,[u5];               // seq_q
+    \\  ld.param.u32 %r30,[u5];               // seq_q | ring<<16
+    \\  shr.u32 %r32,%r30,16;               // ring (0 = linear)
+    \\  and.b32 %r30,%r30,0xffff;            // seq_q
     \\  mul.lo.s32 %r7,%r6,%r26;              // heads*nsplit warps per query
     \\  mul.lo.s32 %r31,%r7,%r30;
     \\  setp.ge.u32 %p1,%r27,%r31; @%p1 bra END;
@@ -3924,6 +3926,10 @@ pub const attn_split_ptx: [:0]const u8 = ptx.preamble ++
     \\  add.u32 %r22,%r22,%r26; sub.u32 %r22,%r22,1; div.u32 %r22,%r22,%r26; // chunk = ceil(span/nsplit)
     \\  mad.lo.s32 %r17,%r21,%r22,%r16;       // kv0 = kv_start + split_i*chunk
     \\  add.u32 %r23,%r17,%r22; min.u32 %r23,%r23,%r5; // kv1
+    \\  mov.u32 %r33,%r17;               // row index for key j
+    \\  setp.eq.u32 %p4,%r32,0; @%p4 bra RINIT;
+    \\  rem.u32 %r33,%r17,%r32;
+    \\RINIT:
     \\  div.u32 %r12,%r6,%r8;                 // group
     \\  div.u32 %r13,%r10,%r12;               // kv head
     \\  // q fragment: q[(t*heads + h)*hd + lane*4 ..][4]
@@ -3936,7 +3942,7 @@ pub const attn_split_ptx: [:0]const u8 = ptx.preamble ++
     \\JLOOP:
     \\  setp.ge.u32 %p2,%r17,%r23; @%p2 bra JD;
     \\  // kv row fragment base: ((j*kv_heads + kvh)*hd + lane*4)
-    \\  mad.lo.s32 %r18,%r17,%r8,%r13; mul.lo.s32 %r18,%r18,%r9; add.u32 %r18,%r18,%r15;
+    \\  mad.lo.s32 %r18,%r33,%r8,%r13; mul.lo.s32 %r18,%r18,%r9; add.u32 %r18,%r18,%r15;
     \\  mul.wide.u32 %rd9,%r18,4; add.s64 %rd10,%rd2,%rd9;
     \\  ld.global.v4.f32 {%f24,%f25,%f26,%f27},[%rd10];
     \\  mul.f32 %f6,%f2,%f24; fma.rn.f32 %f6,%f3,%f25,%f6; fma.rn.f32 %f6,%f4,%f26,%f6; fma.rn.f32 %f6,%f5,%f27,%f6;
@@ -3958,7 +3964,13 @@ pub const attn_split_ptx: [:0]const u8 = ptx.preamble ++
     \\  mul.f32 %f21,%f21,%f8; fma.rn.f32 %f21,%f9,%f25,%f21;
     \\  mul.f32 %f22,%f22,%f8; fma.rn.f32 %f22,%f9,%f26,%f22;
     \\  mul.f32 %f23,%f23,%f8; fma.rn.f32 %f23,%f9,%f27,%f23;
-    \\  add.u32 %r17,%r17,1; bra JLOOP;
+    \\  add.u32 %r17,%r17,1;
+    \\  add.u32 %r33,%r33,1;
+    \\  setp.eq.u32 %p4,%r32,0; @%p4 bra RNEXT;
+    \\  setp.lt.u32 %p4,%r33,%r32; @%p4 bra RNEXT;
+    \\  mov.u32 %r33,0;
+    \\RNEXT:
+    \\  bra JLOOP;
     \\JD:
     \\  // scratch row = warp*(hd+4): lane 0 stores m,d; every lane its acc4
     \\  add.u32 %r24,%r9,4; mul.lo.s32 %r25,%r27,%r24;
@@ -3982,7 +3994,7 @@ pub const attn_split_f16_ptx: [:0]const u8 = ptx.preamble ++
     \\  .param .u32 u0,.param .u32 u1,.param .u32 u2,.param .u32 u3,.param .u32 u4,.param .u32 u5,.param .f32 f0,.param .f32 f1)
     \\{
     \\  .reg .pred %p<5>;
-    \\  .reg .b32 %r<34>;
+    \\  .reg .b32 %r<36>;
     \\  .reg .f32 %f<40>;
     \\  .reg .b16 %hs<2>;
     \\  .reg .b64 %rd<24>;
@@ -3993,7 +4005,9 @@ pub const attn_split_f16_ptx: [:0]const u8 = ptx.preamble ++
     \\  ld.param.u32 %r5,[u0];                // kv_len0
     \\  ld.param.u32 %r6,[u1];                // heads
     \\  ld.param.u32 %r26,[u4];               // nsplit
-    \\  ld.param.u32 %r30,[u5];               // seq_q
+    \\  ld.param.u32 %r30,[u5];               // seq_q | ring<<16
+    \\  shr.u32 %r34,%r30,16;               // ring (0 = linear)
+    \\  and.b32 %r30,%r30,0xffff;            // seq_q
     \\  mul.lo.s32 %r7,%r6,%r26;              // heads*nsplit warps per query
     \\  mul.lo.s32 %r31,%r7,%r30;
     \\  setp.ge.u32 %p1,%r27,%r31; @%p1 bra END;
@@ -4018,6 +4032,10 @@ pub const attn_split_f16_ptx: [:0]const u8 = ptx.preamble ++
     \\  add.u32 %r22,%r22,%r26; sub.u32 %r22,%r22,1; div.u32 %r22,%r22,%r26; // chunk = ceil(span/nsplit)
     \\  mad.lo.s32 %r17,%r21,%r22,%r16;       // kv0 = kv_start + split_i*chunk
     \\  add.u32 %r23,%r17,%r22; min.u32 %r23,%r23,%r5; // kv1
+    \\  mov.u32 %r35,%r17;               // row index for key j
+    \\  setp.eq.u32 %p4,%r34,0; @%p4 bra RINIT;
+    \\  rem.u32 %r35,%r17,%r34;
+    \\RINIT:
     \\  div.u32 %r12,%r6,%r8;                 // group
     \\  div.u32 %r13,%r10,%r12;               // kv head
     \\  // q fragment (f32): q[(t*heads + h)*hd + lane*4 ..][4]
@@ -4029,7 +4047,7 @@ pub const attn_split_f16_ptx: [:0]const u8 = ptx.preamble ++
     \\  mov.f32 %f20,0f00000000; mov.f32 %f21,0f00000000; mov.f32 %f22,0f00000000; mov.f32 %f23,0f00000000; // acc
     \\JLOOP:
     \\  setp.ge.u32 %p2,%r17,%r23; @%p2 bra JD;
-    \\  mad.lo.s32 %r18,%r17,%r8,%r13; mul.lo.s32 %r18,%r18,%r9; add.u32 %r18,%r18,%r15;
+    \\  mad.lo.s32 %r18,%r35,%r8,%r13; mul.lo.s32 %r18,%r18,%r9; add.u32 %r18,%r18,%r15;
     \\  mul.wide.u32 %rd9,%r18,2; add.s64 %rd10,%rd2,%rd9;   // f16 K (*2)
     \\  ld.global.v2.u32 {%r32,%r33},[%rd10];                // 4 halfs
     \\  mov.b32 {%hs0,%hs1},%r32; cvt.f32.f16 %f24,%hs0; cvt.f32.f16 %f25,%hs1;
@@ -4054,7 +4072,13 @@ pub const attn_split_f16_ptx: [:0]const u8 = ptx.preamble ++
     \\  mul.f32 %f21,%f21,%f8; fma.rn.f32 %f21,%f9,%f25,%f21;
     \\  mul.f32 %f22,%f22,%f8; fma.rn.f32 %f22,%f9,%f26,%f22;
     \\  mul.f32 %f23,%f23,%f8; fma.rn.f32 %f23,%f9,%f27,%f23;
-    \\  add.u32 %r17,%r17,1; bra JLOOP;
+    \\  add.u32 %r17,%r17,1;
+    \\  add.u32 %r35,%r35,1;
+    \\  setp.eq.u32 %p4,%r34,0; @%p4 bra RNEXT;
+    \\  setp.lt.u32 %p4,%r35,%r34; @%p4 bra RNEXT;
+    \\  mov.u32 %r35,0;
+    \\RNEXT:
+    \\  bra JLOOP;
     \\JD:
     \\  add.u32 %r24,%r9,4; mul.lo.s32 %r25,%r27,%r24;
     \\  mul.wide.u32 %rd17,%r25,4; add.s64 %rd18,%rd4,%rd17;
@@ -4078,7 +4102,7 @@ pub const attn_split_q8_ptx: [:0]const u8 = ptx.preamble ++
     \\  .param .u32 u0,.param .u32 u1,.param .u32 u2,.param .u32 u3,.param .u32 u4,.param .u32 u5,.param .f32 f0,.param .f32 f1)
     \\{
     \\  .reg .pred %p<5>;
-    \\  .reg .b32 %r<40>;
+    \\  .reg .b32 %r<42>;
     \\  .reg .f32 %f<40>;
     \\  .reg .b16 %hs<2>;
     \\  .reg .b64 %rd<24>;
@@ -4089,7 +4113,9 @@ pub const attn_split_q8_ptx: [:0]const u8 = ptx.preamble ++
     \\  ld.param.u32 %r5,[u0];                // kv_len0
     \\  ld.param.u32 %r6,[u1];                // heads
     \\  ld.param.u32 %r26,[u4];               // nsplit
-    \\  ld.param.u32 %r30,[u5];               // seq_q
+    \\  ld.param.u32 %r30,[u5];               // seq_q | ring<<16
+    \\  shr.u32 %r37,%r30,16;               // ring (0 = linear)
+    \\  and.b32 %r30,%r30,0xffff;            // seq_q
     \\  mul.lo.s32 %r7,%r6,%r26;              // heads*nsplit warps per query
     \\  mul.lo.s32 %r31,%r7,%r30;
     \\  setp.ge.u32 %p1,%r27,%r31; @%p1 bra END;
@@ -4114,6 +4140,10 @@ pub const attn_split_q8_ptx: [:0]const u8 = ptx.preamble ++
     \\  add.u32 %r22,%r22,%r26; sub.u32 %r22,%r22,1; div.u32 %r22,%r22,%r26; // chunk = ceil(span/nsplit)
     \\  mad.lo.s32 %r17,%r21,%r22,%r16;       // kv0 = kv_start + split_i*chunk
     \\  add.u32 %r23,%r17,%r22; min.u32 %r23,%r23,%r5; // kv1
+    \\  mov.u32 %r38,%r17;               // row index for key j
+    \\  setp.eq.u32 %p4,%r37,0; @%p4 bra RINIT;
+    \\  rem.u32 %r38,%r17,%r37;
+    \\RINIT:
     \\  div.u32 %r12,%r6,%r8;                 // group
     \\  div.u32 %r13,%r10,%r12;               // kv head
     \\  // q fragment (f32): q[(t*heads + h)*hd + lane*4 ..][4]
@@ -4127,7 +4157,7 @@ pub const attn_split_q8_ptx: [:0]const u8 = ptx.preamble ++
     \\  mov.f32 %f20,0f00000000; mov.f32 %f21,0f00000000; mov.f32 %f22,0f00000000; mov.f32 %f23,0f00000000; // acc
     \\JLOOP:
     \\  setp.ge.u32 %p2,%r17,%r23; @%p2 bra JD;
-    \\  mad.lo.s32 %r18,%r17,%r8,%r13; mul.lo.s32 %r18,%r18,%r9; add.u32 %r18,%r18,%r15;
+    \\  mad.lo.s32 %r18,%r38,%r8,%r13; mul.lo.s32 %r18,%r18,%r9; add.u32 %r18,%r18,%r15;
     \\  shr.u32 %r35,%r18,5; mul.wide.u32 %rd9,%r35,34; add.s64 %rd10,%rd2,%rd9;   // K block
     \\  ld.global.b16 %hs0,[%rd10]; cvt.f32.f16 %f31,%hs0;   // block scale d
     \\  add.s64 %rd12,%rd10,%rd21;
@@ -4162,7 +4192,13 @@ pub const attn_split_q8_ptx: [:0]const u8 = ptx.preamble ++
     \\  mul.f32 %f21,%f21,%f8; fma.rn.f32 %f21,%f9,%f25,%f21;
     \\  mul.f32 %f22,%f22,%f8; fma.rn.f32 %f22,%f9,%f26,%f22;
     \\  mul.f32 %f23,%f23,%f8; fma.rn.f32 %f23,%f9,%f27,%f23;
-    \\  add.u32 %r17,%r17,1; bra JLOOP;
+    \\  add.u32 %r17,%r17,1;
+    \\  add.u32 %r38,%r38,1;
+    \\  setp.eq.u32 %p4,%r37,0; @%p4 bra RNEXT;
+    \\  setp.lt.u32 %p4,%r38,%r37; @%p4 bra RNEXT;
+    \\  mov.u32 %r38,0;
+    \\RNEXT:
+    \\  bra JLOOP;
     \\JD:
     \\  add.u32 %r24,%r9,4; mul.lo.s32 %r25,%r27,%r24;
     \\  mul.wide.u32 %rd17,%r25,4; add.s64 %rd18,%rd4,%rd17;

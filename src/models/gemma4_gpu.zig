@@ -244,7 +244,7 @@ pub const VulkanLM = struct {
             ctx.tensorDestroy(&self.freqs_local);
         }
 
-        const ones = try gpa.alloc(f32, @max(cfg.head_dim_global, cfg.head_dim_local));
+        const ones = try gpa.alloc(f32, @max(@max(cfg.head_dim_global, cfg.head_dim_local), if (cfg.embed_norm) cfg.hidden else 0));
         defer gpa.free(ones);
         @memset(ones, 1.0);
         self.ones = try ctx.tensorCreate(ones.len * 4);
@@ -585,10 +585,21 @@ pub const VulkanLM = struct {
         try kvmod.checkRoom(self.remaining(), embeds.len / self.cfg.hidden);
         _ = grid_w;
         _ = grid_h;
-        const n = embeds.len / self.cfg.hidden;
-        std.debug.assert(n >= 1 and n <= self.cfg.maxBatch() and n <= self.remaining());
+        const cfg = self.cfg;
+        const n = embeds.len / cfg.hidden;
+        if (cfg.variant == .muse_glimmer) {
+            var off: usize = 0;
+            while (off < n) {
+                try bnd.check(self);
+                const k: usize = @min(prefill_chunk, n - off);
+                try self.forwardRows(embeds[off * cfg.hidden ..][0 .. k * cfg.hidden], .none);
+                off += k;
+            }
+            return;
+        }
+        std.debug.assert(n >= 1 and n <= cfg.maxBatch() and n <= self.remaining());
         try bnd.check(self);
-        try self.growLocalRing(localRingMax(self.cfg));
+        try self.growLocalRing(localRingMax(cfg));
         try self.ensureBufRows(n);
         self.bidir_end = self.len + n;
         defer self.bidir_end = 0;
@@ -681,7 +692,11 @@ pub const VulkanLM = struct {
         while (if (out == .none) try it.next(self) else it.nextUnchecked()) |c| {
             const xs = x[0 .. c.len * cfg.hidden];
             try qwen3.embedTokens(self.lm.embed, ids[c.start..][0..c.len], xs);
-            for (xs) |*v| v.* *= scale;
+            if (cfg.embed_norm) {
+                ops.norm.rmsNormUnit(xs, xs, cfg.hidden, cfg.rms_eps);
+            } else {
+                for (xs) |*v| v.* *= scale;
+            }
             try self.forwardRows(xs, if (c.start + c.len == ids.len) out else .none);
         }
     }
@@ -743,7 +758,11 @@ pub const VulkanLM = struct {
                 }
                 if (sp.on_host) try self.hiddenToDevice(n);
             }
-            try transformer_gpu.decoderLayer(transformer.gemma4_spec, self, layer, l, n, pos0);
+            if (cfg.attn_gate) {
+                try transformer_gpu.decoderLayer(transformer.muse_glimmer_spec, self, layer, l, n, pos0);
+            } else {
+                try transformer_gpu.decoderLayer(transformer.gemma4_spec, self, layer, l, n, pos0);
+            }
         }
         if (self.split) |*sp| if (sp.on_host) try self.hiddenToDevice(n);
         if (out != .none) {
@@ -806,8 +825,9 @@ pub const VulkanLM = struct {
 
     fn layerDeviceBytes(layer: anytype) usize {
         const v_bytes = if (layer.v) |w| w.bytes.len else 0;
+        const g_bytes = if (layer.attn_gate) |w| w.bytes.len else 0;
         return layer.q.bytes.len + layer.k.bytes.len + v_bytes + layer.o.bytes.len +
-            layer.gate.bytes.len + layer.up.bytes.len + layer.down.bytes.len;
+            layer.gate.bytes.len + layer.up.bytes.len + layer.down.bytes.len + g_bytes;
     }
 
     pub fn layerWeightBytes(self: *VulkanLM, l: usize) usize {
@@ -839,6 +859,7 @@ pub const VulkanLM = struct {
         for ([_][]const u8{ layer.q.bytes, layer.k.bytes, layer.o.bytes, layer.gate.bytes, layer.up.bytes, layer.down.bytes }) |w|
             self.be.evictWeightBytes(w);
         if (layer.v) |w| self.be.evictWeightBytes(w.bytes);
+        if (layer.attn_gate) |w| self.be.evictWeightBytes(w.bytes);
         sp.on_gpu[l] = false;
         sp.n_cpu += 1;
         std.log.debug("[offload] layer {d} -> CPU at ctx {d} ({d}/{d} on CPU)", .{ l, self.len, sp.n_cpu, self.cfg.n_layers });
@@ -1015,13 +1036,20 @@ pub const VulkanLM = struct {
         const cfg = self.cfg;
         const ctx = self.be;
         const global = cfg.isGlobal(l);
+        const no_rope = cfg.nope_global and global;
         const freqs = if (global) self.freqs_global else self.freqs_local;
         const sin_off = if (global) self.sin_off_global else self.sin_off_local;
         const hd = cfg.headDim(l);
         if (seq == 1) ctx.independent(2);
-        try ctx.opNormRope(self.bufs.q, self.bufs.q, try nbuf(ctx, layer.q_norm), freqs, .{ .rows = seq * cfg.n_heads, .dim = hd, .heads = cfg.n_heads, .pairs = hd / 2, .sin_off = sin_off, .eps = cfg.rms_eps, .pos0 = self.len });
         const k_out = (try self.kvOut(l, seq))[0];
-        try ctx.opNormRope(k_out, k_out, try nbuf(ctx, layer.k_norm), freqs, .{ .rows = seq * cfg.nKv(l), .dim = hd, .heads = cfg.nKv(l), .pairs = hd / 2, .sin_off = sin_off, .eps = cfg.rms_eps, .pos0 = self.len });
+        if (no_rope) {
+            try ctx.opElt(.rmsnorm, self.bufs.q, self.bufs.q, try nbuf(ctx, layer.q_norm), null, .{ .u0 = @intCast(seq * cfg.n_heads), .u1 = @intCast(hd), .f0 = cfg.rms_eps }, seq * cfg.n_heads, 1, 1);
+            try ctx.opElt(.rmsnorm, k_out, k_out, try nbuf(ctx, layer.k_norm), null, .{ .u0 = @intCast(seq * cfg.nKv(l)), .u1 = @intCast(hd), .f0 = cfg.rms_eps }, seq * cfg.nKv(l), 1, 1);
+            return;
+        }
+        const interleaved = cfg.variant == .muse_glimmer;
+        try ctx.opNormRope(self.bufs.q, self.bufs.q, try nbuf(ctx, layer.q_norm), freqs, .{ .rows = seq * cfg.n_heads, .dim = hd, .heads = cfg.n_heads, .pairs = hd / 2, .sin_off = sin_off, .eps = cfg.rms_eps, .pos0 = self.len, .interleaved = interleaved });
+        try ctx.opNormRope(k_out, k_out, try nbuf(ctx, layer.k_norm), freqs, .{ .rows = seq * cfg.nKv(l), .dim = hd, .heads = cfg.nKv(l), .pairs = hd / 2, .sin_off = sin_off, .eps = cfg.rms_eps, .pos0 = self.len, .interleaved = interleaved });
     }
 
     /// RMS over each head with no learned weight. V is not rotated.
@@ -1049,7 +1077,7 @@ pub const VulkanLM = struct {
         const b = &self.bufs;
         const window: usize = if (cfg.isGlobal(l)) 0 else cfg.sliding_window;
         const ns: usize = if (seq == 1) nsplit else nsplit_prefill;
-        try self.kv.attend(self.be, l, b.q, b.attn, b.attn_scratch, pos0 + 1, seq, cfg.n_heads, cfg.nKv(l), cfg.headDim(l), ns, transformer.gemma4_spec.attn_scale.?, window, self.bidir_end);
+        try self.kv.attend(self.be, l, b.q, b.attn, b.attn_scratch, pos0 + 1, seq, cfg.n_heads, cfg.nKv(l), cfg.headDim(l), ns, cfg.attn_scale, window, self.bidir_end);
     }
 
     pub fn projectO(self: *VulkanLM, l: usize, layer: anytype, seq: usize) !void {
@@ -1059,7 +1087,7 @@ pub const VulkanLM = struct {
 
     pub fn postAttnNorm(self: *VulkanLM, layer: anytype, seq: usize) !void {
         const b = &self.bufs;
-        try self.be.opAddRmsNorm(b.t, null, try nbuf(self.be, layer.post_attn_norm), b.t, seq, self.cfg.hidden, self.cfg.rms_eps);
+        try self.be.opAddRmsNorm(b.t, null, try nbuf(self.be, layer.post_attn_norm), b.t, seq, self.cfg.hidden, self.cfg.post_norm_eps);
     }
 
     /// Deferred into the next `hiddenNorm`, which adds it in the same dispatch.
@@ -1096,7 +1124,7 @@ pub const VulkanLM = struct {
 
     pub fn postFfnNorm(self: *VulkanLM, layer: anytype, seq: usize) !void {
         const b = &self.bufs;
-        try self.be.opAddRmsNorm(b.t, null, try nbuf(self.be, layer.post_ffn_norm), b.t, seq, self.cfg.hidden, self.cfg.rms_eps);
+        try self.be.opAddRmsNorm(b.t, null, try nbuf(self.be, layer.post_ffn_norm), b.t, seq, self.cfg.hidden, self.cfg.post_norm_eps);
     }
 
     /// The whole layer output, residual included, times the layer's scalar.
@@ -1105,6 +1133,14 @@ pub const VulkanLM = struct {
         try self.flushResidual(seq);
         const n = seq * self.cfg.hidden;
         try self.be.opElt(.scale_f32, self.bufs.x, self.bufs.x, null, null, .{ .u0 = @intCast(n), .f0 = layer.out_scale }, n, 1, 1);
+    }
+    pub fn projectAttnGate(self: *VulkanLM, l: usize, layer: anytype, seq: usize) !void {
+        _ = l;
+        try self.lin.linear(self.lin_plan, self.bufs.gate, 0, self.bufs.normed, seq, layer.attn_gate.?);
+    }
+    pub fn gateAttn(self: *VulkanLM, l: usize, seq: usize) !void {
+        const n = seq * self.cfg.qDim(l);
+        try self.be.opElt(.sigmoid_mul, self.bufs.attn, self.bufs.gate, null, null, .{ .u0 = @intCast(n) }, n, 1, 1);
     }
 };
 

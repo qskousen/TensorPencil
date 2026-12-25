@@ -86,6 +86,37 @@ pub fn applyInterleaved(x: []f32, freqs: Freqs, seq: usize, n_heads: usize, head
     }
 }
 
+/// Apply interleaved-pair rotation in place at absolute positions
+/// `pos0 .. pos0 + seq` (cached prefill/decode). Same pairs as
+/// `applyInterleaved`, with the position offset the cached paths need.
+pub fn applyInterleavedAt(
+    x: []f32,
+    freqs: Freqs,
+    pos0: usize,
+    seq: usize,
+    n_heads: usize,
+    head_dim: usize,
+) void {
+    const half = head_dim / 2;
+    std.debug.assert(freqs.half == half);
+    std.debug.assert(x.len == seq * n_heads * head_dim);
+    for (0..seq) |p| {
+        const row = pos0 + p;
+        std.debug.assert((row + 1) * half <= freqs.cos.len);
+        const cos = freqs.cos[row * half ..][0..half];
+        const sin = freqs.sin[row * half ..][0..half];
+        for (0..n_heads) |h| {
+            const base = (p * n_heads + h) * head_dim;
+            for (0..half) |i| {
+                const x0 = x[base + 2 * i];
+                const x1 = x[base + 2 * i + 1];
+                x[base + 2 * i] = x0 * cos[i] - x1 * sin[i];
+                x[base + 2 * i + 1] = x0 * sin[i] + x1 * cos[i];
+            }
+        }
+    }
+}
+
 /// Half-split ("rotate half") frequency table for Qwen/Llama-style RoPE:
 /// freq_i = pos * theta^(-2i/head_dim), i in [0, head_dim/2).
 pub fn rotateHalfFreqs(gpa: std.mem.Allocator, seq: usize, head_dim: usize, theta: f64) !Freqs {
@@ -180,7 +211,10 @@ pub fn rotateHalfFreqsFactored(
     freq_factors: ?[]const f32,
 ) !Freqs {
     const half = head_dim / 2;
-    if (freq_factors) |ff| std.debug.assert(ff.len == half);
+    // An empty slice means "no factors", like null: a model that doesn't ship
+    // rope_freqs.weight leaves the field empty rather than optional.
+    const factors: ?[]const f32 = if (freq_factors) |ff| if (ff.len == 0) null else ff else null;
+    if (factors) |ff| std.debug.assert(ff.len == half);
     const cos = try gpa.alloc(f32, seq * half);
     errdefer gpa.free(cos);
     const sin = try gpa.alloc(f32, seq * half);
@@ -188,7 +222,7 @@ pub fn rotateHalfFreqsFactored(
     for (0..seq) |p| {
         for (0..half) |i| {
             const inv = 1.0 / std.math.pow(f64, theta, @as(f64, @floatFromInt(2 * i)) / @as(f64, @floatFromInt(head_dim)));
-            const ff: f64 = if (freq_factors) |f| f[i] else 1.0;
+            const ff: f64 = if (factors) |f| f[i] else 1.0;
             const angle = @as(f64, @floatFromInt(p)) * freq_scale * (inv / ff);
             cos[p * half + i] = @floatCast(@cos(angle));
             sin[p * half + i] = @floatCast(@sin(angle));

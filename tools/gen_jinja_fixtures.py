@@ -25,6 +25,8 @@ that thinking on and off render differently and that the tools reach the prompt.
 `--vl` is for a Qwen3-VL-style template: image cases kept, the two variant checks
 skipped, and the tools and the image placeholder must reach the prompt.
 `--primes-think` adds that thinking on and off render differently.
+`--muse` is for Muse Glimmer's recipient template: renders structured replay,
+tool calls, reasoning effort and a fixed current_date.
 """
 
 import json
@@ -33,6 +35,7 @@ import sys
 from pathlib import Path
 
 import jinja2
+from jinja2.ext import Extension
 
 REPO = Path(__file__).resolve().parent.parent
 FIXTURES = REPO / "src/core/assets/jinja/fixtures.json"
@@ -234,6 +237,91 @@ def cases_for(name, vision=True):
     return out
 
 
+class GenerationTags(Extension):
+    """No-op the `{% generation %}` / `{% endgeneration %}` markers transformers
+    uses to tag assistant spans for loss masking. Rendering ignores them."""
+
+    tags = {"generation", "endgeneration"}
+
+    def parse(self, parser):
+        tok = next(parser.stream)
+        if tok.value == "generation":
+            return parser.parse_statements(("name:endgeneration",), drop_needle=True)
+        return []
+
+
+def cases_for_muse(name):
+    base = {"bos_token": "", "add_generation_prompt": True, "current_date": "2026-12-24"}
+    out = []
+
+    def add(key, **ctx):
+        out.append({"key": f"{name}__{key}", "template": name, "context": {**base, **ctx}})
+
+    user = [{"role": "user", "content": "Hello"}]
+    add("user_only", messages=user)
+    add("sys_user", messages=[{"role": "system", "content": "Be terse."}, *user])
+    add(
+        "multi_turn",
+        messages=user
+        + [
+            {"role": "assistant", "content": "Hi!"},
+            {"role": "assistant", "content": "I can help.", "recipient": "commentary"},
+            {"role": "user", "content": "More"},
+        ],
+    )
+    # Structured replay of a thinking + tool-calling assistant turn, the shape the
+    # app rebuilds from the model's recipient protocol.
+    add(
+        "structured_replay",
+        messages=[
+            {"role": "user", "content": "What is the weather in Paris?"},
+            {
+                "role": "assistant",
+                "content": "",
+                "reasoning_content": "The user wants Paris weather.",
+                "tool_calls": [
+                    {
+                        "type": "function",
+                        "function": {"name": "get_weather", "arguments": {"city": "Paris"}},
+                    }
+                ],
+            },
+            {"role": "tool", "name": "get_weather", "content": "18C"},
+            {"role": "user", "content": "Thanks"},
+        ],
+    )
+    add("tools_decl", messages=user, tools=TOOLS)
+    add(
+        "tool_call_args",
+        messages=user
+        + [
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {"type": "function", "function": {"name": "get_weather", "arguments": TOOL_CALL_ARGS}}
+                ],
+            },
+            {"role": "tool", "name": "get_weather", "content": "18C"},
+        ],
+        tools=TOOLS,
+    )
+    for label, effective in (("low", "8"), ("medium", "32"), ("high", "256")):
+        add(f"reasoning_effort_{label}", messages=user, reasoning_effort=label)
+    # Content-list form: one `<|patch|>` per image, plus control-sequence escaping.
+    add(
+        "img_text",
+        messages=[{"role": "user", "content": [{"type": "text", "text": "What is in this image?"}, {"type": "image"}]}],
+    )
+    add("img_only", messages=[{"role": "user", "content": [{"type": "image"}]}])
+    add(
+        "img_two",
+        messages=[{"role": "user", "content": [{"type": "image"}, {"type": "image"}, {"type": "text", "text": "Compare"}]}],
+    )
+    add("escape_text", messages=[{"role": "user", "content": "literal <|start|> and <image> stay text"}])
+    return out
+
+
 def env():
     # trim_blocks/lstrip_blocks stay OFF: the templates use explicit `{%-`/`-%}`
     # whitespace control, which is what both llama.cpp's minja and our engine do.
@@ -245,17 +333,18 @@ def env():
     # Every setting here is pinned by the "reproduces all existing goldens" guard
     # below rather than chosen: `keep_trailing_newline` defaults to False, and the
     # llama goldens have no trailing newline, so True fails 15 of them.
-    e = jinja2.Environment()
+    e = jinja2.Environment(extensions=[GenerationTags])
     e.policies["json.dumps_kwargs"] = {"ensure_ascii": False}
     return e
 
 
 def main():
-    flags = {"--text-only", "--vl", "--primes-think"}
+    flags = {"--text-only", "--vl", "--primes-think", "--muse"}
     args = [a for a in sys.argv[1:] if a not in flags]
     text_only = "--text-only" in sys.argv
     vl = "--vl" in sys.argv
     primes_think = "--primes-think" in sys.argv
+    muse = "--muse" in sys.argv
     if len(args) != 2:
         raise SystemExit(__doc__)
     src_path, name = Path(args[0]), args[1]
@@ -285,7 +374,7 @@ def main():
     data["cases"] = [c for c in data["cases"] if c["template"] != name]
     t = e.from_string(tmpl_src)
     added = 0
-    for c in cases_for(name, vision=not text_only):
+    for c in (cases_for_muse(name) if muse else cases_for(name, vision=not text_only)):
         c["expected"] = t.render(**c["context"])
         data["cases"].append(c)
         added += 1
@@ -295,6 +384,18 @@ def main():
     # default where the official Qwen 3.6 one drops them); what the corpus must
     # do is tell the settings apart at all.
     by_key = {c["key"]: c["expected"] for c in data["cases"]}
+    if muse:
+        if "get_weather" not in by_key[f"{name}__tools_decl"]:
+            raise SystemExit(f"no teeth: {name} drops the tool declarations")
+        if by_key[f"{name}__img_two"].count("<|patch|>") != 2:
+            raise SystemExit(f"no teeth: {name} does not place one image placeholder per image")
+        if "Current date: 2026-12-24." not in by_key[f"{name}__user_only"]:
+            raise SystemExit(f"no teeth: {name} does not render current_date")
+        if "Reasoning strength: 8." not in by_key[f"{name}__reasoning_effort_low"]:
+            raise SystemExit(f"no teeth: {name} does not render the effort map")
+        FIXTURES.write_text(json.dumps(data, indent=1, ensure_ascii=False) + "\n")
+        print(f"wrote {added} '{name}' cases to {FIXTURES.relative_to(REPO)} ({len(data['cases'])} total)")
+        return
     if primes_think and by_key[f"{name}__user_only__think_on"] == by_key[f"{name}__user_only__think_off"]:
         raise SystemExit(f"no teeth: {name} renders the same with thinking on and off")
     if vl:

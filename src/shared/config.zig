@@ -589,7 +589,8 @@ pub const Expander = struct {
 /// None asks for quality words ("masterpiece", "8k"): those belong in the prefix
 /// the user writes once, not in every expansion.
 const builtin_expanders = [_]struct { []const u8, PromptStyle, []const u8 }{
-    .{ "Tags, detailed", .tags,
+    .{
+        "Tags, detailed", .tags,
         "You write prompts for an image model that reads comma-separated tags. " ++
             "Turn the idea you are given into one line of 20 to 35 short, concrete tags, " ++
             "in this order: the subject, their pose and action, clothing and details, " ++
@@ -597,13 +598,15 @@ const builtin_expanders = [_]struct { []const u8, PromptStyle, []const u8 }{
             "no quality words, no tags for things that are not in the picture. " ++
             "Reply with the tags only.",
     },
-    .{ "Tags, concise", .tags,
+    .{
+        "Tags, concise", .tags,
         "You write prompts for an image model that reads comma-separated tags. " ++
             "Turn the idea you are given into one line of 8 to 15 short, concrete tags " ++
             "covering the subject, the setting, the lighting and the mood. No sentences " ++
             "and no quality words. Reply with the tags only.",
     },
-    .{ "Prose, cinematic", .prose,
+    .{
+        "Prose, cinematic", .prose,
         "You write prompts for an image model that reads natural language. Turn the " ++
             "idea you are given into a vivid description of one single image in three " ++
             "to five sentences: the subject and what they are doing, the setting, the " ++
@@ -611,7 +614,8 @@ const builtin_expanders = [_]struct { []const u8, PromptStyle, []const u8 }{
             "palette. Describe only what can be seen. Reply with the description only, " ++
             "with no title and no preamble.",
     },
-    .{ "Prose, plain", .prose,
+    .{
+        "Prose, plain", .prose,
         "You write prompts for an image model that reads natural language. Turn the " ++
             "idea you are given into one or two plain sentences saying exactly what is in " ++
             "the picture: the subject, what they are doing, and where. No embellishment " ++
@@ -1113,6 +1117,11 @@ pub const Config = struct {
     reasoning: bool = true,
     /// K2 Horizon reasoning mode. Other model families ignore it.
     reasoning_effort: ReasoningEffort = .high,
+    /// True when `reasoning_effort` came from the settings file or the user
+    /// control rather than the default; families whose own template has a
+    /// different default (Muse Glimmer: medium) only receive the effort when
+    /// this is set, so an unconfigured session uses the template default.
+    reasoning_effort_explicit: bool = false,
     /// Tell the model when an image it asked for finishes or fails, as a note
     /// in the transcript before the user's next message. Off means the image
     /// tool stays fire-and-forget: the model asks, and never learns what
@@ -2029,7 +2038,10 @@ pub const Config = struct {
         } else if (std.mem.eql(u8, key, "reasoning")) {
             self.reasoning = std.mem.eql(u8, val, "true");
         } else if (std.mem.eql(u8, key, "reasoning_effort")) {
-            if (ReasoningEffort.fromStr(val)) |e| self.reasoning_effort = e;
+            if (ReasoningEffort.fromStr(val)) |e| {
+                self.reasoning_effort = e;
+                self.reasoning_effort_explicit = true;
+            }
         } else if (std.mem.eql(u8, key, "gemma4_canonical_template")) {
             self.gemma4_canonical_template = std.mem.eql(u8, val, "true");
         } else if (std.mem.eql(u8, key, "qwen35_fixed_template")) {
@@ -2127,27 +2139,25 @@ pub const Config = struct {
 /// prompts and presets, folder memories, the output folder). Adding a field
 /// the engine reads means adding its name here, or the engine never sees it.
 pub const host_fields = [_][]const u8{
-    "llm_model",                 "vision_tower",              "diffusion_model",
-    "text_encoder",              "text_encoder_2",            "vae",
-    "taesd",
-    "loras",                     "steps",                     "width",
-    "height",                    "sampler",                   "scheduler",
-    "prompt_syntax",             "emphasis",                  "compat",
-    "preview",                   "taesd_size",                "vram_split",
-    "vram_limit_frac",           "llm_backend",               "diff_backend",
-    "vae_decode",                "hash_models",               "system_prompt",
-    "reasoning",
-    "reasoning_effort",          "image_tool_result",         "image_tool",
-    "gemma4_canonical_template",
-    "qwen35_fixed_template",     "weight_noise",              "weight_noise_curve",
-    "weight_noise_amount",       "kv_dtype",                  "weight_read",
-    "vision_budget",             "regen_cache_mb",            "max_new_tokens",
-    "sampling",                  "te_act",                    "dit_act",
-    "vae_act",                   "reasoning_markers",
-    "cond_noise",                "cond_noise_curve",          "cond_noise_amount",
-    "cond_noise_shape",          "cond_noise_keep_norm",      "cond_noise_negative",
-    "cond_steers",               "act_dirs",                  "act_scale",
-    "act_op",                    "act_curve",                 "act_keep_norm",
+    "llm_model",                 "vision_tower",          "diffusion_model",
+    "text_encoder",              "text_encoder_2",        "vae",
+    "taesd",                     "loras",                 "steps",
+    "width",                     "height",                "sampler",
+    "scheduler",                 "prompt_syntax",         "emphasis",
+    "compat",                    "preview",               "taesd_size",
+    "vram_split",                "vram_limit_frac",       "llm_backend",
+    "diff_backend",              "vae_decode",            "hash_models",
+    "system_prompt",             "reasoning",             "reasoning_effort",
+    "reasoning_effort_explicit", "image_tool_result",     "image_tool",
+    "gemma4_canonical_template", "qwen35_fixed_template", "weight_noise",
+    "weight_noise_curve",        "weight_noise_amount",   "kv_dtype",
+    "weight_read",               "vision_budget",         "regen_cache_mb",
+    "max_new_tokens",            "sampling",              "te_act",
+    "dit_act",                   "vae_act",               "reasoning_markers",
+    "cond_noise",                "cond_noise_curve",      "cond_noise_amount",
+    "cond_noise_shape",          "cond_noise_keep_norm",  "cond_noise_negative",
+    "cond_steers",               "act_dirs",              "act_scale",
+    "act_op",                    "act_curve",             "act_keep_norm",
 };
 
 /// `Config` cut down to `host_fields`, each with the type and default it has
@@ -2238,6 +2248,9 @@ test "PathBuf opt/set round-trips and reports empty as null" {
 
 test "Config.apply parses keys and tolerates junk" {
     var cfg: Config = .{};
+    try std.testing.expect(!cfg.reasoning_effort_explicit);
+    cfg.apply("reasoning_effort", "medium");
+    try std.testing.expect(cfg.reasoning_effort_explicit);
     cfg.apply("llm_model", "/a/b.gguf");
     cfg.apply("steps", "30");
     cfg.apply("preview", "latent2rgb");
@@ -3353,6 +3366,7 @@ test "HostSettings carries every host field and none of the client's" {
     cfg.system_prompt.set("be brief");
     cfg.reasoning = false;
     cfg.reasoning_effort = .low;
+    cfg.reasoning_effort_explicit = true;
     cfg.image_tool_result = false;
     cfg.image_tool = true;
     cfg.gemma4_canonical_template = true;
@@ -3549,7 +3563,6 @@ test "re-pairing a host under the name it already has takes the new token" {
         try std.testing.expectEqual(res.ok(), res.why().len == 0);
     }
 }
-
 
 test "nothing parses a Config without a big stack under it" {
     // `Config` is ~264 KB by value and std.json's `innerParse` builds a frame that

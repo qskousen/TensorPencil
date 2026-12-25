@@ -41,11 +41,9 @@ pub const VitGpu = struct {
         const cfg = self.vit.cfg;
         const np = cfg.side() * cfg.side();
         const scope = tower_gpu.Scope.begin(ctx);
+        defer scope.end(ctx, self.vit);
         var d: Dev = .{ .ctx = ctx, .cfg = cfg, .tl = try lin_gpu.Lin.init(gpa, ctx, lin_gpu.tower_max_out, 0, 0) };
-        defer {
-            d.deinit();
-            scope.end(ctx, self.vit);
-        }
+        defer d.deinit();
         const sizes = [_]usize{ np * cfg.dim, np * cfg.dim, np * @max(cfg.dim, cfg.ffn), np * cfg.dim, np * cfg.dim, np * cfg.dim, np * cfg.dim };
         inline for (.{ &d.b.x, &d.b.normed, &d.b.big, &d.b.t, &d.q, &d.k, &d.v }, sizes) |b, n| b.* = try ctx.tensorCreate(n * 4);
         return gemma_vit_dev.encode(&d, self.vit, io, gpa, rgb, width, height);

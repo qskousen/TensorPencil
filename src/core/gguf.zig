@@ -423,13 +423,16 @@ pub const Gguf = struct {
         const raw_infos = try alloc.alloc(Raw, @intCast(n_tensors));
         for (raw_infos) |*ri| {
             const raw_name = try r.str();
-            const n_dims = try r.int(u32);
-            if (n_dims > tensors.max_rank) return error.InvalidShape;
+            const n_dims_in = try r.int(u32);
+            if (n_dims_in > tensors.max_rank) return error.InvalidShape;
             var ne: [tensors.max_rank]u64 = @splat(1);
-            for (0..n_dims) |d| ne[d] = try r.int(u64);
+            for (0..n_dims_in) |d| ne[d] = try r.int(u64);
             const type_id = try r.int(u32);
             const offset = try r.int(u64);
 
+            // ggml ignores trailing unit dimensions; some writers pad every rank to 4.
+            var n_dims = n_dims_in;
+            while (n_dims > 1 and ne[n_dims - 1] == 1) n_dims -= 1;
             var dims: [tensors.max_rank]usize = @splat(0);
             for (0..n_dims) |d| {
                 const v = ne[n_dims - 1 - d]; // reverse to row-major order
@@ -719,6 +722,26 @@ const gemma4_layer_suffix_map = [_][2][]const u8{
     .{ "layer_output_scale.weight", "out_scale.weight" },
 };
 
+/// Muse Glimmer layer-tensor suffixes -> HF-style suffixes. Same Gemma
+/// sandwich-norm layout as Gemma 4, but with the attention output gate and no
+/// per-layer output scale.
+const muse_glimmer_layer_suffix_map = [_][2][]const u8{
+    .{ "attn_norm.weight", "input_layernorm.weight" },
+    .{ "attn_q.weight", "self_attn.q_proj.weight" },
+    .{ "attn_k.weight", "self_attn.k_proj.weight" },
+    .{ "attn_v.weight", "self_attn.v_proj.weight" },
+    .{ "attn_output.weight", "self_attn.o_proj.weight" },
+    .{ "attn_q_norm.weight", "self_attn.q_norm.weight" },
+    .{ "attn_k_norm.weight", "self_attn.k_norm.weight" },
+    .{ "attn_gate.weight", "self_attn.gate_proj.weight" },
+    .{ "post_attention_norm.weight", "post_attention_layernorm.weight" },
+    .{ "ffn_norm.weight", "pre_feedforward_layernorm.weight" },
+    .{ "post_ffw_norm.weight", "post_feedforward_layernorm.weight" },
+    .{ "ffn_gate.weight", "mlp.gate_proj.weight" },
+    .{ "ffn_up.weight", "mlp.up_proj.weight" },
+    .{ "ffn_down.weight", "mlp.down_proj.weight" },
+};
+
 /// Translate a llama.cpp tensor name to the HF-style name the model loaders
 /// use (prefix-less, e.g. "layers.3.self_attn.q_proj.weight"). The per-layer
 /// suffix map is `arch`-dependent (gemma3 differs from the Qwen/llama
@@ -766,6 +789,8 @@ pub fn canonicalName(alloc: std.mem.Allocator, raw: []const u8, arch: []const u8
             &gemma3_layer_suffix_map
         else if (std.mem.eql(u8, arch, "gemma4"))
             &gemma4_layer_suffix_map
+        else if (std.mem.eql(u8, arch, "muse-glimmer"))
+            &muse_glimmer_layer_suffix_map
         else
             &layer_suffix_map;
         for (map) |entry| {
@@ -1157,6 +1182,20 @@ test "canonical name translation" {
     try std.testing.expectEqualStrings(
         "layers.7.self_attn.o_proj.weight",
         try canonicalName(alloc, "blk.7.attn_output.weight", "gemma3"),
+    );
+
+    // Muse Glimmer: Gemma sandwich norms plus the attention output gate.
+    try std.testing.expectEqualStrings(
+        "layers.0.self_attn.gate_proj.weight",
+        try canonicalName(alloc, "blk.0.attn_gate.weight", "muse-glimmer"),
+    );
+    try std.testing.expectEqualStrings(
+        "layers.0.pre_feedforward_layernorm.weight",
+        try canonicalName(alloc, "blk.0.ffn_norm.weight", "muse-glimmer"),
+    );
+    try std.testing.expectEqualStrings(
+        "layers.0.post_feedforward_layernorm.weight",
+        try canonicalName(alloc, "blk.0.post_ffw_norm.weight", "muse-glimmer"),
     );
 }
 

@@ -102,6 +102,7 @@ pub fn decoderLayerQKV(comptime spec: LayerSpec, st: anytype, layer: anytype, l:
     try st.normInput(layer, seq);
     if (trace) traceBuf(st, "sub normed", st.bufs.normed, seq * st.cfg.hidden);
     try st.projectQKV(l, layer, seq);
+    if (comptime spec.attn_gate) try st.projectAttnGate(l, layer, seq);
     if (trace) {
         traceBuf(st, "sub q", st.bufs.q, seq * st.cfg.qDim(l));
         traceBuf(st, "sub k", st.bufs.k, seq * st.cfg.kvDim(l));
@@ -124,6 +125,7 @@ pub fn decoderLayerAttnMlp(comptime spec: LayerSpec, st: anytype, layer: anytype
     // --- Attention ---
     const trace = (comptime tracedStepper(@TypeOf(st.*))) and l == 0 and traceOn();
     try st.attention(l, seq, pos0);
+    if (comptime spec.attn_gate) try st.gateAttn(l, seq);
     if (trace) traceBuf(st, "sub attn_out", st.bufs.attn, seq * st.cfg.qDim(l));
     try st.projectO(l, layer, seq);
     if (trace) traceBuf(st, "sub proj_o", st.bufs.t, seq * st.cfg.hidden);

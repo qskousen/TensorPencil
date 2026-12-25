@@ -124,14 +124,23 @@ pub const Dev = struct {
 /// image-sized stays under the LLM and no cache entry outlives the caller's model.
 pub const Scope = struct {
     mark: Backend.ScratchMark,
+    pin_budget: u64,
 
     pub fn begin(be: *Backend) Scope {
+        // An LLM backend pins every weight (`pinAllWeights`). A one-off tower
+        // encode inside an LLM session must not pin its weights too: on a card
+        // where LLM + tower exceed VRAM, unpinned tower weights stream through
+        // the cache (each is used once per encode) instead of OOMing. Existing
+        // LLM pins stay pinned; restore the cap on the way out.
+        const saved = be.pin_budget;
+        be.freezeWeightPins();
         be.weightScopeBegin();
-        return .{ .mark = be.scratchMark() };
+        return .{ .mark = be.scratchMark(), .pin_budget = saved };
     }
 
     pub fn end(s: Scope, be: *Backend) void {
         be.weightScopeEnd();
+        be.pin_budget = s.pin_budget;
         be.releaseScratchGrown(s.mark);
     }
 };

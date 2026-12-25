@@ -142,13 +142,20 @@ fn small(ctx: *gpu.Context, w: []const f32) !Buf {
 /// context scratch it grew is freed, so nothing image-sized stays under the LLM.
 pub const Scope = struct {
     mark: gpu.Context.ScratchMark,
+    pin_budget: u64,
 
     pub fn begin(ctx: *gpu.Context) Scope {
-        return .{ .mark = ctx.scratchMark() };
+        // A tower encode inside a pin-all LLM session must not pin the tower's
+        // own weights: let them stream through the cache while the encode runs
+        // (used once per encode), and restore the LLM cap after.
+        const saved = ctx.pin_budget;
+        ctx.pin_budget = ctx.pinned_bytes;
+        return .{ .mark = ctx.scratchMark(), .pin_budget = saved };
     }
 
     pub fn end(s: Scope, ctx: *gpu.Context, model: anytype) void {
         evictModel(ctx, model);
+        ctx.pin_budget = s.pin_budget;
         ctx.releaseScratchGrown(s.mark);
     }
 };

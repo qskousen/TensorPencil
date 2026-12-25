@@ -4014,9 +4014,10 @@ pub const Backend = struct {
     /// (p - window, p], Gemma 3 local layers, and any future SWA arch. The
     /// bound is applied per query (kv_len0 + t), so it works for both a single
     /// decode row and a batched prefill.
-    /// `ring` (> 0) enables sliding-window ring addressing in the h256 kernel:
-    /// KV storage row = pos % ring (gemma3/gemma4 LOCAL layers, whose caches hold
-    /// only `ring` rows). 0 = linear addressing. Only hd==256 supports ring.
+    /// `ring` (> 0) enables sliding-window ring addressing:
+    /// KV storage row = pos % ring (gemma3/gemma4/muse-glimmer LOCAL layers, whose
+    /// caches hold only `ring` rows). 0 = linear addressing. The hd=128 kernels
+    /// carry the ring modulus in the high half of u5.
     pub fn opAttnDecode(self: *Backend, q: DeviceBuffer, k: DeviceBuffer, v: DeviceBuffer, out: DeviceBuffer, scratch: DeviceBuffer, kv_len0: usize, seq_q: usize, n_heads: usize, kv_heads: usize, hd: usize, nsplit: usize, scale: f32, window: usize, ring: usize, bidir: bool, kv_fmt: KvFmt) Error!void {
         self.ptic();
         defer self.ptoc(.attn);
@@ -4077,7 +4078,9 @@ pub const Backend = struct {
             const grid: u32 = @intCast((total + 255) / 256);
             self.ctx.launch(f_split, .{ grid, 1, 1 }, .{ 256, 1, 1 }, 0, &params) catch return error.CudaError;
         } else {
-            std.debug.assert(ring == 0); // ring addressing is only implemented for hd==256
+            // hd=128 (qwen prefill/decode and Muse Glimmer's local layers): the
+            // ring modulus rides in the high half of u5; 0 = linear addressing.
+            std.debug.assert(ring < (1 << 16) and seq_q < (1 << 16));
             const f_split = try self.eltFn(
                 switch (kv_fmt) {
                     .f32 => elt.attn_split_ptx,
@@ -4090,7 +4093,7 @@ pub const Backend = struct {
                     .q8_0 => "attn_split_q8",
                 },
             );
-            try self.eltLaunch(f_split, q, k, v, scratch, .{ @intCast(kv_len0), @intCast(n_heads), @intCast(kv_heads), @intCast(hd), @intCast(nsplit), @intCast(seq_q) }, .{ scale, @floatFromInt(window) }, total);
+            try self.eltLaunch(f_split, q, k, v, scratch, .{ @intCast(kv_len0), @intCast(n_heads), @intCast(kv_heads), @intCast(hd), @intCast(nsplit), @as(u32, @intCast(seq_q)) | (@as(u32, @intCast(ring)) << 16) }, .{ scale, @floatFromInt(window) }, total);
         }
         const f_merge = try self.eltFn(elt.attn_merge_ptx, "attn_merge");
         try self.eltLaunch(f_merge, scratch, out, null, null, .{ @intCast(seq_q * n_heads), @intCast(hd), @intCast(nsplit), 0, 0, 0 }, .{ 0, 0 }, seq_q * n_heads * hd);
@@ -11188,6 +11191,117 @@ test "attn decode sliding window matches CPU reference" {
     var worst_ring: f32 = 0;
     for (ref, got) |e, a| worst_ring = @max(worst_ring, @abs(e - a));
     try std.testing.expect(worst_ring <= 2e-3);
+}
+
+// Gated on a CUDA device: hd=128 ring addressing (Muse Glimmer local layers
+// and qwen-style sliding-window caches) across every KV format. The ring
+// modulus rides in the high half of u5; this exercises it when keys wrap.
+test "attn decode hd128 ring matches linear reference" {
+    const gpa = std.testing.allocator;
+    const be = try test_device.cudaBackend(gpa);
+    defer be.deinit();
+    const kvmod = @import("tp_core").kv_cache;
+
+    const heads = 4;
+    const kv_heads = 2;
+    const hd = 128;
+    const seq_q = 40;
+    const kv_len0 = 60; // committed prefix; query t sees absolute position kv_len0+t
+    const window = 24;
+    const ring = window + seq_q;
+    const kv_total = kv_len0 + seq_q;
+    const kv_dim = kv_heads * hd;
+    const nsp = 8;
+    const scale = 1.0 / @sqrt(@as(f32, hd));
+    var prng = std.Random.DefaultPrng.init(41);
+    const rand = prng.random();
+
+    const q = try gpa.alloc(f32, seq_q * heads * hd);
+    defer gpa.free(q);
+    const k_raw = try gpa.alloc(f32, kv_total * kv_dim);
+    defer gpa.free(k_raw);
+    const v_raw = try gpa.alloc(f32, kv_total * kv_dim);
+    defer gpa.free(v_raw);
+    for (q) |*x| x.* = rand.floatNorm(f32) * 0.3;
+    for (k_raw) |*x| x.* = rand.floatNorm(f32) * 0.3;
+    for (v_raw) |*x| x.* = rand.floatNorm(f32);
+
+    inline for (.{ .f32, .f16, .q8_0 }) |fmt| {
+        var cache = try kvmod.KvCache.init(gpa, 1, kv_total, kv_dim, fmt);
+        defer cache.deinit(gpa);
+        cache.write(0, k_raw, v_raw);
+        cache.commit(kv_total);
+        const k = cache.kView(0, 0);
+        const v = cache.vView(0, 0);
+
+        // CPU sliding-window causal reference over the cache's dequantized rows.
+        const ref = try gpa.alloc(f32, seq_q * heads * hd);
+        defer gpa.free(ref);
+        const scores = try gpa.alloc(f32, kv_total);
+        defer gpa.free(scores);
+        for (0..seq_q) |t| {
+            const klen = kv_len0 + t + 1;
+            const kv_start = if (klen > window) klen - window else 0;
+            for (0..heads) |h| {
+                const kvh = h / (heads / kv_heads);
+                var mx: f32 = -std.math.inf(f32);
+                for (kv_start..klen) |j| {
+                    var sacc: f32 = 0;
+                    for (0..hd) |c| sacc += q[(t * heads + h) * hd + c] * k[j * kv_dim + kvh * hd + c];
+                    scores[j] = sacc * scale;
+                    mx = @max(mx, scores[j]);
+                }
+                var den: f32 = 0;
+                for (kv_start..klen) |j| {
+                    scores[j] = @exp(scores[j] - mx);
+                    den += scores[j];
+                }
+                for (0..hd) |c| {
+                    var acc: f32 = 0;
+                    for (kv_start..klen) |j| acc += scores[j] * v[j * kv_dim + kvh * hd + c];
+                    ref[(t * heads + h) * hd + c] = acc / den;
+                }
+            }
+        }
+
+        // Ring layout: absolute position j at slot j % ring, same bytes the
+        // device cache stores.
+        const row_bytes = cache.kRowBytes(0, 0, 1).len;
+        const k_ring = try gpa.alloc(u8, ring * row_bytes);
+        defer gpa.free(k_ring);
+        const v_ring = try gpa.alloc(u8, ring * row_bytes);
+        defer gpa.free(v_ring);
+        for (0..kv_total) |j| {
+            const dst = (j % ring) * row_bytes;
+            @memcpy(k_ring[dst..][0..row_bytes], cache.kRowBytes(0, j, 1));
+            @memcpy(v_ring[dst..][0..row_bytes], cache.vRowBytes(0, j, 1));
+        }
+
+        const q_d = try be.tensorCreate(q.len * 4);
+        const k_d = try be.tensorCreate(k_ring.len);
+        const v_d = try be.tensorCreate(v_ring.len);
+        const o_d = try be.tensorCreate(q.len * 4);
+        const s_d = try be.tensorCreate(seq_q * heads * nsp * (hd + 4) * 4);
+        defer {
+            inline for (.{ q_d, k_d, v_d, o_d, s_d }) |b| {
+                var bb = b;
+                be.tensorDestroy(&bb);
+            }
+        }
+        try be.tensorUpload(q_d, std.mem.sliceAsBytes(q));
+        try be.tensorUpload(k_d, k_ring);
+        try be.tensorUpload(v_d, v_ring);
+        try be.opAttnDecode(q_d, k_d, v_d, o_d, s_d, kv_len0 + 1, seq_q, heads, kv_heads, hd, nsp, scale, window, ring, false, fmt);
+        const got = try gpa.alloc(f32, q.len);
+        defer gpa.free(got);
+        try be.tensorDownload(o_d, std.mem.sliceAsBytes(got));
+        var worst: f32 = 0;
+        for (ref, got) |e, a| worst = @max(worst, @abs(e - a));
+        if (worst > 5e-3) {
+            std.debug.print("hd128 ring {t}: worst abs err {d}\n", .{ fmt, worst });
+            return error.TestExpectedApproxEqAbs;
+        }
+    }
 }
 
 // Gated on a CUDA device: the bidirectional image-block path of the batched

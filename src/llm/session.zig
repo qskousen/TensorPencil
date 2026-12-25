@@ -176,7 +176,7 @@ pub var weight_noise_seed: u32 = 0;
 /// `weight noise arch list matches the steppers` in `engine/chat.zig` fails if the two
 /// drift. `llama` runs on the qwen3 stepper.
 pub fn archSupportsWeightNoise(arch: []const u8) bool {
-    for ([_][]const u8{ "gemma4", "gemma3", "qwen3", "qwen35", "llama" }) |a| if (std.mem.eql(u8, arch, a)) return true;
+    for ([_][]const u8{ "gemma4", "gemma3", "muse-glimmer", "qwen3", "qwen35", "llama" }) |a| if (std.mem.eql(u8, arch, a)) return true;
     return false;
 }
 

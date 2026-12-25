@@ -36,7 +36,7 @@ pub var eos: ?u32 = null;
 /// `gemma` is Gemma 3's `<start_of_turn>role\n...<end_of_turn>\n`; `gemma4` is
 /// Gemma 4's `<|turn>role\n...<turn|>\n` (roles system / user / model, each its
 /// own turn; the system turn also carries the `<|think|>` reasoning cue).
-pub const Family = enum { chatml, k2_horizon, gemma, gemma4 };
+pub const Family = enum { chatml, k2_horizon, gemma, gemma4, muse_glimmer };
 pub var family: Family = .chatml;
 /// Gemma: a user turn was opened by appendSystem (the system prefix) and the
 /// next appendUser continues it rather than starting a fresh turn.
@@ -52,6 +52,10 @@ pub var enable_thinking: bool = true;
 
 pub const ReasoningEffort = enum { low, medium, high };
 pub var reasoning_effort: ReasoningEffort = .high;
+/// Whether `reasoning_effort` was chosen explicitly (config key/CLI toggle).
+/// Untouched, a family whose template has its own default keeps it: Muse Glimmer
+/// defaults to medium, K2 keeps high.
+pub var reasoning_effort_explicit: bool = false;
 
 /// Turn reasoning on/off (process-global). Forward-looking: a new reasoning
 /// family just adds its markers to `reasoning` and its priming to
@@ -62,6 +66,14 @@ pub fn setThinking(on: bool) void {
 
 pub fn setReasoningEffort(effort: ReasoningEffort) void {
     reasoning_effort = effort;
+    reasoning_effort_explicit = true;
+}
+
+/// Set the family's default effort without marking it user-chosen, so a
+/// template with a different default (Muse Glimmer) can still supply it.
+pub fn setReasoningEffortDefault(effort: ReasoningEffort) void {
+    reasoning_effort = effort;
+    reasoning_effort_explicit = false;
 }
 
 /// A prompt's reasoning request, for a caller that builds one apart from the
@@ -167,6 +179,7 @@ pub fn reasoningForEffort(f: Family, effort: ReasoningEffort) ?Reasoning {
         },
         .gemma4 => .{ .open = "<|channel>thought", .close = "<channel|>" },
         .gemma => null,
+        .muse_glimmer => .{ .open = "to=self<|message|>", .close = "<|eom|><|start|>assistant to=user<|message|>" },
     };
 }
 
@@ -202,7 +215,7 @@ pub fn ownsReasoning(r: Reasoning) bool {
 }
 
 pub fn familySupportsReasoningEffort(f: Family) bool {
-    return f == .k2_horizon;
+    return f == .k2_horizon or f == .muse_glimmer;
 }
 
 pub fn supportsReasoningEffort() bool {
@@ -210,8 +223,24 @@ pub fn supportsReasoningEffort() bool {
 }
 
 pub fn templateReasoningEffort() ?[]const u8 {
-    if (!supportsReasoningEffort()) return null;
-    return @tagName(reasoning_effort);
+    return templateReasoningEffortFor(family, reasoning_effort, reasoning_effort_explicit);
+}
+
+/// The effort name handed to a template. `explicit = false` leaves Muse
+/// Glimmer's own template default (medium) in force; K2's default stays high
+/// for callers that pass their own effort (completions).
+pub fn templateReasoningEffortFor(f: Family, effort: ReasoningEffort, explicit: bool) ?[]const u8 {
+    if (!familySupportsReasoningEffort(f)) return null;
+    if (!explicit and f == .muse_glimmer) return "medium";
+    return @tagName(effort);
+}
+
+/// Muse Glimmer's non-thinking cue: prime the assistant's recipient at `user`
+/// (a `to=user<|message|>` header) so it answers directly instead of opening a
+/// `to=self` reasoning block. Other families prime their own empty thought in
+/// `openAssistantFor`.
+pub fn appendGenerationSuffixFor(tok: *const Tokenizer, gpa: std.mem.Allocator, think_on: bool, out: *std.ArrayList(u32)) !void {
+    if (family == .muse_glimmer and !think_on) try tok.encode(gpa, " to=user<|message|>", out);
 }
 
 /// Whether a given family supports a reasoning block (pure, lets the GUI probe
@@ -241,6 +270,7 @@ pub fn familyForArch(arch: []const u8) ?Family {
     if (std.mem.eql(u8, arch, "llama")) return .chatml;
     if (std.mem.eql(u8, arch, "gemma3")) return .gemma;
     if (std.mem.eql(u8, arch, "gemma4")) return .gemma4;
+    if (std.mem.eql(u8, arch, "muse-glimmer")) return .muse_glimmer;
     return null;
 }
 
@@ -257,6 +287,7 @@ pub fn archLabel(arch: []const u8) ?[]const u8 {
     if (std.mem.eql(u8, arch, "llama")) return "Llama";
     if (std.mem.eql(u8, arch, "gemma3")) return "Gemma 3";
     if (std.mem.eql(u8, arch, "gemma4")) return "Gemma 4";
+    if (std.mem.eql(u8, arch, "muse-glimmer")) return "Muse Glimmer";
     return null;
 }
 
@@ -264,7 +295,8 @@ pub fn archLabel(arch: []const u8) ?[]const u8 {
 /// GUI offers a tower slot only for these; the session loader warns and drops a
 /// tower configured for any other.
 pub fn archHasVision(arch: []const u8) bool {
-    return std.mem.eql(u8, arch, "qwen35") or std.mem.eql(u8, arch, "gemma3") or std.mem.eql(u8, arch, "gemma4");
+    return std.mem.eql(u8, arch, "qwen35") or std.mem.eql(u8, arch, "gemma3") or
+        std.mem.eql(u8, arch, "gemma4") or std.mem.eql(u8, arch, "muse-glimmer");
 }
 
 /// The LLM architecture a vision tower's `projector_type` serves, null for a
@@ -274,6 +306,7 @@ pub fn archForProjector(projector: []const u8) ?[]const u8 {
     if (std.mem.eql(u8, projector, "gemma3")) return "gemma3";
     if (std.mem.eql(u8, projector, "gemma4uv") or std.mem.eql(u8, projector, "gemma4v")) return "gemma4";
     if (std.mem.eql(u8, projector, "qwen3vl_merger")) return "qwen35";
+    if (std.mem.eql(u8, projector, "muse-glimmer") or std.mem.eql(u8, projector, "muse-glimmer-1.5")) return "muse-glimmer";
     return null;
 }
 
@@ -335,8 +368,9 @@ pub fn appendSystem(tok: *const Tokenizer, gpa: std.mem.Allocator, text_opt: ?[]
 pub fn appendSystemFor(tok: *const Tokenizer, gpa: std.mem.Allocator, text_opt: ?[]const u8, think: Think, out: *std.ArrayList(u32)) !void {
     // Nothing to emit, so emit nothing -- not even the BOS below. gemma4 with
     // thinking on is the one case that still wants a turn with no system text
-    // (it holds just the cue); gemma4 with thinking off wants none either.
-    if (text_opt == null and !(family == .gemma4 and think.on)) return;
+    // (it holds just the cue); Muse's canonical system turn always carries its
+    // preamble/recipient block even when no user system text exists.
+    if (text_opt == null and !(family == .gemma4 and think.on) and family != .muse_glimmer) return;
     const text = text_opt orelse "";
     try appendBosIfStart(gpa, out);
     switch (family) {
@@ -361,6 +395,34 @@ pub fn appendSystemFor(tok: *const Tokenizer, gpa: std.mem.Allocator, text_opt: 
             try tok.encode(gpa, text, out);
             try tok.encode(gpa, "<turn|>\n", out);
         },
+        .muse_glimmer => {
+            // Hand-glue fallback: mirror the canonical template's system turn
+            // (preamble, cutoff, user instructions, reasoning strength, valid
+            // recipients) rather than wrapping only the user text; the render-
+            // driven path uses the full template and supplies the current date.
+            try tok.encode(gpa, "<|start|>system<|message|>", out);
+            // Same effort resolution as the template path: an untouched Muse
+            // session gets the template's own medium default, explicit settings
+            // and per-call efforts win. No-think only primes the recipient.
+            const effort_name = templateReasoningEffortFor(.muse_glimmer, think.effort, reasoning_effort_explicit) orelse "medium";
+            const strength: u32 = if (std.mem.eql(u8, effort_name, "low")) 8 else if (std.mem.eql(u8, effort_name, "xhigh")) 512 else if (std.mem.eql(u8, effort_name, "high")) 256 else 32;
+            var buf: [1024]u8 = undefined;
+            const head = try std.mem.print(&buf, "You are an open source large language model trained by Meta Superintelligence Labs\n\n" ++
+                "Knowledge cutoff: 2026-02-28.\n\n", .{});
+            try tok.encode(gpa, head, out);
+            if (text.len > 0) {
+                try tok.encode(gpa, text, out);
+                try tok.encode(gpa, "\n\n", out);
+            }
+            const tail = try std.mem.print(&buf, "Reasoning strength: {d}.\n\n" ++
+                "Use the appropriate recipient for each message:\n\n" ++
+                "- \"self\": private reasoning and tool planning.\n" ++
+                "- \"commentary\": user-visible intermediate updates while the assistant will continue working, including messages sent to the user before or between tool calls.\n" ++
+                "- \"user\": messages that end the assistant turn, such as a completed response or clarification question that waits for the user's reply; do not use for pre-tool updates or partial responses.\n\n" ++
+                "# Valid recipients: \"self\", \"commentary\", \"user\".", .{strength});
+            try tok.encode(gpa, tail, out);
+            try tok.encode(gpa, "<|eot|>", out);
+        },
     }
 }
 
@@ -380,6 +442,11 @@ pub fn appendUser(tok: *const Tokenizer, gpa: std.mem.Allocator, text: []const u
             gemma_user_open = false;
             try tok.encode(gpa, text, out);
             try tok.encode(gpa, "<turn|>\n", out);
+        },
+        .muse_glimmer => {
+            try tok.encode(gpa, "<|start|>user<|message|>", out);
+            try tok.encode(gpa, text, out);
+            try tok.encode(gpa, "<|eot|>", out);
         },
     }
 }
@@ -439,6 +506,20 @@ pub fn appendUserSegments(tok: *const Tokenizer, gpa: std.mem.Allocator, segment
             try out.append(gpa, newline);
         },
         .k2_horizon => return error.ImagesUnsupported,
+        .muse_glimmer => {
+            try tok.encode(gpa, "<|start|>user<|message|>", out);
+            const pad_id = tok.specialId("<|patch|>") orelse tok.pad;
+            for (segments) |seg| switch (seg) {
+                .text => |t| try tok.encode(gpa, t, out),
+                .image => |im| {
+                    try tok.encode(gpa, "<|image_start|>", out);
+                    try image_rows.append(gpa, out.items.len);
+                    try out.appendNTimes(gpa, pad_id, im.grid_w * im.grid_h);
+                    try tok.encode(gpa, "<|image_end|>", out);
+                },
+            };
+            try tok.encode(gpa, "<|eot|>", out);
+        },
     }
 }
 
@@ -503,6 +584,12 @@ pub fn openAssistantFor(tok: *const Tokenizer, gpa: std.mem.Allocator, think: Th
             // <|channel>thought ... <channel|> (cued by <|think|> in the system).
             if (!think.on) try tok.encode(gpa, "<|channel>thought\n<channel|>", out);
         },
+        .muse_glimmer => {
+            if (think.on)
+                try tok.encode(gpa, "<|start|>assistant", out)
+            else
+                try tok.encode(gpa, "<|start|>assistant to=user<|message|>", out);
+        },
     }
 }
 
@@ -510,7 +597,7 @@ pub fn openAssistantFor(tok: *const Tokenizer, gpa: std.mem.Allocator, think: Th
 /// stop token itself is never appended by the engine).
 pub fn closeAssistant(gpa: std.mem.Allocator, out: *std.ArrayList(u32)) !void {
     try out.append(gpa, turn_end);
-    try out.append(gpa, newline);
+    if (family != .muse_glimmer) try out.append(gpa, newline);
 }
 
 /// One parsed piece of an interactive chat line: literal text or an
@@ -668,6 +755,16 @@ test "reasoning descriptor is family-scoped" {
     setFamily(.gemma);
     try std.testing.expect(!supportsThinking());
     try std.testing.expectEqual(@as(?Reasoning, null), reasoning());
+
+    setFamily(.muse_glimmer);
+    try std.testing.expect(supportsThinking());
+    try std.testing.expect(supportsReasoningEffort());
+    try std.testing.expectEqualStrings("to=self<|message|>", reasoning().?.open);
+    try std.testing.expectEqualStrings("<|eom|><|start|>assistant to=user<|message|>", reasoning().?.close);
+    try std.testing.expectEqual(Family.muse_glimmer, familyForArch("muse-glimmer").?);
+    try std.testing.expectEqualStrings("Muse Glimmer", archLabel("muse-glimmer").?);
+    try std.testing.expect(archHasVision("muse-glimmer"));
+    try std.testing.expectEqualStrings("muse-glimmer", archForProjector("muse-glimmer-1.5").?);
 }
 
 fn observeSrc(src: []const u8) !void {
@@ -804,26 +901,28 @@ test "arch→family mapping and family-scoped thinking probe (no global mutation
     try std.testing.expectEqual(@as(?Family, .k2_horizon), familyForArch("k2-horizon"));
     try std.testing.expectEqual(@as(?Family, .gemma), familyForArch("gemma3"));
     try std.testing.expectEqual(@as(?Family, .gemma4), familyForArch("gemma4"));
+    try std.testing.expectEqual(@as(?Family, .muse_glimmer), familyForArch("muse-glimmer"));
     try std.testing.expectEqual(@as(?Family, .chatml), familyForArch("llama"));
     try std.testing.expectEqual(@as(?Family, null), familyForArch(""));
 
     try std.testing.expect(familySupportsThinking(.chatml));
     try std.testing.expect(familySupportsThinking(.k2_horizon));
     try std.testing.expect(familySupportsThinking(.gemma4));
+    try std.testing.expect(familySupportsThinking(.muse_glimmer));
     try std.testing.expect(!familySupportsThinking(.gemma));
 
     try std.testing.expectEqual(Family.gemma, family); // untouched by the probes
 }
 
 test "archLabel names exactly the architectures familyForArch accepts" {
-    for ([_][]const u8{ "qwen3", "qwen35", "k2-horizon", "llama", "gemma3", "gemma4" }) |a| {
+    for ([_][]const u8{ "qwen3", "qwen35", "k2-horizon", "llama", "gemma3", "gemma4", "muse-glimmer" }) |a| {
         try std.testing.expect(familyForArch(a) != null);
         try std.testing.expect(archLabel(a) != null);
     }
     try std.testing.expectEqual(@as(?[]const u8, null), archLabel("bert"));
     try std.testing.expectEqual(@as(?[]const u8, null), archLabel(""));
     // Every projector maps to a vision-capable architecture, never a text-only one.
-    for ([_][]const u8{ "gemma3", "gemma4uv", "gemma4v", "qwen3vl_merger" }) |p| {
+    for ([_][]const u8{ "gemma3", "gemma4uv", "gemma4v", "qwen3vl_merger", "muse-glimmer", "muse-glimmer-1.5" }) |p| {
         try std.testing.expect(archHasVision(archForProjector(p).?));
     }
     try std.testing.expectEqual(@as(?[]const u8, null), archForProjector("llava"));
@@ -1105,4 +1204,117 @@ test "stop tokens" {
     try std.testing.expect(isStop(12345));
     eos = null;
     try std.testing.expect(!isStop(12345));
+}
+
+test "Muse Glimmer reasoning effort defaults to medium unless explicitly chosen" {
+    const saved_f = family;
+    const saved_e = reasoning_effort;
+    const saved_x = reasoning_effort_explicit;
+    defer {
+        setFamily(saved_f);
+        reasoning_effort = saved_e;
+        reasoning_effort_explicit = saved_x;
+    }
+    setFamily(.muse_glimmer);
+    try std.testing.expect(supportsReasoningEffort());
+    try std.testing.expectEqualStrings("medium", templateReasoningEffortFor(.muse_glimmer, .high, false).?);
+    try std.testing.expectEqualStrings("high", templateReasoningEffortFor(.muse_glimmer, .high, true).?);
+    try std.testing.expectEqualStrings("low", templateReasoningEffortFor(.muse_glimmer, .low, true).?);
+    // K2 keeps its high default when the caller does not name an effort.
+    try std.testing.expectEqualStrings("high", templateReasoningEffortFor(.k2_horizon, .high, false).?);
+    try std.testing.expect(templateReasoningEffortFor(.chatml, .low, true) == null);
+
+    setReasoningEffortDefault(.high);
+    try std.testing.expectEqualStrings("medium", templateReasoningEffort().?);
+    setReasoningEffort(.low);
+    try std.testing.expectEqualStrings("low", templateReasoningEffort().?);
+}
+
+test "Muse Glimmer no-think suffix primes the user recipient" {
+    const gpa = std.testing.allocator;
+    const saved_f = family;
+    defer setFamily(saved_f);
+    var tok = try Tokenizer.init(gpa);
+    defer tok.deinit();
+    try tok.addSpecials(&.{
+        .{ .text = "<|message|>", .id = 300023 },
+    });
+
+    setFamily(.muse_glimmer);
+    var ids: std.ArrayList(u32) = .empty;
+    defer ids.deinit(gpa);
+    try appendGenerationSuffixFor(&tok, gpa, true, &ids);
+    try std.testing.expectEqual(@as(usize, 0), ids.items.len);
+    try appendGenerationSuffixFor(&tok, gpa, false, &ids);
+    const got = try tok.decodeAlloc(gpa, ids.items);
+    defer gpa.free(got);
+    try std.testing.expectEqualStrings(" to=user<|message|>", got);
+
+    ids.clearRetainingCapacity();
+    setFamily(.chatml);
+    try appendGenerationSuffixFor(&tok, gpa, false, &ids);
+    try std.testing.expectEqual(@as(usize, 0), ids.items.len);
+}
+
+test "Muse Glimmer hand glue emits its canonical system turn and recipient protocol" {
+    const gpa = std.testing.allocator;
+    const saved_f = family;
+    const saved_e = reasoning_effort_explicit;
+    defer {
+        setFamily(saved_f);
+        reasoning_effort_explicit = saved_e;
+    }
+    var tok = try Tokenizer.init(gpa);
+    defer tok.deinit();
+    try tok.addSpecials(&.{
+        .{ .text = "<|start|>", .id = 300022 },
+        .{ .text = "<|message|>", .id = 300023 },
+        .{ .text = "<|eot|>", .id = 300008 },
+        .{ .text = "<|eom|>", .id = 300007 },
+        .{ .text = "<|image_start|>", .id = 300080 },
+        .{ .text = "<|image_end|>", .id = 300081 },
+        .{ .text = "<|patch|>", .id = 300092 },
+    });
+    setFamily(.muse_glimmer);
+
+    // System turn: canonical preamble, cutoff, user instructions, reasoning
+    // strength and recipients even when there is no user system text.
+    var ids: std.ArrayList(u32) = .empty;
+    defer ids.deinit(gpa);
+    reasoning_effort_explicit = false;
+    try appendSystemFor(&tok, gpa, "Be terse.", .{ .on = false, .effort = .high }, &ids);
+    const sys = try tok.decodeAlloc(gpa, ids.items);
+    defer gpa.free(sys);
+    try std.testing.expect(std.mem.startsWith(u8, sys, "<|start|>system<|message|>You are an open source large language model trained by Meta Superintelligence Labs\n\nKnowledge cutoff: 2026-02-28.\n\n"));
+    try std.testing.expect(std.mem.find(u8, sys, "\n\nBe terse.\n\nReasoning strength: 32.") != null);
+    try std.testing.expect(std.mem.endsWith(u8, sys, "# Valid recipients: \"self\", \"commentary\", \"user\".<|eot|>"));
+
+    ids.clearRetainingCapacity();
+    try openAssistantFor(&tok, gpa, .{ .on = true, .effort = .medium }, &ids);
+    const on_open = try tok.decodeAlloc(gpa, ids.items);
+    defer gpa.free(on_open);
+    try std.testing.expectEqualStrings("<|start|>assistant", on_open);
+
+    ids.clearRetainingCapacity();
+    try openAssistantFor(&tok, gpa, .{ .on = false, .effort = .medium }, &ids);
+    const off_open = try tok.decodeAlloc(gpa, ids.items);
+    defer gpa.free(off_open);
+    try std.testing.expectEqualStrings("<|start|>assistant to=user<|message|>", off_open);
+
+    // User turn with inline image: start marker + pad rows + end marker, row
+    // pointing at the first pad.
+    ids.clearRetainingCapacity();
+    var rows: std.ArrayList(usize) = .empty;
+    defer rows.deinit(gpa);
+    try appendUserSegments(&tok, gpa, &.{
+        .{ .text = "look " },
+        .{ .image = .{ .grid_w = 2, .grid_h = 3 } },
+        .{ .text = " now" },
+    }, &ids, &rows);
+    const usr = try tok.decodeAlloc(gpa, ids.items);
+    defer gpa.free(usr);
+    try std.testing.expectEqualStrings("<|start|>user<|message|>look <|image_start|><|patch|><|patch|><|patch|><|patch|><|patch|><|patch|><|image_end|> now<|eot|>", usr);
+    try std.testing.expectEqual(@as(usize, 1), rows.items.len);
+    try std.testing.expectEqual(tok.specialId("<|patch|>").?, ids.items[rows.items[0]]);
+    try std.testing.expectEqual(tok.specialId("<|image_start|>").?, ids.items[rows.items[0] - 1]);
 }

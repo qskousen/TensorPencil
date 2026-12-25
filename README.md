@@ -66,6 +66,7 @@ Supported LLMs:
 | Qwen 3.5-class   | Qwen 3.6, 3.8, Bonsai         | ✅     | ✅ | ✅ | ✅ | ✅ |
 | Gemma 3          |                               | ✅     | ✅ | ✅ | ✅ | ✅ |
 | Gemma 4          |                               | ✅     | ✅ | ✅ | ✅ | ✅ |
+| Muse Glimmer     | TheDrummer/Amuse-Glummer 30B v1 | ✅   | ✅ | ✅ | ✅ | ✅ |
 | K2 Horizon       | MoE + MoVA, reasoning effort  | —      | ✅ | ✅ | ✅ | ✅ |
 
 GGUF block quants throughout, plus safetensors for the Qwen 3 VL 4B encoder. Vision towers

@@ -99,6 +99,12 @@ pub const Message = struct {
     /// On a `.tool` message: which `ToolCall.id` this result answers. Emitted
     /// only when non-empty (see `ToolCall.id`).
     tool_call_id: []const u8 = "",
+    /// On a `.tool` message: the function name, for templates that resolve the
+    /// tool from it (Muse Glimmer requires name or tool_call_id).
+    name: []const u8 = "",
+    /// An assistant turn's recipient, when a template protocol keeps one apart
+    /// from the role (Muse Glimmer); empty leaves it to the template default.
+    recipient: []const u8 = "",
     /// An assistant turn's thought, apart from `content`; the template decides
     /// whether to keep it. Null leaves it undefined, which makes a template that
     /// splits `content` itself do so.
@@ -159,6 +165,21 @@ pub const ImageExpand = struct {
         return e;
     }
 
+    /// Muse Glimmer layout: the template emits one `<|patch|>` per image, which
+    /// expands to `<|image_start|>` + merged image-token count of `<|patch|>`
+    /// rows + `<|image_end|>` (the processor's `replace_image_token`).
+    pub fn muse(tok: *const Tokenizer) ?ImageExpand {
+        const ph = tok.specialId("<|patch|>") orelse return null;
+        const open = tok.specialId("<|image_start|>") orelse return null;
+        const close = tok.specialId("<|image_end|>") orelse return null;
+        var e: ImageExpand = .{ .placeholder = ph, .pad = ph };
+        e.prefix_buf[0] = open;
+        e.prefix_len = 1;
+        e.suffix_buf[0] = close;
+        e.suffix_len = 1;
+        return e;
+    }
+
     /// The gemma4 layout: `<|image|>` -> `<|image>` + pad×N + `<image|>`.
     pub fn gemma4(tok: *const Tokenizer) ?ImageExpand {
         const ph = tok.specialId("<|image|>") orelse return null;
@@ -181,6 +202,9 @@ pub const RenderOpts = struct {
     enable_thinking: bool = true,
     /// Optional model-specific effort name, such as K2 Horizon's high/medium/low.
     reasoning_effort: ?[]const u8 = null,
+    /// Today's date (`YYYY-MM-DD`) for templates that print it. Null leaves the
+    /// template's date line absent (tests use a fixed value for determinism).
+    current_date: ?[]const u8 = null,
     /// The model's BOS string (templates emit `{{ bos_token }}`); "" for none.
     bos_token: []const u8 = "",
     /// The model's EOS string (Mistral/llama templates emit `{{ eos_token }}`
@@ -209,8 +233,9 @@ pub const ChatTemplate = struct {
     pub fn fromGguf(gpa: std.mem.Allocator, g: *const Gguf) !?ChatTemplate {
         const src = g.getStr("tokenizer.chat_template") orelse {
             const arch = g.getStr("general.architecture") orelse return null;
-            if (!std.mem.eql(u8, arch, "qwen35")) return null;
-            return try qwen35Fixed(gpa);
+            if (std.mem.eql(u8, arch, "qwen35")) return try qwen35Fixed(gpa);
+            if (std.mem.eql(u8, arch, "muse-glimmer")) return try museGlimmer(gpa);
+            return null;
         };
         return try fromSource(gpa, src);
     }
@@ -245,6 +270,11 @@ pub const ChatTemplate = struct {
 
     pub fn qwen3Embedded(gpa: std.mem.Allocator) !ChatTemplate {
         return fromSource(gpa, jinja.qwen3_template);
+    }
+
+    /// Muse Glimmer's template, embedded for checkpoints that dropped it.
+    pub fn museGlimmer(gpa: std.mem.Allocator) !ChatTemplate {
+        return fromSource(gpa, jinja.muse_glimmer_template);
     }
 
     pub fn deinit(self: *ChatTemplate) void {
@@ -453,6 +483,18 @@ pub fn parseTools(a: std.mem.Allocator, json_text: []const u8) ![]Tool {
     return out;
 }
 
+/// Today's date as `YYYY-MM-DD` (UTC), the value the Muse template prints as
+/// `Current date:`. Allocated in `gpa`.
+pub fn currentDate(gpa: std.mem.Allocator, io: std.Io) ![]u8 {
+    const secs = std.Io.Clock.real.now(io).toSeconds();
+    const es: std.time.epoch.EpochSeconds = .{ .secs = @intCast(@max(0, secs)) };
+    const yd = es.getEpochDay().calculateYearDay();
+    const md = yd.calculateMonthDay();
+    return std.fmt.allocPrint(gpa, "{d:0>4}-{d:0>2}-{d:0>2}", .{
+        yd.year, @as(u32, @backingInt(md.month)), @as(u32, md.day_index) + 1,
+    });
+}
+
 fn mapErr(e: jinja.Error) anyerror {
     return switch (e) {
         error.OutOfMemory => error.OutOfMemory,
@@ -500,6 +542,8 @@ fn buildGlobals(a: std.mem.Allocator, opts: RenderOpts) !jinja.Value {
         };
         // Absent (not empty-string) when unset: templates test `is defined`.
         if (m.tool_call_id.len > 0) try d.put(a, "tool_call_id", .{ .str = m.tool_call_id });
+        if (m.name.len > 0) try d.put(a, "name", .{ .str = m.name });
+        if (m.recipient.len > 0) try d.put(a, "recipient", .{ .str = m.recipient });
         if (m.reasoning_content) |r| try d.put(a, "reasoning_content", .{ .str = r });
         try msgs.items.append(a, .{ .dict = d });
     }
@@ -509,6 +553,7 @@ fn buildGlobals(a: std.mem.Allocator, opts: RenderOpts) !jinja.Value {
     try g.put(a, "add_generation_prompt", .{ .boolean = opts.add_generation_prompt });
     try g.put(a, "enable_thinking", .{ .boolean = opts.enable_thinking });
     if (opts.reasoning_effort) |effort| try g.put(a, "reasoning_effort", .{ .str = effort });
+    if (opts.current_date) |date| try g.put(a, "current_date", .{ .str = date });
     try g.put(a, "bos_token", .{ .str = opts.bos_token });
     try g.put(a, "eos_token", .{ .str = opts.eos_token });
     if (opts.tools) |decls| {
@@ -802,7 +847,7 @@ test "chat_template: tool support is measured per template (gemma3 refuses)" {
     defer arena.deinit();
     const a = arena.allocator();
 
-    for ([_][]const u8{ "bonsai", "qwen35", "gemma4" }) |name| {
+    for ([_][]const u8{ "bonsai", "qwen35", "gemma4", "muse_glimmer" }) |name| {
         var ct = try ChatTemplate.fromSource(gpa, try fixtureTemplate(a, name));
         defer ct.deinit();
         errdefer std.debug.print("template {s}\n", .{name});
@@ -942,6 +987,20 @@ test "chat_template: prior-turn thoughts are stripped, current turn primed" {
     try std.testing.expect(std.mem.find(u8, out.items, "Hello!") != null);
     // Ends primed for the model to answer the latest user turn.
     try std.testing.expect(std.mem.endsWith(u8, out.items, "<|turn>model\n"));
+}
+
+test "chat_template: Muse Glimmer renders its recipient protocol" {
+    const gpa = std.testing.allocator;
+    var ct = try ChatTemplate.museGlimmer(gpa);
+    defer ct.deinit();
+    const msgs = [_]Message{.{ .role = .user, .content = "Hi" }};
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(gpa);
+    try ct.renderString(gpa, .{ .messages = &msgs, .bos_token = "<|begin_of_text|>" }, &out);
+    errdefer std.debug.print("rendered:\n{s}\n", .{out.items});
+    try std.testing.expect(std.mem.find(u8, out.items, "<|start|>user<|message|>Hi<|eot|>") != null);
+    try std.testing.expect(std.mem.endsWith(u8, out.items, "<|start|>assistant"));
+    try std.testing.expect(std.mem.find(u8, out.items, "Reasoning strength: 32.") != null);
 }
 
 test "chat_template: reasoning effort is optional" {
@@ -1264,4 +1323,114 @@ test "an assistant turn's reasoning_content reaches the template apart from its 
     try ct.renderString(gpa, .{ .messages = &msgs, .enable_thinking = true, .add_generation_prompt = true }, &out);
     errdefer std.debug.print("{s}\n", .{out.items});
     try std.testing.expect(std.mem.find(u8, out.items, "<think>\nR1\n</think>\n\nA1<|im_end|>") != null);
+}
+
+test "chat_template: Muse Glimmer typed messages render byte-exact vs jinja2" {
+    const gpa = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var ct = try ChatTemplate.museGlimmer(gpa);
+    defer ct.deinit();
+
+    // Structured replay of a thought + tool call + tool result + follow-up.
+    const calls = [_]ToolCall{.{
+        .name = "get_weather",
+        .arguments_json = "{\"city\": \"Paris\"}",
+    }};
+    const replay = [_]Message{
+        .{ .role = .user, .content = "What is the weather in Paris?" },
+        .{ .role = .assistant, .content = "", .reasoning_content = "The user wants Paris weather.", .tool_calls = &calls },
+        .{ .role = .tool, .content = "18C", .name = "get_weather" },
+        .{ .role = .user, .content = "Thanks" },
+    };
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(gpa);
+    try ct.renderString(gpa, .{
+        .messages = &replay,
+        .bos_token = "",
+        .current_date = "2026-12-24",
+        .add_generation_prompt = true,
+    }, &out);
+    errdefer std.debug.print("structured replay:\n{s}\n", .{out.items});
+    try std.testing.expectEqualStrings(try fixtureExpected(a, "muse_glimmer__structured_replay"), out.items);
+
+    // Multi-turn with an explicit commentary recipient.
+    const mt = [_]Message{
+        .{ .role = .user, .content = "Hello" },
+        .{ .role = .assistant, .content = "Hi!" },
+        .{ .role = .assistant, .content = "I can help.", .recipient = "commentary" },
+        .{ .role = .user, .content = "More" },
+    };
+    out.clearRetainingCapacity();
+    try ct.renderString(gpa, .{
+        .messages = &mt,
+        .bos_token = "",
+        .current_date = "2026-12-24",
+        .add_generation_prompt = true,
+    }, &out);
+    errdefer std.debug.print("multi turn:\n{s}\n", .{out.items});
+    try std.testing.expectEqualStrings(try fixtureExpected(a, "muse_glimmer__multi_turn"), out.items);
+}
+
+test "chat_template: Muse Glimmer image placeholder expands to image_start + rows + image_end" {
+    const gpa = std.testing.allocator;
+    var tok = try Tokenizer.init(gpa);
+    defer tok.deinit();
+    try tok.addSpecials(&.{
+        .{ .text = "<|patch|>", .id = 300092 },
+        .{ .text = "<|image_start|>", .id = 300080 },
+        .{ .text = "<|image_end|>", .id = 300081 },
+    });
+    var ct = try ChatTemplate.museGlimmer(gpa);
+    defer ct.deinit();
+
+    const gw: usize = 2;
+    const gh: usize = 3;
+    const n_rows = gw * gh;
+    const parts = [_]Part{
+        .{ .text = "look " },
+        .{ .image = .{ .grid_w = gw, .grid_h = gh } },
+        .{ .text = " now" },
+    };
+    const msgs = [_]Message{.{ .role = .user, .parts = &parts }};
+    const exp = ImageExpand.muse(&tok).?;
+    var got: std.ArrayList(u32) = .empty;
+    defer got.deinit(gpa);
+    var rows: std.ArrayList(usize) = .empty;
+    defer rows.deinit(gpa);
+    try ct.renderIdsMM(&tok, gpa, .{
+        .messages = &msgs,
+        .bos_token = "",
+        .current_date = "2026-12-24",
+        .add_generation_prompt = true,
+    }, exp, &.{.{ .grid_w = gw, .grid_h = gh }}, &got, &rows);
+
+    const open = tok.specialId("<|image_start|>").?;
+    const close = tok.specialId("<|image_end|>").?;
+    errdefer std.debug.print("got={any}\nrows={any}\n", .{ got.items, rows.items });
+    try std.testing.expectEqual(@as(usize, 1), rows.items.len);
+    const r = rows.items[0];
+    try std.testing.expectEqual(open, got.items[r - 1]); // starts just before the row
+    for (got.items[r .. r + n_rows]) |t| try std.testing.expectEqual(exp.pad, t);
+    try std.testing.expectEqual(close, got.items[r + n_rows]);
+    // No bare placeholder or stray markers survive outside the block.
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u32, got.items, &.{open}));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u32, got.items, &.{close}));
+    try std.testing.expectEqual(@as(usize, 0), std.mem.count(u32, got.items[0 .. r - 1], &.{exp.placeholder}));
+    try std.testing.expectEqual(@as(usize, 0), std.mem.count(u32, got.items[r + n_rows + 1 ..], &.{exp.placeholder}));
+}
+
+test "chat_template: currentDate is a UTC YYYY-MM-DD string" {
+    const gpa = std.testing.allocator;
+    const date = try currentDate(gpa, std.testing.io);
+    defer gpa.free(date);
+    try std.testing.expectEqual(@as(usize, 10), date.len);
+    try std.testing.expectEqual(@as(u8, '-'), date[4]);
+    try std.testing.expectEqual(@as(u8, '-'), date[7]);
+    for (date, 0..) |c, i| {
+        if (i == 4 or i == 7) continue;
+        try std.testing.expect(c >= '0' and c <= '9');
+    }
 }

@@ -23,11 +23,9 @@ const Buf = gpu.DeviceBuffer;
 /// `Vit.encode`.
 pub fn encode(vit: *const Vit, ctx: *gpu.Context, gpa: std.mem.Allocator, rgb: []const u8, width: usize, height: usize) !Vit.Encoded {
     const scope = tower_gpu.Scope.begin(ctx);
+    defer scope.end(ctx, vit);
     var d: Dev = .{ .ctx = ctx, .cfg = vit.cfg, .tl = try lin_gpu.Lin.init(gpa, ctx, lin_gpu.tower_max_out, 0, 0) };
-    defer {
-        d.deinit();
-        scope.end(ctx, vit);
-    }
+    defer d.deinit();
     return vit35_dev.encode(&d, vit, gpa, rgb, width, height);
 }
 

@@ -531,6 +531,11 @@ pub fn parseGenAttrs(attrs: []const u8, gi: *GenImage) void {
         while (it.next()) |arg| applyGenAttr(arg.key, std.mem.trim(u8, arg.value, " \t\r\n\"'"), gi);
         return;
     }
+    if (std.mem.find(u8, attrs, "<atem:parameter name=\"") != null) {
+        var it = tool_call.atemArgs(attrs);
+        while (it.next()) |arg| applyGenAttr(arg.key, std.mem.trim(u8, arg.value, " \t\r\n\"'"), gi);
+        return;
+    }
     var it = std.mem.tokenizeAny(u8, attrs, " \t");
     while (it.next()) |tok| {
         const eq = std.mem.findScalar(u8, tok, '=') orelse continue;
@@ -1514,7 +1519,8 @@ pub const Diffuser = struct {
         self.loaded_family.store(@as(u8, @backingInt(sess.family())) + 1, .release);
         std.log.info("[vram] diffusion model loaded in {d:.1}s ({t}): {d} MiB resident (budget {d} MiB) · {d} MiB free", .{
             @as(f64, @floatFromInt(nowNs(self.io) - t_load)) / 1e9, sess.family(),
-            sess.deviceUsed() >> 20, opts.vram_budget >> 20, sess.freeVram() >> 20,
+            sess.deviceUsed() >> 20,                                opts.vram_budget >> 20,
+            sess.freeVram() >> 20,
         });
         self.session.store(sess, .release);
         // Record what's resident (gpa-owned; freed on the next reload / free).
@@ -2455,6 +2461,22 @@ test "parseGenAttrs overrides only provided fields" {
     try std.testing.expectEqual(@as(usize, 992), gi2.req_width); // 1000/16*16
     try std.testing.expectEqual(@as(usize, 1024), gi2.req_height); // default
     try std.testing.expectEqual(@as(usize, 20), gi2.req_steps); // default (bad ignored)
+
+    // Muse Glimmer's ATEM parameter form feeds the same numeric overrides.
+    var gi3: GenImage = .{ .prompt = "", .wake = undefined, .io = undefined };
+    parseGenAttrs(
+        "<atem:function_calls>\n<atem:invoke name=\"generate_image\">\n" ++
+            "<atem:parameter name=\"width\">768</atem:parameter>\n" ++
+            "<atem:parameter name=\"height\">512</atem:parameter>\n" ++
+            "<atem:parameter name=\"steps\">8</atem:parameter>\n" ++
+            "<atem:parameter name=\"seed\">7</atem:parameter>\n" ++
+            "</atem:invoke>\n</atem:function_calls>",
+        &gi3,
+    );
+    try std.testing.expectEqual(@as(usize, 768), gi3.req_width);
+    try std.testing.expectEqual(@as(usize, 512), gi3.req_height);
+    try std.testing.expectEqual(@as(usize, 8), gi3.req_steps);
+    try std.testing.expectEqual(@as(u64, 7), gi3.req_seed);
 }
 
 test "modelStem strips directory and extension" {
@@ -2472,4 +2494,3 @@ test "nextSeed advances deterministically and distinctly" {
     try std.testing.expect(a != 0);
     try std.testing.expect(a != b);
 }
-

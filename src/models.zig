@@ -37,6 +37,10 @@ pub const gemma4_vit_gpu = @import("models/gemma4_vit_gpu.zig");
 pub const gemma4v_vit = @import("models/gemma4v_vit.zig");
 pub const gemma4v_vit_cuda = @import("models/gemma4v_vit_cuda.zig");
 pub const gemma4v_vit_gpu = @import("models/gemma4v_vit_gpu.zig");
+pub const muse_glimmer_vit = @import("models/muse_glimmer_vit.zig");
+pub const muse_glimmer_vit_dev = @import("models/muse_glimmer_vit_dev.zig");
+pub const muse_glimmer_vit_cuda = @import("models/muse_glimmer_vit_cuda.zig");
+pub const muse_glimmer_vit_gpu = @import("models/muse_glimmer_vit_gpu.zig");
 pub const gemma3_cuda = @import("models/gemma3_cuda.zig");
 pub const gemma3_gpu = @import("models/gemma3_gpu.zig");
 pub const gemma_vit = @import("models/gemma_vit.zig");
@@ -203,6 +207,10 @@ pub const l24sq_vit_dev = @import("models/l24sq_vit_dev.zig");
 pub const l24sq_vit_cuda = @import("models/l24sq_vit_cuda.zig");
 
 test {
+    _ = muse_glimmer_vit;
+    _ = muse_glimmer_vit_dev;
+    _ = muse_glimmer_vit_cuda;
+    _ = muse_glimmer_vit_gpu;
     _ = l24sq_vit;
     _ = l24sq_vit_dev;
     _ = l24sq_vit_cuda;

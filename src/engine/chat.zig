@@ -57,10 +57,13 @@ const gemma4_vit_gpu = tp.models.gemma4_vit_gpu;
 const gemma4v_vit = tp.models.gemma4v_vit;
 const gemma4v_vit_cuda = tp.models.gemma4v_vit_cuda;
 const gemma4v_vit_gpu = tp.models.gemma4v_vit_gpu;
+const muse_glimmer_vit = tp.models.muse_glimmer_vit;
+const muse_glimmer_vit_cuda = tp.models.muse_glimmer_vit_cuda;
+const muse_glimmer_vit_gpu = tp.models.muse_glimmer_vit_gpu;
 
 /// A model family's prompt, template, KV layout and vision conventions, which do
 /// not depend on the backend its stepper runs on.
-const Family = enum { qwen3, qwen35, k2_horizon, gemma3, gemma4 };
+const Family = enum { qwen3, qwen35, k2_horizon, gemma3, gemma4, muse_glimmer };
 
 /// The resident LLM, its stepper and its vision tower. `model` retains a
 /// `*const lm`, so a bundle must live at a stable address (it does, inside the
@@ -101,10 +104,12 @@ const Arch = union(enum) {
     k2_horizon: Bundle(.k2_horizon, .cuda, k2.Model, k2_cuda.CudaLM, NoVit),
     gemma3: Bundle(.gemma3, .cuda, gemma3.Model, gemma3_cuda.CudaLM, gemma_vit.Vit),
     gemma4: Bundle(.gemma4, .cuda, gemma4.Model, gemma4_cuda.CudaLM, Gemma4Vit),
+    muse_glimmer: Bundle(.muse_glimmer, .cuda, gemma4.Model, gemma4_cuda.CudaLM, muse_glimmer_vit.Vit),
     qwen3_vk: Bundle(.qwen3, .vulkan, qwen3.CausalLM, Contracted(qwen3_cuda.CudaLM, qwen3_gpu.VulkanLM), NoVit),
     qwen35_vk: Bundle(.qwen35, .vulkan, qwen35.Model, Contracted(qwen35_cuda.CudaLM, qwen35_gpu.VulkanLM), vit35.Vit),
     gemma3_vk: Bundle(.gemma3, .vulkan, gemma3.Model, Contracted(gemma3_cuda.CudaLM, gemma3_gpu.VulkanLM), gemma_vit.Vit),
     gemma4_vk: Bundle(.gemma4, .vulkan, gemma4.Model, Contracted(gemma4_cuda.CudaLM, gemma4_gpu.VulkanLM), Gemma4Vit),
+    muse_glimmer_vk: Bundle(.muse_glimmer, .vulkan, gemma4.Model, Contracted(gemma4_cuda.CudaLM, gemma4_gpu.VulkanLM), muse_glimmer_vit.Vit),
     k2_horizon_vk: Bundle(.k2_horizon, .vulkan, k2.Model, Contracted(k2_cuda.CudaLM, k2_gpu.VulkanLM), NoVit),
 
     fn family(self: *const Arch) Family {
@@ -218,10 +223,11 @@ const image_tool_decl = [_]chat_template.Tool{.{
 
 /// Whether the loaded model calls tools through its own template-rendered
 /// format, so the image tool is declared (`imageTools`) instead of described:
-/// K2 Horizon, and Beers, which calls a declared tool far more reliably than it
-/// writes the tag (it drops the `<tool_call>` tags; `toolcall` reads it bare).
+/// K2 Horizon, Muse Glimmer, and Beers, which calls a declared tool far more
+/// reliably than it writes the tag (it drops the `<tool_call>` tags;
+/// `toolcall` reads it bare).
 fn nativeImageTool() bool {
-    return chat.family == .k2_horizon or native_tool_model;
+    return chat.family == .k2_horizon or chat.family == .muse_glimmer or native_tool_model;
 }
 
 /// Set on every load; see `nativeImageTool`.
@@ -358,9 +364,17 @@ pub const Variant = struct {
             .{ .open = v.reason_open, .close = v.reason_close }
         else
             return .{ .content = v.text.items };
+        // Muse's raw text is recipient-protocol markup, never plain prose: even
+        // for the model that wrote it, replaying the raw string through the
+        // template's `content` escapes `<|` and duplicates headers. Parse it
+        // into structured parts so its own turns re-render byte-identically.
+        if (toolcall.isMuseReasoning(gen)) {
+            const m = toolcall.splitMuse(v.text.items);
+            return .{ .content = m.answer, .reasoning = m.think, .tool = m.tool };
+        }
         if (owns(gen)) return .{ .content = v.text.items };
         const s = toolcall.splitThought(v.text.items, gen, v.thought_primed);
-        return .{ .content = s.answer, .reasoning = s.think };
+        return .{ .content = s.answer, .reasoning = s.think, .tool = s.tool };
     }
 
     pub fn deinit(self: *Variant, gpa: std.mem.Allocator) void {
@@ -389,7 +403,7 @@ fn liveOwns(r: toolcall.Reasoning) bool {
     return chat.ownsReasoning(.{ .open = r.open, .close = r.close });
 }
 
-pub const ReplayParts = struct { content: []const u8, reasoning: ?[]const u8 = null };
+pub const ReplayParts = struct { content: []const u8, reasoning: ?[]const u8 = null, tool: ?[]const u8 = null };
 
 pub const Message = struct {
     role: Role,
@@ -580,6 +594,10 @@ pub const Options = struct {
     /// non-reasoning models. See `chat.setThinking`.
     reasoning: bool = true,
     reasoning_effort: config.ReasoningEffort = .high,
+    /// Whether `reasoning_effort` was named by the user (settings file/toggle)
+    /// rather than defaulted; families with their own template default (Muse
+    /// Glimmer) let the template supply it when untouched.
+    reasoning_effort_explicit: bool = false,
     /// KV-cache element storage type (f32 default; f16 halves the KV footprint).
     kv_dtype: kv_cache.KvDtype = .f32,
     /// gemma4v vision token budget (nMax); 0 = tower default (280). Applied live
@@ -682,6 +700,7 @@ pub fn sessionOptions(arena: std.mem.Allocator, cfg: *const config.Config, seed:
         .vram_limit_frac = cfg.vram_limit_frac,
         .reasoning = cfg.reasoning,
         .reasoning_effort = cfg.reasoning_effort,
+        .reasoning_effort_explicit = cfg.reasoning_effort_explicit,
         .kv_dtype = toKvDtype(cfg.kv_dtype),
         .regen_cache_mb = cfg.regen_cache_mb,
         .max_new_tokens = cfg.max_new_tokens,
@@ -1071,7 +1090,10 @@ pub const Session = struct {
         // Reasoning toggle (process-global like the family). No-op for models
         // whose family can't reason; the toolbar toggle flips it live.
         chat.setThinking(cfg.reasoning);
-        chat.setReasoningEffort(toReasoningEffort(cfg.reasoning_effort));
+        if (cfg.reasoning_effort_explicit)
+            chat.setReasoningEffort(toReasoningEffort(cfg.reasoning_effort))
+        else
+            chat.setReasoningEffortDefault(toReasoningEffort(cfg.reasoning_effort));
 
         // Chat template family (process-global, keyed off the same architecture
         // string as the model dispatch below). `familyForArch` is the single
@@ -1113,6 +1135,13 @@ pub const Session = struct {
                 try self.loadGemma4Vision(arena, a);
                 errdefer if (a.vit) |*v| v.deinit();
                 a.model = try gemma4_gpu.VulkanLM.init(gpa, self.dev.vulkan, &a.lm, cap);
+            } else if (std.mem.eql(u8, arch_str, "muse-glimmer")) {
+                self.arch = .{ .muse_glimmer_vk = .{ .lm = try gemma4.Model.load(arena, try ggufOf(&self.file)), .model = undefined } };
+                const a = &self.arch.muse_glimmer_vk;
+                errdefer a.lm.deinit();
+                if (self.mmproj_gguf) |*mg| a.vit = try muse_glimmer_vit.Vit.load(arena, mg);
+                errdefer if (a.vit) |*v| v.deinit();
+                a.model = try gemma4_gpu.VulkanLM.init(gpa, self.dev.vulkan, &a.lm, cap);
             } else if (std.mem.eql(u8, arch_str, "k2-horizon")) {
                 self.arch = .{ .k2_horizon_vk = .{ .lm = try k2.Model.load(arena, try ggufOf(&self.file)), .model = undefined } };
                 const a = &self.arch.k2_horizon_vk;
@@ -1121,7 +1150,7 @@ pub const Session = struct {
                     std.log.warn("mmproj configured, but K2 Horizon is text-only — disabled", .{});
                 a.model = try k2_gpu.VulkanLM.init(gpa, self.dev.vulkan, &a.lm, cap);
             } else {
-                std.log.err("chat on Vulkan runs qwen3, llama, qwen35, gemma3, gemma4 and k2-horizon models; {s} is not one", .{arch_str});
+                std.log.err("chat on Vulkan runs qwen3, llama, qwen35, gemma3, gemma4, muse-glimmer and k2-horizon models; {s} is not one", .{arch_str});
                 return error.UnsupportedLlmBackend;
             }
         } else if (std.mem.eql(u8, arch_str, "qwen3") or std.mem.eql(u8, arch_str, "llama")) {
@@ -1171,6 +1200,13 @@ pub const Session = struct {
             // KV ring still reserves its slack from this, since the ring modulus
             // is baked into position addressing and cannot be resized later.
             try self.loadGemma4Vision(arena, a);
+            errdefer if (a.vit) |*v| v.deinit();
+            a.model = try gemma4_cuda.CudaLM.init(gpa, self.dev.cuda, &a.lm, cap);
+        } else if (std.mem.eql(u8, arch_str, "muse-glimmer")) {
+            self.arch = .{ .muse_glimmer = .{ .lm = try gemma4.Model.load(arena, try ggufOf(&self.file)), .model = undefined } };
+            const a = &self.arch.muse_glimmer;
+            errdefer a.lm.deinit();
+            if (self.mmproj_gguf) |*mg| a.vit = try muse_glimmer_vit.Vit.load(arena, mg);
             errdefer if (a.vit) |*v| v.deinit();
             a.model = try gemma4_cuda.CudaLM.init(gpa, self.dev.cuda, &a.lm, cap);
         } else unreachable; // familyForArch above is the single arch gate: any
@@ -1333,7 +1369,7 @@ pub const Session = struct {
         }
 
         // Gemma prompts begin with a single BOS ({{ bos_token }}); ChatML has none.
-        if (self.arch.family() == .gemma3 or self.arch.family() == .gemma4) {
+        if (self.arch.family() == .gemma3 or self.arch.family() == .gemma4 or self.arch.family() == .muse_glimmer) {
             if (self.tok.specialId("<bos>")) |bos| try self.ids.append(gpa, bos);
         }
 
@@ -1568,7 +1604,7 @@ pub const Session = struct {
         self.system.deinit(self.gpa);
         self.system = next;
         self.initial_ids.clearRetainingCapacity();
-        if (self.arch.family() == .gemma3 or self.arch.family() == .gemma4) {
+        if (self.arch.family() == .gemma3 or self.arch.family() == .gemma4 or self.arch.family() == .muse_glimmer) {
             if (self.tok.specialId("<bos>")) |bos| try self.initial_ids.append(self.gpa, bos);
         }
         try chat.appendSystem(&self.tok, self.gpa, if (next.text.len > 0) next.text else null, &self.initial_ids);
@@ -1596,7 +1632,10 @@ pub const Session = struct {
         // *next* prompt built, so flipping it mid-conversation is safe without a
         // reload, the current turn already has its ids.
         chat.setThinking(cfg.reasoning);
-        chat.setReasoningEffort(toReasoningEffort(cfg.reasoning_effort));
+        if (cfg.reasoning_effort_explicit)
+            chat.setReasoningEffort(toReasoningEffort(cfg.reasoning_effort))
+        else
+            chat.setReasoningEffortDefault(toReasoningEffort(cfg.reasoning_effort));
         // Sampling is staged, not applied: `submit` copies it into `opts` at the
         // next turn boundary (a turn possibly generating right now keeps the
         // params it started with, no racing the worker's read of `opts`).
@@ -1915,11 +1954,23 @@ pub const Session = struct {
         for (msgs) |*m| switch (m.role) {
             .user => try chat.appendUser(&self.tok, self.gpa, m.activeConst().text.items, &self.ids),
             .assistant => {
-                try chat.openAssistant(&self.tok, self.gpa, &self.ids);
-                // Hand glue has no slot for another model's thought, so it is dropped.
-                const t = m.activeConst().replayParts(liveOwns).content;
-                if (t.len > 0) try self.tok.encode(self.gpa, t, &self.ids);
-                try chat.closeAssistant(self.gpa, &self.ids);
+                if (chat.family == .muse_glimmer) {
+                    const mm = toolcall.splitMuse(m.activeConst().text.items);
+                    if (mm.think) |t| {
+                        try self.tok.encode(self.gpa, "<|start|>assistant to=self<|message|>", &self.ids);
+                        try self.tok.encode(self.gpa, t, &self.ids);
+                        try self.tok.encode(self.gpa, "<|eom|>", &self.ids);
+                    }
+                    try self.tok.encode(self.gpa, "<|start|>assistant to=user<|message|>", &self.ids);
+                    try self.tok.encode(self.gpa, mm.answer, &self.ids);
+                    try self.tok.encode(self.gpa, "<|eot|>", &self.ids);
+                } else {
+                    try chat.openAssistant(&self.tok, self.gpa, &self.ids);
+                    // Hand glue has no slot for another model's thought, so it is dropped.
+                    const t = m.activeConst().replayParts(liveOwns).content;
+                    if (t.len > 0) try self.tok.encode(self.gpa, t, &self.ids);
+                    try chat.closeAssistant(self.gpa, &self.ids);
+                }
             },
         };
     }
@@ -2038,10 +2089,13 @@ pub const Session = struct {
                     for (0..cfg.n_layers) |l| rows += if (cfg.isGlobal(l)) cached else @min(cached, ring);
                     break :blk 2 * @as(u64, a.model.kv_dtype.sizeBytes(rows * cfg.kvDim()));
                 },
-                .gemma4 => blk: {
+                .gemma4, .muse_glimmer => blk: {
                     const cfg = a.model.cfg;
                     const cached: u64 = a.model.cached();
-                    const ring: u64 = if (cfg.sliding_window != 0) cfg.sliding_window + 128 else cached;
+                    // Local layers use a ring of window + one prefill batch (the
+                    // stepper's localRingMax/localRingText; Muse's image budget
+                    // is one text chunk, so both equal window + prefill_chunk).
+                    const ring: u64 = if (cfg.sliding_window != 0) cfg.sliding_window + cfg.maxBatch() else cached;
                     var kv: u64 = 0;
                     for (0..cfg.n_layers) |l| {
                         const layer_rows = if (cfg.isGlobal(l)) cached else @min(cached, ring);
@@ -2279,16 +2333,21 @@ pub const Session = struct {
                 .{ .role = .system, .content = job.system },
                 .{ .role = .user, .content = job.user },
             };
-            return t.renderIds(&self.tok, self.gpa, .{
+            const current_date = try chat_template.currentDate(self.gpa, self.io);
+            defer self.gpa.free(current_date);
+            try t.renderIds(&self.tok, self.gpa, .{
                 .messages = &msgs,
                 .bos_token = self.bos_str,
                 .eos_token = self.eos_str,
                 .enable_thinking = job.think.on,
-                .reasoning_effort = if (chat.supportsReasoningEffort()) @tagName(job.think.effort) else null,
+                .reasoning_effort = chat.templateReasoningEffortFor(chat.family, job.think.effort, chat.reasoning_effort_explicit),
+                .current_date = current_date,
                 .add_generation_prompt = true,
             }, ids);
+            try chat.appendGenerationSuffixFor(&self.tok, self.gpa, job.think.on, ids);
+            return;
         }
-        if (self.arch.family() == .gemma3 or self.arch.family() == .gemma4) {
+        if (self.arch.family() == .gemma3 or self.arch.family() == .gemma4 or self.arch.family() == .muse_glimmer) {
             if (self.tok.specialId("<bos>")) |bos| try ids.append(self.gpa, bos);
         }
         try chat.appendSystemFor(&self.tok, self.gpa, job.system, job.think, ids);
@@ -2853,6 +2912,7 @@ pub const Session = struct {
             .qwen35 => chat_template.ImageExpand.chatml(&self.tok),
             .gemma3 => chat_template.ImageExpand.gemma3(&self.tok),
             .gemma4 => chat_template.ImageExpand.gemma4(&self.tok),
+            .muse_glimmer => chat_template.ImageExpand.muse(&self.tok),
         };
     }
 
@@ -2928,6 +2988,13 @@ pub const Session = struct {
                     return .{ .embeds = r.embeds, .grid_w = r.grid_w, .grid_h = r.grid_h };
                 },
             },
+            .muse_glimmer => {
+                const r = switch (comptime B.backend) {
+                    .cuda => try muse_glimmer_vit_cuda.encode(&a.vit.?, self.dev.cuda, self.gpa, im.rgb, im.width, im.height),
+                    .vulkan => try muse_glimmer_vit_gpu.encode(&a.vit.?, self.dev.vulkan, self.gpa, im.rgb, im.width, im.height),
+                };
+                return .{ .embeds = r.embeds, .grid_w = r.grid_w, .grid_h = r.grid_h };
+            },
         }
     }
 
@@ -2997,7 +3064,18 @@ pub const Session = struct {
                 try msgs.append(sa, .{ .role = .user, .content = m.activeConst().text.items });
             } else {
                 const p = m.activeConst().replayParts(liveOwns);
-                try msgs.append(sa, .{ .role = .assistant, .content = p.content, .reasoning_content = p.reasoning });
+                var amsg: chat_template.Message = .{ .role = .assistant, .content = p.content, .reasoning_content = p.reasoning };
+                if (p.tool) |tb| {
+                    var calls: std.ArrayList(toolcall.Call) = .empty;
+                    var bad: usize = 0;
+                    toolcall.parseAll(sa, tb, &calls, &bad) catch {};
+                    if (calls.items.len > 0) {
+                        const arr = try sa.alloc(chat_template.ToolCall, calls.items.len);
+                        for (calls.items, 0..) |c, i| arr[i] = .{ .name = c.name, .arguments_json = c.arguments_json };
+                        amsg.tool_calls = arr;
+                    }
+                }
+                try msgs.append(sa, amsg);
             }
         }
 
@@ -3005,12 +3083,15 @@ pub const Session = struct {
         defer desired.deinit(self.gpa);
         var image_rows: std.ArrayList(usize) = .empty;
         defer image_rows.deinit(self.gpa);
+        const current_date = try chat_template.currentDate(self.gpa, self.io);
+        defer self.gpa.free(current_date);
         const ropts: chat_template.RenderOpts = .{
             .messages = msgs.items,
             .bos_token = self.bos_str,
             .eos_token = self.eos_str,
             .enable_thinking = chat.enable_thinking,
             .reasoning_effort = chat.templateReasoningEffort(),
+            .current_date = current_date,
             .add_generation_prompt = true,
             .tools = imageTools(self.images_enabled),
         };
@@ -3019,6 +3100,7 @@ pub const Session = struct {
             try self.template.?.renderIdsMM(&self.tok, self.gpa, ropts, exp.?, grids.items, &desired, &image_rows)
         else
             try self.template.?.renderIds(&self.tok, self.gpa, ropts, &desired);
+        try chat.appendGenerationSuffixFor(&self.tok, self.gpa, chat.enable_thinking, &desired);
 
         // Every image this turn needs a placeholder the expansion recognised, or its
         // embeds would have no rows to land in.
@@ -3136,6 +3218,7 @@ pub const Session = struct {
                 std.log.warn("[stats] empty-turn render failed ({t}); this message's size is unavailable", .{err});
                 return 0;
             };
+        chat.appendGenerationSuffixFor(&self.tok, self.gpa, bopts.enable_thinking, &base) catch {};
         return full_len -| base.items.len;
     }
 
@@ -3285,7 +3368,7 @@ pub const Session = struct {
     fn imageTurn(self: *Session, a: anytype) !void {
         switch (comptime @TypeOf(a.*).family) {
             .qwen3, .k2_horizon => unreachable, // text-only: hasVit() is always false
-            .qwen35, .gemma3, .gemma4 => {},
+            .qwen35, .gemma3, .gemma4, .muse_glimmer => {},
         }
         var encs: std.ArrayList(EncImg) = .empty;
         defer {
@@ -3553,7 +3636,6 @@ pub const Session = struct {
         if (v.gen_system == null) v.gen_system = self.gpa.dupe(u8, self.system.base) catch null;
         v.thought_primed = primed;
     }
-
 };
 
 /// Write each queued note into the transcript as its own synthetic user
@@ -3758,6 +3840,27 @@ test "replayParts: a reply keeps its text for the model that writes its markers,
     const same = v.replayParts(Owns.think);
     try std.testing.expectEqualStrings(v.text.items, same.content);
     try std.testing.expect(same.reasoning == null);
+
+    // Muse Glimmer's recipient protocol is parsed even for the model that wrote
+    // it: raw markup would be escaped into prose by the template on replay.
+    var m_open = "to=self<|message|>".*;
+    var m_close = "<|eom|><|start|>assistant to=user<|message|>".*;
+    v.reason_open = &m_open;
+    v.reason_close = &m_close;
+    v.thought_primed = false;
+    v.text.clearRetainingCapacity();
+    try v.text.appendSlice(gpa,
+        \\<|start|>assistant to=self<|message|>plan<|eom|><|start|>assistant to=get_weather<|message|><atem:function_calls>
+        \\<atem:invoke name="get_weather">
+        \\<atem:parameter name="city">Paris</atem:parameter>
+        \\</atem:invoke>
+        \\</atem:function_calls><|eot|>
+    );
+    const mp = v.replayParts(Owns.think);
+    try std.testing.expectEqualStrings("", mp.content);
+    try std.testing.expectEqualStrings("plan", mp.reasoning.?);
+    try std.testing.expect(mp.tool != null);
+    try std.testing.expect(std.mem.find(u8, mp.tool.?, "<atem:function_calls>") != null);
 }
 
 test "recordedSystem: the latest reply that recorded one, else null" {
@@ -4030,10 +4133,12 @@ test "weight noise arch list matches the steppers that publish a layer index" {
         .{ "qwen35", qwen35_cuda.CudaLM },
         .{ "gemma3", gemma3_cuda.CudaLM },
         .{ "gemma4", gemma4_cuda.CudaLM },
+        .{ "muse-glimmer", gemma4_cuda.CudaLM },
         .{ "qwen3", qwen3_gpu.VulkanLM },
         .{ "qwen35", qwen35_gpu.VulkanLM },
         .{ "gemma3", gemma3_gpu.VulkanLM },
         .{ "gemma4", gemma4_gpu.VulkanLM },
+        .{ "muse-glimmer", gemma4_gpu.VulkanLM },
     };
     inline for (cases) |c| {
         const listed = session.archSupportsWeightNoise(c[0]);
@@ -4044,4 +4149,37 @@ test "weight noise arch list matches the steppers that publish a layer index" {
         );
         try std.testing.expectEqual(publishes, listed);
     }
+}
+
+test "a Muse ATEM image call reaches the image queue with its parameters" {
+    const gpa = std.testing.allocator;
+    var v: Variant = .{};
+    defer v.deinit(gpa);
+    v.reason_open = try gpa.dupe(u8, "to=self<|message|>");
+    v.reason_close = try gpa.dupe(u8, "<|eom|><|start|>assistant to=user<|message|>");
+    try v.text.appendSlice(gpa,
+        \\<|start|>assistant to=self<|message|><atem:function_calls>
+        \\<atem:invoke name="generate_image">
+        \\<atem:parameter name="prompt">not this one</atem:parameter>
+        \\</atem:invoke>
+        \\</atem:function_calls><|eom|><|start|>assistant to=generate_image<|message|><atem:function_calls>
+        \\<atem:invoke name="generate_image">
+        \\<atem:parameter name="prompt">a red fox</atem:parameter>
+        \\<atem:parameter name="width">768</atem:parameter>
+        \\<atem:parameter name="height">512</atem:parameter>
+        \\<atem:parameter name="steps">8</atem:parameter>
+        \\<atem:parameter name="seed">7</atem:parameter>
+        \\</atem:invoke>
+        \\</atem:function_calls><|eot|>
+    );
+    var out: std.ArrayList(ImageCall) = .empty;
+    defer freeCalls(gpa, &out);
+    try parseImageCalls(gpa, &v, 4, 0, .{ .width = 1024, .height = 768, .steps = 20 }, &out);
+    errdefer std.debug.print("{d} calls parsed\n", .{out.items.len});
+    try std.testing.expectEqual(@as(usize, 1), out.items.len);
+    try std.testing.expectEqualStrings("a red fox", out.items[0].prompt);
+    try std.testing.expectEqual(@as(usize, 768), out.items[0].width);
+    try std.testing.expectEqual(@as(usize, 512), out.items[0].height);
+    try std.testing.expectEqual(@as(usize, 8), out.items[0].steps);
+    try std.testing.expectEqual(@as(u64, 7), out.items[0].seed);
 }

@@ -25,6 +25,11 @@ pub const Split = tool_call.Split;
 pub const splitThought = tool_call.splitThought;
 pub const endsInsideThought = tool_call.endsInsideThought;
 pub const answerText = tool_call.answerText;
+pub const Call = tool_call.Call;
+pub const MuseTurn = tool_call.MuseTurn;
+pub const isMuseReasoning = tool_call.isMuseReasoning;
+pub const splitMuse = tool_call.splitMuse;
+pub const parseAll = tool_call.parseAll;
 
 /// Result of scanning for the next `<image ...>...</image>` tool call.
 ///  - `.call`, a complete call: `text_before` (ordinary text to render),
@@ -38,7 +43,8 @@ pub const ScanResult = union(enum) {
     partial: struct { text_before: []const u8 },
     /// `json`: `attrs` is the whole call object and `prompt` its raw JSON string
     /// contents, escapes and all (`chat.parseImageCalls` decodes them).
-    call: struct { text_before: []const u8, attrs: []const u8, prompt: []const u8, after: []const u8, json: bool = false },
+    /// `atem`: `attrs` is a Muse `atem:invoke` block body (params are tag pairs).
+    call: struct { text_before: []const u8, attrs: []const u8, prompt: []const u8, after: []const u8, json: bool = false, atem: bool = false },
 };
 
 /// True if `idx` sits at the start of a line in `buf` (only whitespace precedes
@@ -98,6 +104,25 @@ fn nextNativeImageCall(buf: []const u8) ScanResult {
             .none => return .none,
             .partial => |p| return .{ .partial = .{ .text_before = buf[0 .. buf.len - rest.len + p.text_before.len] } },
             .block => |b| {
+                if (b.atem) {
+                    const name = tool_call.atemName(b.body) orelse "";
+                    if (std.mem.eql(u8, name, image_tool_name)) {
+                        var prompt: []const u8 = "";
+                        var it = tool_call.atemArgs(b.body);
+                        while (it.next()) |arg| if (std.mem.eql(u8, arg.key, "prompt")) {
+                            prompt = std.mem.trim(u8, arg.value, " \n\r\t");
+                        };
+                        return .{ .call = .{
+                            .text_before = buf[0 .. buf.len - rest.len + b.text_before.len],
+                            .attrs = b.body,
+                            .prompt = prompt,
+                            .after = b.after,
+                            .atem = true,
+                        } };
+                    }
+                    rest = b.after;
+                    continue;
+                }
                 if (!b.k2) {
                     const body = std.mem.trim(u8, b.body, " \t\r\n");
                     if (jsonImageCall(body)) |prompt| return .{ .call = .{
@@ -622,6 +647,27 @@ test "nextImageCall: a native K2 generate_image block is a call, other tools are
     try testing.expect(std.mem.find(u8, r.call.attrs, "<ifm|arg_key>width</ifm|arg_key>") != null);
     try testing.expectEqual(ScanResult.none, nextImageCall("<ifm|tool_calls>\n<ifm|tool_call>get_weather\n</ifm|tool_call>\n</ifm|tool_calls>"));
     switch (nextImageCall("ok\n<ifm|tool_calls>\n<ifm|tool_call>generate_image\n<ifm|arg_key>pro")) {
+        .partial => |p| try testing.expectEqualStrings("ok\n", p.text_before),
+        else => return error.TestUnexpectedResult,
+    }
+}
+
+test "nextImageCall: a native Muse ATEM generate_image block is a call, other tools are text" {
+    const r = nextImageCall(
+        "Here:\n<atem:function_calls>\n<atem:invoke name=\"generate_image\">\n" ++
+            "<atem:parameter name=\"prompt\">a red fox</atem:parameter>\n" ++
+            "<atem:parameter name=\"width\">1024</atem:parameter>\n" ++
+            "</atem:invoke>\n</atem:function_calls>\nDone.",
+    );
+    try testing.expect(r.call.atem);
+    try testing.expectEqualStrings("Here:\n", r.call.text_before);
+    try testing.expectEqualStrings("a red fox", r.call.prompt);
+    try testing.expectEqualStrings("\nDone.", r.call.after);
+    try testing.expect(std.mem.find(u8, r.call.attrs, "<atem:parameter name=\"width\">") != null);
+    try testing.expectEqual(ScanResult.none, nextImageCall(
+        "<atem:function_calls>\n<atem:invoke name=\"get_weather\">\n</atem:invoke>\n</atem:function_calls>",
+    ));
+    switch (nextImageCall("ok\n<atem:function_calls>\n<atem:invoke name=\"generate_image\">\n<atem:parameter name=\"pro")) {
         .partial => |p| try testing.expectEqualStrings("ok\n", p.text_before),
         else => return error.TestUnexpectedResult,
     }

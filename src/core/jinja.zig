@@ -2,13 +2,15 @@
 //!
 //! Scope note (a deliberate shortcut, named per the project rules): this is NOT
 //! a complete Jinja2. It implements exactly the subset the real GGUF-embedded
-//! `tokenizer.chat_template`s use (gemma4, qwen3/qwen3.5 ChatML, gemma3, llama),
-//! and is validated byte-exact against `jinja2`-rendered goldens (see the
-//! `jinja: golden ...` tests + `assets/jinja/fixtures.json`). It mirrors the
-//! philosophy of llama.cpp's `minja`: enough language to render chat templates
-//! faithfully, no more. Whitespace handling matches transformers'
-//! `apply_chat_template` env (`trim_blocks=True, lstrip_blocks=True`,
-//! `keep_trailing_newline=False`) plus the explicit `{%- -%}` / `{{- -}}` markers.
+//! `tokenizer.chat_template`s use (gemma4, qwen3/qwen3.5 ChatML, gemma3, llama,
+//! Muse Glimmer's recipient protocol), and is validated byte-exact against
+//! `jinja2`-rendered goldens (see the `jinja: golden ...` tests +
+//! `assets/jinja/fixtures.json`). It mirrors the philosophy of llama.cpp's
+//! `minja`: enough language to render chat templates faithfully, no more.
+//! Whitespace handling matches transformers' `apply_chat_template` env
+//! (`trim_blocks=True, lstrip_blocks=True`, `keep_trailing_newline=False`) plus
+//! the explicit `{%- -%}` / `{{- -}}` markers; transformers' `{% generation %}`
+//! loss-mask tags are parsed and render their body unchanged.
 //!
 //! Usage:
 //!   var tmpl = try Template.parse(gpa, template_src);
@@ -101,7 +103,7 @@ const Expr = union(enum) {
     slice: struct { obj: *Expr, start: ?*Expr, end: ?*Expr, step: ?*Expr },
     call: struct { callee: *Expr, args: []*Expr, kwargs: []Kw },
     method: struct { obj: *Expr, name: []const u8, args: []*Expr },
-    filter: struct { value: *Expr, name: []const u8, args: []*Expr },
+    filter: struct { value: *Expr, name: []const u8, args: []*Expr, kwargs: []Kw = &.{} },
     do_test: struct { value: *Expr, name: []const u8, negate: bool, args: []*Expr },
     binop: struct { op: BinOp, lhs: *Expr, rhs: *Expr },
     unop: struct { op: UnOp, operand: *Expr },
@@ -111,7 +113,7 @@ const Expr = union(enum) {
 };
 
 const SetTarget = struct { root: []const u8, fields: [][]const u8 };
-const FilterSpec = struct { name: []const u8, args: []*Expr };
+const FilterSpec = struct { name: []const u8, args: []*Expr, kwargs: []Kw = &.{} };
 
 const Branch = struct { cond: *Expr, body: []Node };
 
@@ -137,11 +139,34 @@ const Node = union(enum) {
 // ---------------------------------------------------------------------------
 
 const Sym = enum {
-    ident, int, float, str,
-    lparen, rparen, lbrack, rbrack, lbrace, rbrace,
-    comma, colon, dot, pipe, tilde,
-    plus, minus, star, slash, dslash, percent,
-    eq, ne, lt, gt, le, ge, assign,
+    ident,
+    int,
+    float,
+    str,
+    lparen,
+    rparen,
+    lbrack,
+    rbrack,
+    lbrace,
+    rbrace,
+    comma,
+    colon,
+    dot,
+    pipe,
+    tilde,
+    plus,
+    minus,
+    star,
+    slash,
+    dslash,
+    percent,
+    eq,
+    ne,
+    lt,
+    gt,
+    le,
+    ge,
+    assign,
 };
 
 const Tok = struct {
@@ -187,6 +212,11 @@ pub const qwen3_template: []const u8 = @embedFile("assets/jinja/qwen3.jinja");
 /// jinja2 (fixtures).
 pub const qwen3vl_template: []const u8 = @embedFile("assets/jinja/qwen3vl.jinja");
 
+/// Muse Glimmer's official chat template (Apache-2.0), byte-identical to the
+/// `chat_template.jinja` its HuggingFace release ships (sha256 4cb5a9b3303f1fee5d4effcc3877354ba240d507bfc64d8904c9ef541551ab15),
+/// for GGUFs that dropped it. Verified byte-exact vs jinja2 (fixtures).
+pub const muse_glimmer_template: []const u8 = @embedFile("assets/jinja/muse_glimmer.jinja");
+
 /// Beers' chat turn: Qwen3-VL's, with the assistant turn primed by `<think>\n` when
 /// thinking is on, as the reference's `generate_chat_text(enable_think=True)` does, and
 /// a past assistant turn cut after its last `</think>`, Qwen3's convention (a primed
@@ -223,7 +253,6 @@ pub const Template = struct {
             // would be freed on error, but we keep the arena for the message.
             var t = Template{ .arena = arena, .nodes = &.{}, .diag = p.diag };
             _ = &t;
-            if (std.c.getenv("TP_JINJA_DEBUG") != null) std.debug.print("jinja parse: {s} (block {d}/{d})\n", .{ p.diag, p.i, p.chunks.len });
             return e;
         };
         if (p.i != p.chunks.len) {
@@ -250,10 +279,7 @@ pub const Template = struct {
         // the caller's list with the caller's allocator (the arena, and every
         // transient value in it, is freed on return).
         var buf: std.ArrayList(u8) = .empty;
-        interp.execNodes(self.nodes, &buf) catch |e| {
-            if (std.c.getenv("TP_JINJA_DEBUG") != null) std.debug.print("jinja render: {s}\n", .{interp.diag});
-            return e;
-        };
+        interp.execNodes(self.nodes, &buf) catch |e| return e;
         try out.appendSlice(gpa, buf.items);
     }
 };
@@ -353,13 +379,15 @@ fn scan(a: std.mem.Allocator, src: []const u8) Error![]Chunk {
                 // empty stmt-less marker by folding trims into neighbors, we do
                 // that by emitting a zero-effect tag record we later drop, but
                 // simplest: keep trims by pushing a sentinel handled below.
-                try raws.append(a, .{ .tag = .{
-                    .kind = .stmt,
-                    .left_trim = left_trim,
-                    .right_trim = right_trim,
-                    .inner = "", // empty inner => comment sentinel
-                    .is_block = true,
-                } });
+                try raws.append(a, .{
+                    .tag = .{
+                        .kind = .stmt,
+                        .left_trim = left_trim,
+                        .right_trim = right_trim,
+                        .inner = "", // empty inner => comment sentinel
+                        .is_block = true,
+                    },
+                });
             }
             i = close_at + close.len;
             text_start = i;
@@ -513,10 +541,7 @@ fn lexInner(a: std.mem.Allocator, s: []const u8) Error![]Tok {
             '<' => .lt,
             '>' => .gt,
             '=' => .assign,
-            else => {
-                if (std.c.getenv("TP_JINJA_DEBUG") != null) std.debug.print("jinja lex: bad char '{c}' near: {s}\n", .{ s[i], s[i -| 30 .. @min(s.len, i + 30)] });
-                return Error.JinjaParse;
-            },
+            else => return Error.JinjaParse,
         };
         try toks.append(a, .{ .sym = one });
         i += 1;
@@ -599,8 +624,13 @@ const Parser = struct {
                     self.ti += 1;
                     const fname = try self.expectIdent();
                     var fargs: []*Expr = &.{};
-                    if (self.peekSym() == .lparen) fargs = (try self.parseCallArgs()).pos;
-                    try filters.append(self.a, .{ .name = fname, .args = fargs });
+                    var fkw: []Kw = &.{};
+                    if (self.peekSym() == .lparen) {
+                        const call = try self.parseCallArgs();
+                        fargs = call.pos;
+                        fkw = call.kw;
+                    }
+                    try filters.append(self.a, .{ .name = fname, .args = fargs, .kwargs = fkw });
                 }
                 try self.endTag();
                 const body = try self.parseNodes(&.{"endset"});
@@ -860,6 +890,21 @@ const Parser = struct {
                 if (self.peekSym() == .comma) self.ti += 1 else break;
             }
             try self.expect(.rparen);
+        } else if (self.peekSym()) |s| {
+            // A bare test argument, as in `is sameas false`.
+            const is_clause = struct {
+                fn f(id: []const u8) bool {
+                    for ([_][]const u8{ "and", "or", "else", "if", "elif", "endif", "endfor", "for", "in", "not" }) |k|
+                        if (std.mem.eql(u8, id, k)) return true;
+                    return false;
+                }
+            }.f;
+            const can_start = switch (s) {
+                .ident, .str, .int, .float, .lparen, .lbrack, .lbrace => true,
+                else => false,
+            };
+            if (can_start and (s != .ident or !is_clause(self.toks[self.ti].text)))
+                try args.append(self.a, try self.parseMath2());
         }
         return self.mk(.{ .do_test = .{ .value = value, .name = name, .negate = negate, .args = args.items } });
     }
@@ -965,11 +1010,13 @@ const Parser = struct {
                     self.ti += 1;
                     const name = try self.expectIdent();
                     var fargs: []*Expr = &.{};
+                    var fkw: []Kw = &.{};
                     if (self.peekSym() == .lparen) {
                         const args = try self.parseCallArgs();
                         fargs = args.pos;
+                        fkw = args.kw;
                     }
-                    e = try self.mk(.{ .filter = .{ .value = e, .name = name, .args = fargs } });
+                    e = try self.mk(.{ .filter = .{ .value = e, .name = name, .args = fargs, .kwargs = fkw } });
                 },
                 else => break,
             }
@@ -1156,7 +1203,7 @@ const Interp = struct {
                 var buf: std.ArrayList(u8) = .empty;
                 try self.execNodes(sb.body, &buf);
                 var v: Value = self.strVal(buf.items);
-                for (sb.filters) |f| v = try self.applyFilterToValue(f.name, v, f.args);
+                for (sb.filters) |f| v = try self.applyFilterToValue(f.name, v, f.args, f.kwargs);
                 try self.assignTarget(sb.target, v);
             },
             .if_ => |iff| {
@@ -1288,7 +1335,7 @@ const Interp = struct {
                 if ((try self.eval(t.cond)).truthy()) return self.eval(t.then);
                 return self.eval(t.els);
             },
-            .filter => |fl| return self.evalFilter(fl.name, fl.value, fl.args),
+            .filter => |fl| return self.evalFilter(fl.name, fl.value, fl.args, fl.kwargs),
             .do_test => |t| {
                 const r = try self.evalTest(t.name, t.value, t.args);
                 return .{ .boolean = if (t.negate) !r else r };
@@ -1315,6 +1362,12 @@ const Interp = struct {
         switch (op) {
             .add => {
                 if (l == .str and r == .str) return self.strVal(try std.mem.concat(self.a, u8, &.{ l.str, r.str }));
+                if (l == .list and r == .list) {
+                    const out = try self.newList();
+                    for (l.list.items.items) |it| try out.items.append(self.a, it);
+                    for (r.list.items.items) |it| try out.items.append(self.a, it);
+                    return .{ .list = out };
+                }
                 return self.numBinop(l, r, .add);
             },
             .sub => return self.numBinop(l, r, .sub),
@@ -1639,12 +1692,17 @@ const Interp = struct {
 
     // --- filters ----------------------------------------------------------
 
-    fn evalFilter(self: *Interp, name: []const u8, value_e: *const Expr, args: []const *Expr) Error!Value {
+    fn evalFilter(self: *Interp, name: []const u8, value_e: *const Expr, args: []const *Expr, kwargs: []Kw) Error!Value {
         const v = try self.eval(value_e);
-        return self.applyFilterToValue(name, v, args);
+        return self.applyFilterToValue(name, v, args, kwargs);
     }
 
-    fn applyFilterToValue(self: *Interp, name: []const u8, v: Value, args: []const *Expr) Error!Value {
+    fn kwFlag(self: *Interp, name: []const u8, kwargs: []Kw, default: bool) Error!bool {
+        for (kwargs) |kw| if (std.mem.eql(u8, kw.name, name)) return (try self.eval(kw.val)).truthy();
+        return default;
+    }
+
+    fn applyFilterToValue(self: *Interp, name: []const u8, v: Value, args: []const *Expr, kwargs: []Kw) Error!Value {
         if (std.mem.eql(u8, name, "default") or std.mem.eql(u8, name, "d")) {
             const use_default = if (args.len >= 2 and (try self.eval(args[1])).truthy())
                 !v.truthy()
@@ -1734,6 +1792,38 @@ const Interp = struct {
             }
             return .{ .list = l };
         }
+        if (std.mem.eql(u8, name, "unique")) {
+            if (v != .list) return v;
+            const case_sensitive = try self.kwFlag("case_sensitive", kwargs, false);
+            const l = try self.newList();
+            for (v.list.items.items) |it| {
+                var seen = false;
+                for (l.items.items) |prev| if (self.valueEqlCase(prev, it, case_sensitive)) {
+                    seen = true;
+                    break;
+                };
+                if (!seen) try l.items.append(self.a, it);
+            }
+            return .{ .list = l };
+        }
+        if (std.mem.eql(u8, name, "sort")) {
+            if (v != .list) return v;
+            const case_sensitive = try self.kwFlag("case_sensitive", kwargs, false);
+            const reverse = try self.kwFlag("reverse", kwargs, false);
+            const items = try self.a.dupe(Value, v.list.items.items);
+            std.sort.block(Value, items, case_sensitive, struct {
+                fn lt(cs: bool, x: Value, y: Value) bool {
+                    return cmpValues(x, y, cs) == .lt;
+                }
+            }.lt);
+            const l = try self.newList();
+            if (reverse) {
+                for (0..items.len) |k| try l.items.append(self.a, items[items.len - 1 - k]);
+            } else {
+                for (items) |it| try l.items.append(self.a, it);
+            }
+            return .{ .list = l };
+        }
         if (std.mem.eql(u8, name, "dictsort")) {
             if (v != .dict) return v;
             const entries = try self.a.dupe(Entry, v.dict.entries.items);
@@ -1816,6 +1906,31 @@ const Interp = struct {
         return self.rt2("unknown test in filter");
     }
 
+    fn valueEqlCase(self: *Interp, l: Value, r: Value, case_sensitive: bool) bool {
+        if (!case_sensitive and l == .str and r == .str) return std.ascii.eqlIgnoreCase(l.str, r.str);
+        return self.valueEql(l, r);
+    }
+
+    fn cmpValues(x: Value, y: Value, case_sensitive: bool) std.math.Order {
+        if (x == .str and y == .str) {
+            if (case_sensitive) return std.mem.order(u8, x.str, y.str);
+            const n = @min(x.str.len, y.str.len);
+            for (0..n) |i| {
+                const a = std.ascii.toLower(x.str[i]);
+                const b = std.ascii.toLower(y.str[i]);
+                if (a != b) return if (a < b) .lt else .gt;
+            }
+            return std.math.order(x.str.len, y.str.len);
+        }
+        if (x == .int and y == .int) return std.math.order(x.int, y.int);
+        if ((x == .int or x == .float) and (y == .int or y == .float)) {
+            const xf = if (x == .int) @as(f64, @floatFromInt(x.int)) else x.float;
+            const yf = if (y == .int) @as(f64, @floatFromInt(y.int)) else y.float;
+            return std.math.order(xf, yf);
+        }
+        return .eq;
+    }
+
     fn applyNamedFilter(self: *Interp, fname: []const u8, item: Value) Error!Value {
         if (std.mem.eql(u8, fname, "upper")) return self.strVal(try std.ascii.allocUpperString(self.a, try self.toStr(item)));
         if (std.mem.eql(u8, fname, "lower")) return self.strVal(try std.ascii.allocLowerString(self.a, try self.toStr(item)));
@@ -1827,8 +1942,15 @@ const Interp = struct {
     // --- tests ------------------------------------------------------------
 
     fn evalTest(self: *Interp, name: []const u8, value_e: *const Expr, args: []const *Expr) Error!bool {
-        _ = args;
         const v = try self.eval(value_e);
+        if (std.mem.eql(u8, name, "equalto") or std.mem.eql(u8, name, "eq") or std.mem.eql(u8, name, "==") or std.mem.eql(u8, name, "sameas")) {
+            if (args.len < 1) return false;
+            return self.valueEql(v, try self.eval(args[0]));
+        }
+        if (std.mem.eql(u8, name, "ne") or std.mem.eql(u8, name, "!=")) {
+            if (args.len < 1) return true;
+            return !self.valueEql(v, try self.eval(args[0]));
+        }
         if (std.mem.eql(u8, name, "defined")) return v != .undef;
         if (std.mem.eql(u8, name, "undefined")) return v == .undef;
         if (std.mem.eql(u8, name, "none")) return v == .none;
@@ -2085,6 +2207,7 @@ test "jinja: every embedded template is the one its goldens render" {
         .{ "gemma4_canonical", gemma4_canonical_template },
         .{ "qwen3vl", qwen3vl_template },
         .{ "beers", beers_template },
+        .{ "muse_glimmer", muse_glimmer_template },
     };
     for (embedded) |e| {
         errdefer std.debug.print("embedded template {s} differs from its fixture copy\n", .{e[0]});

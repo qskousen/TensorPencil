@@ -63,11 +63,11 @@ const usage =
     \\so it takes the CPU-sampling path on GPU backends (slower per token).
     \\Seed defaults to the clock; pass --seed to reproduce a session (it is
     \\the base of a per-turn seed sequence, so turns stay independent).
-    \\Reasoning is on by default for models that support it (Qwen3.5, K2 Horizon, Gemma 4):
-    \\the model emits a thought block before its answer. --no-think disables it
-    \\(the turn is primed with an empty thought so the model answers directly);
+    \\Reasoning is on by default for models that support it (Qwen3.5, K2 Horizon, Gemma 4,
+    \\Muse Glimmer): the model emits a thought block before its answer. --no-think disables
+    \\it (the turn is primed with an empty thought so the model answers directly);
     \\--think forces it on. No effect on non-reasoning models (e.g. Gemma 3).
-    \\--reasoning-effort selects K2 Horizon's high, medium, or low thought mode.
+    \\--reasoning-effort selects K2 Horizon's or Muse Glimmer's high, medium, or low thought mode.
     \\Which markers delimit a thought block is read from the model's OWN chat
     \\template when it names a pair this build knows, and only otherwise guessed
     \\from the architecture. --reasoning-markers overrides both, for a fine-tune
@@ -491,6 +491,23 @@ pub fn main(init: std.process.Init) !void {
         return runGemma3(arena, gpa, io, &st.gguf, backend, image_path, mmproj_path, prompt, system, opts, profile, stdout);
     }
 
+    // Muse Glimmer: Gemma 2 derivative sharing the dense decoder stack.
+    if (st == .gguf and st.gguf.getStr("general.architecture") != null and
+        std.mem.eql(u8, st.gguf.getStr("general.architecture").?, "muse-glimmer"))
+    {
+        if (draft_path != null or eagle_path != null or opts.spec_k > 0 or opts.tree_nodes > 0) {
+            try stdout.writeAll("speculative decoding is not supported for muse-glimmer models yet\n");
+            try stdout.flush();
+            return error.InvalidArgument;
+        }
+        if (cpu_split != null or dynamic_offload) {
+            try stdout.writeAll("--cpu-layers / --offload-grow is only supported for qwen35 models\n");
+            try stdout.flush();
+            return error.InvalidArgument;
+        }
+        return runMuseGlimmer(arena, gpa, io, &st.gguf, backend, image_path, mmproj_path, prompt, system, opts, profile, stdout);
+    }
+
     // Gemma 4 (per-layer local/global attention geometry, V-norm, out_scale,
     // proportional RoPE): text-only CPU model for now (GPU + vision are
     // follow-ups).
@@ -629,7 +646,7 @@ fn runQwen3(
     // from `chat_template.system_prompt`; only the no-template hand-glue
     // interactive fallback needs the system primed into `ids` up front.
     if (prompt) |p| {
-        try appendOneShotPrompt(&tok, gpa, system, p, &ids);
+        try appendOneShotPrompt(&tok, gpa, io, system, p, &ids);
     } else if (llm.chat_template.active == null) {
         try llm.chat.appendSystem(&tok, gpa, system, &ids);
     }
@@ -732,6 +749,7 @@ const ImageChat = union(enum) {
         be: *TensorPencil.gpu.cuda.Backend,
         io: Io,
     },
+    muse_glimmer: struct { vit: *const TensorPencil.models.muse_glimmer_vit.Vit, be: *TensorPencil.gpu.cuda.Backend },
 };
 
 /// Build and prefill an interactive turn containing @image mentions:
@@ -800,6 +818,10 @@ fn imageTurn(
                             break :blk .{ .embeds = e.embeds, .grid_w = e.grid_w, .grid_h = e.grid_h };
                         }
                         const e = try TensorPencil.models.gemma4v_vit_cuda.encode(g4.v.?, g4.be, g4.io, gpa, dec.pixels, dec.width, dec.height);
+                        break :blk .{ .embeds = e.embeds, .grid_w = e.grid_w, .grid_h = e.grid_h };
+                    },
+                    .muse_glimmer => |m| blk: {
+                        const e = try TensorPencil.models.muse_glimmer_vit_cuda.encode(m.vit, m.be, gpa, dec.pixels, dec.width, dec.height);
                         break :blk .{ .embeds = e.embeds, .grid_w = e.grid_w, .grid_h = e.grid_h };
                     },
                 };
@@ -907,6 +929,7 @@ fn setupChatTemplateWith(arena: std.mem.Allocator, ct: ?llm.chat_template.ChatTe
 fn appendOneShotPrompt(
     tok: *const TensorPencil.tokenizer.Tokenizer,
     gpa: std.mem.Allocator,
+    io: Io,
     system: ?[]const u8,
     prompt: []const u8,
     ids: *std.ArrayList(u32),
@@ -916,15 +939,19 @@ fn appendOneShotPrompt(
         defer msgs.deinit(gpa);
         if (system) |s| try msgs.append(gpa, .{ .role = .system, .content = s });
         try msgs.append(gpa, .{ .role = .user, .content = prompt });
+        const date = try llm.chat_template.currentDate(gpa, io);
+        defer gpa.free(date);
         try ct.renderIds(tok, gpa, .{
             .messages = msgs.items,
             .bos_token = llm.chat_template.bos,
             .eos_token = llm.chat_template.eos,
             .enable_thinking = llm.chat.enable_thinking,
             .reasoning_effort = llm.chat.templateReasoningEffort(),
+            .current_date = date,
             .add_generation_prompt = true,
             .tools = llm.chat_template.tools,
         }, ids);
+        try llm.chat.appendGenerationSuffixFor(tok, gpa, llm.chat.enable_thinking, ids);
     } else {
         try llm.chat.appendSystem(tok, gpa, system, ids);
         try llm.chat.appendUser(tok, gpa, prompt, ids);
@@ -1028,6 +1055,10 @@ fn encodeMention(ic: ImageChat, gpa: std.mem.Allocator, path: []const u8, stdout
             const e = try TensorPencil.models.gemma4v_vit_cuda.encode(g4.v.?, g4.be, g4.io, gpa, dec.pixels, dec.width, dec.height);
             break :blk .{ .embeds = e.embeds, .grid_w = e.grid_w, .grid_h = e.grid_h };
         },
+        .muse_glimmer => |m| blk: {
+            const e = try TensorPencil.models.muse_glimmer_vit_cuda.encode(m.vit, m.be, gpa, dec.pixels, dec.width, dec.height);
+            break :blk .{ .embeds = e.embeds, .grid_w = e.grid_w, .grid_h = e.grid_h };
+        },
     };
     try stdout.print("[{s}: {d}x{d} -> {d} rows]\n", .{ path, dec.width, dec.height, im.grid_w * im.grid_h });
     try stdout.flush();
@@ -1042,6 +1073,7 @@ fn imageExpandFor(tok: *const TensorPencil.tokenizer.Tokenizer) ?llm.chat_templa
         .k2_horizon => null,
         .gemma => llm.chat_template.ImageExpand.gemma3(tok),
         .gemma4 => llm.chat_template.ImageExpand.gemma4(tok),
+        .muse_glimmer => llm.chat_template.ImageExpand.muse(tok),
     };
 }
 
@@ -1095,6 +1127,71 @@ fn reportToolCalls(
     try stdout.flush();
 }
 
+/// Parse a Muse tool-recipient body into the transcript's `ToolCall` list.
+fn parseMuseToolCalls(gpa: std.mem.Allocator, body: []const u8) !?[]llm.chat_template.ToolCall {
+    var calls: std.ArrayList(llm.tool_call.Call) = .empty;
+    var bad: usize = 0;
+    llm.tool_call.parseAll(gpa, body, &calls, &bad) catch |err| {
+        for (calls.items) |*c| c.deinit(gpa);
+        calls.deinit(gpa);
+        return err;
+    };
+    if (calls.items.len == 0) {
+        calls.deinit(gpa);
+        return null;
+    }
+    const arr = gpa.alloc(llm.chat_template.ToolCall, calls.items.len) catch |err| {
+        for (calls.items) |*c| c.deinit(gpa);
+        calls.deinit(gpa);
+        return err;
+    };
+    for (calls.items, 0..) |c, i| arr[i] = .{ .name = c.name, .arguments_json = c.arguments_json };
+    calls.deinit(gpa); // fields moved into arr
+    return arr;
+}
+
+/// Turn a raw Muse Glimmer assistant generation into a structured template
+/// message: strip the recipient envelopes, keep reasoning apart from answer and
+/// hand any `<atem:function_calls>` back as `tool_calls` so the next render
+/// reproduces the trained transcript instead of escaping protocol markup.
+fn museAssistantMessage(gpa: std.mem.Allocator, reply: []const u8) !llm.chat_template.Message {
+    const m = llm.tool_call.splitMuse(reply);
+    const content = try gpa.dupe(u8, m.answer);
+    errdefer gpa.free(content);
+    var reasoning: ?[]const u8 = null;
+    if (m.think) |t| {
+        reasoning = try gpa.dupe(u8, t);
+        errdefer if (reasoning) |r| if (r.len > 0) gpa.free(r);
+    }
+    var tool_calls: ?[]llm.chat_template.ToolCall = null;
+    if (m.tool) |tb| {
+        tool_calls = try parseMuseToolCalls(gpa, tb);
+        errdefer if (tool_calls) |cs| {
+            for (cs) |c| {
+                if (c.name.len > 0) gpa.free(c.name);
+                if (c.arguments_json.len > 0) gpa.free(c.arguments_json);
+            }
+            gpa.free(cs);
+        };
+    }
+    return .{
+        .role = .assistant,
+        .content = content,
+        .reasoning_content = reasoning,
+        .tool_calls = tool_calls,
+    };
+}
+
+fn lastAssistantToolName(transcript: []const llm.chat_template.Message) ?[]const u8 {
+    var i = transcript.len;
+    while (i > 0) {
+        i -= 1;
+        if (transcript[i].role != .assistant) continue;
+        if (transcript[i].tool_calls) |calls| if (calls.len > 0) return calls[calls.len - 1].name;
+    }
+    return null;
+}
+
 fn renderDrivenChat(
     model: anytype,
     tok: *const TensorPencil.tokenizer.Tokenizer,
@@ -1112,6 +1209,8 @@ fn renderDrivenChat(
     const eos = llm.chat_template.eos;
     const img_ok = comptime @hasDecl(M, "prefillImage");
     const exp: ?llm.chat_template.ImageExpand = if (img_ok and img_chat != null) imageExpandFor(tok) else null;
+    const current_date = try llm.chat_template.currentDate(gpa, io);
+    defer gpa.free(current_date);
 
     // Tool capability is MEASURED off the loaded template, never inferred from
     // the architecture (see chat_template.supportsTools): a finetune that strips
@@ -1133,7 +1232,19 @@ fn renderDrivenChat(
             if (m.parts) |ps| {
                 for (ps) |p| if (p == .text) gpa.free(p.text);
                 gpa.free(ps);
-            } else if (m.content.len > 0) gpa.free(m.content);
+            } else {
+                if (m.content.len > 0) gpa.free(m.content);
+                if (m.reasoning_content) |r| if (r.len > 0) gpa.free(r);
+            }
+            if (m.name.len > 0) gpa.free(m.name);
+            if (m.recipient.len > 0) gpa.free(m.recipient);
+            if (m.tool_calls) |calls| {
+                for (calls) |c| {
+                    if (c.name.len > 0) gpa.free(c.name);
+                    if (c.arguments_json.len > 0) gpa.free(c.arguments_json);
+                }
+                gpa.free(calls);
+            }
         }
         transcript.deinit(gpa);
     }
@@ -1188,7 +1299,17 @@ fn renderDrivenChat(
                 try stdout.flush();
                 continue;
             }
-            try transcript.append(gpa, .{ .role = .tool, .content = try gpa.dupe(u8, body) });
+            var tool_name: []const u8 = "";
+            if (llm.chat.family == .muse_glimmer) {
+                const name = lastAssistantToolName(transcript.items) orelse {
+                    try stdout.writeAll("[no recent tool call to answer; send the result as an ordinary message]\n");
+                    try stdout.flush();
+                    continue;
+                };
+                tool_name = try gpa.dupe(u8, name);
+            }
+            errdefer if (tool_name.len > 0) gpa.free(tool_name);
+            try transcript.append(gpa, .{ .role = .tool, .content = try gpa.dupe(u8, body), .name = tool_name });
             is_tool_turn = true;
         }
 
@@ -1259,6 +1380,7 @@ fn renderDrivenChat(
             .eos_token = eos,
             .enable_thinking = llm.chat.enable_thinking,
             .reasoning_effort = llm.chat.templateReasoningEffort(),
+            .current_date = current_date,
             .add_generation_prompt = true,
             .tools = llm.chat_template.tools,
         };
@@ -1266,6 +1388,7 @@ fn renderDrivenChat(
             try ct.renderIdsMM(tok, gpa, ropts, e, grids.items, &desired, &image_rows)
         else
             try ct.renderIds(tok, gpa, ropts, &desired);
+        try llm.chat.appendGenerationSuffixFor(tok, gpa, llm.chat.enable_thinking, &desired);
 
         if (getenv("TP_DUMP_CTX") != null) {
             const dbg = try tok.decodeAlloc(gpa, desired.items);
@@ -1320,11 +1443,20 @@ fn renderDrivenChat(
         committed.clearRetainingCapacity();
         try committed.appendSlice(gpa, desired.items);
         // Store the assistant reply RAW (thought included), strip_thinking
-        // removes it from context on the next render.
+        // removes it from context on the next render. Muse Glimmer's recipient
+        // protocol is parsed into structured content/reasoning/tool calls so the
+        // template can re-render it as the trained transcript instead of escaping
+        // the markup into prose on the next turn.
         const reply = try tok.decodeAlloc(gpa, desired.items[gen_start..]);
-        try transcript.append(gpa, .{ .role = .assistant, .content = reply });
         total += n;
         try reportToolCalls(gpa, reply, primed, tool_role_ok, stdout);
+        if (llm.chat.family == .muse_glimmer) {
+            const assistant_msg = try museAssistantMessage(gpa, reply);
+            gpa.free(reply);
+            try transcript.append(gpa, assistant_msg);
+        } else {
+            try transcript.append(gpa, .{ .role = .assistant, .content = reply });
+        }
 
         const st = llm.session.Stats.of(model);
         const dt = @as(f64, @floatFromInt(Io.Clock.real.now(io).nanoseconds - t0)) / 1e9;
@@ -1876,7 +2008,7 @@ fn runQwen35(
         // Through the chat template, the same source of truth the interactive
         // `renderDrivenChat` below uses, so a one-shot and a chat first turn
         // agree. Falls back to the hand glue when there is no template.
-        try appendOneShotPrompt(&tok, gpa, system, p, &ids);
+        try appendOneShotPrompt(&tok, gpa, io, system, p, &ids);
     } else {
         try llm.chat.appendSystem(&tok, gpa, system, &ids);
     }
@@ -2029,7 +2161,7 @@ fn runK2Horizon(
     var ids: std.ArrayList(u32) = .empty;
     defer ids.deinit(gpa);
     if (prompt) |p| {
-        try appendOneShotPrompt(&tok, gpa, system, p, &ids);
+        try appendOneShotPrompt(&tok, gpa, io, system, p, &ids);
     } else if (llm.chat_template.active == null) {
         try llm.chat.appendSystem(&tok, gpa, system, &ids);
     }
@@ -2443,6 +2575,174 @@ fn runGemma4(
     const res = try llm.session.run(Spec, dev, backend, &lm, ids.items.len, prefiller, driver, io, gpa, cap, stdout);
     // On a CUDA backend the device breakdown is the useful one; the `defer`
     // above only covers the CPU profiler (which stays empty on cuda/zig-cuda).
+    if (profile) if (be_cuda) |be| {
+        llm.session.printCudaProfile(stdout, be) catch {};
+        stdout.flush() catch {};
+    };
+    const setup_s = @as(f64, @floatFromInt(res.t0 - t_init)) / 1e9;
+    const elapsed_s = @as(f64, @floatFromInt(Io.Clock.real.now(io).nanoseconds - res.t0)) / 1e9;
+    try llm.session.printSummary(stdout, prompt != null, res.n, setup_s, elapsed_s, res.stats, res.timing);
+    try stdout.flush();
+}
+
+fn runMuseGlimmer(
+    arena: std.mem.Allocator,
+    gpa: std.mem.Allocator,
+    io: Io,
+    g: *const TensorPencil.Gguf,
+    backend: BackendKind,
+    image_path: ?[]const u8,
+    mmproj_path: ?[]const u8,
+    prompt: ?[]const u8,
+    system: ?[]const u8,
+    opts: llm.engine.Options,
+    profile: bool,
+    stdout: *Io.Writer,
+) !void {
+    if (image_path != null) {
+        if (mmproj_path == null) {
+            try stdout.writeAll("--image requires --mmproj <mmproj.gguf> (the vision tower ships separately)\n");
+            try stdout.flush();
+            return error.InvalidArgument;
+        }
+        if (prompt == null) {
+            try stdout.writeAll("--image is one-shot (needs --prompt); in interactive chat attach images with @path.png mentions instead\n");
+            try stdout.flush();
+            return error.InvalidArgument;
+        }
+    }
+    const gemma4 = TensorPencil.models.gemma4;
+    var lm = try gemma4.Model.load(arena, g);
+    defer lm.deinit();
+    var tok = try TensorPencil.tokenizer.Tokenizer.initFromGguf(arena, g);
+    defer tok.deinit();
+    llm.chat.applyTokenizer(&tok);
+    llm.chat.setFamily(.muse_glimmer);
+    const ct: ?llm.chat_template.ChatTemplate = llm.chat_template.ChatTemplate.fromGguf(arena, g) catch null;
+    setupChatTemplateWith(arena, ct, &tok, system);
+
+    const be_cuda = try llm.session.bringUpCuda(arena, backend, profile);
+    defer if (be_cuda) |bb| bb.deinit();
+    llm.session.useFileReads(be_cuda, g);
+    const vk_ctx: ?*TensorPencil.gpu.Context = if (backend == .vulkan) try TensorPencil.gpu.Context.init(arena, io) else null;
+    defer if (vk_ctx) |c| c.deinit();
+
+    const ImgEmbeds = struct { embeds: []f32, grid_w: usize, grid_h: usize };
+    var mmg: ?TensorPencil.Gguf = null;
+    defer if (mmg) |*mg| mg.deinit();
+    var vit: ?TensorPencil.models.muse_glimmer_vit.Vit = null;
+    defer if (vit) |*v| v.deinit();
+    var img: ?ImgEmbeds = null;
+    defer if (img) |e| gpa.free(e.embeds);
+    var n_pre: usize = 0;
+    var n_img: usize = 0;
+    var image_rows: std.ArrayList(usize) = .empty;
+    defer image_rows.deinit(gpa);
+
+    if (mmproj_path) |mp| {
+        mmg = try TensorPencil.Gguf.open(arena, io, mp);
+        try requireVisionTower(&mmg.?, mp, stdout);
+        vit = try TensorPencil.models.muse_glimmer_vit.Vit.load(arena, &mmg.?);
+        if (image_path) |ip| {
+            const dec = try vips.loadRgb(gpa, ip);
+            defer gpa.free(dec.pixels);
+            const t_vit = Io.Clock.real.now(io).nanoseconds;
+            const e = if (be_cuda) |bb|
+                try TensorPencil.models.muse_glimmer_vit_cuda.encode(&vit.?, bb, gpa, dec.pixels, dec.width, dec.height)
+            else if (vk_ctx) |c|
+                try TensorPencil.models.muse_glimmer_vit_gpu.encode(&vit.?, c, gpa, dec.pixels, dec.width, dec.height)
+            else
+                try vit.?.encode(io, gpa, dec.pixels, dec.width, dec.height);
+            img = .{ .embeds = e.embeds, .grid_w = e.grid_w, .grid_h = e.grid_h };
+            const vit_s = @as(f64, @floatFromInt(Io.Clock.real.now(io).nanoseconds - t_vit)) / 1e9;
+            try stdout.print("[image {d}x{d} -> {d} tokens; vit {d:.1}s ({s})]\n", .{
+                dec.width, dec.height, e.grid_w * e.grid_h, vit_s, if (be_cuda != null or vk_ctx != null) "gpu" else "cpu",
+            });
+            try stdout.flush();
+        }
+    }
+
+    var ids: std.ArrayList(u32) = .empty;
+    defer ids.deinit(gpa);
+    if (img) |*e| {
+        n_img = e.grid_w * e.grid_h;
+        const active = llm.chat_template.active orelse {
+            try stdout.writeAll("--image needs a chat template (this checkpoint shipped none)\n");
+            try stdout.flush();
+            return error.InvalidArgument;
+        };
+        var parts: std.ArrayList(llm.chat_template.Part) = .empty;
+        defer parts.deinit(gpa);
+        try parts.append(gpa, .{ .image = .{ .grid_w = e.grid_w, .grid_h = e.grid_h } });
+        try parts.append(gpa, .{ .text = prompt.? });
+        var msgs: std.ArrayList(llm.chat_template.Message) = .empty;
+        defer msgs.deinit(gpa);
+        if (system) |s| try msgs.append(gpa, .{ .role = .system, .content = s });
+        try msgs.append(gpa, .{ .role = .user, .parts = parts.items });
+        const grids = [_]llm.chat_template.Grid{.{ .grid_w = e.grid_w, .grid_h = e.grid_h }};
+        const exp = llm.chat_template.ImageExpand.muse(&tok) orelse {
+            try stdout.writeAll("image tokenizer specials are missing (<|patch|>, <|image_start|>, <|image_end|>)\n");
+            try stdout.flush();
+            return error.InvalidArgument;
+        };
+        const date = try llm.chat_template.currentDate(gpa, io);
+        defer gpa.free(date);
+        try active.renderIdsMM(&tok, gpa, .{
+            .messages = msgs.items,
+            .bos_token = llm.chat_template.bos,
+            .eos_token = llm.chat_template.eos,
+            .enable_thinking = llm.chat.enable_thinking,
+            .reasoning_effort = llm.chat.templateReasoningEffort(),
+            .current_date = date,
+            .add_generation_prompt = true,
+            .tools = llm.chat_template.tools,
+        }, exp, &grids, &ids, &image_rows);
+        try llm.chat.appendGenerationSuffixFor(&tok, gpa, llm.chat.enable_thinking, &ids);
+        n_pre = image_rows.items[0];
+    } else if (prompt) |p| {
+        try appendOneShotPrompt(&tok, gpa, io, system, p, &ids);
+    } else if (llm.chat_template.active == null) {
+        try llm.chat.appendSystem(&tok, gpa, system, &ids);
+    }
+    try stdout.print("[{s} backend, muse-glimmer {d}L, {d} prompt tokens, ctx window {d}, max {d} new/turn, temp {d:.2}, seed {d}]\n", .{
+        @tagName(backend), lm.cfg.n_layers, ids.items.len, opts.max_context, opts.max_new_tokens, opts.sampling.temperature, opts.seed,
+    });
+    if (prompt == null) {
+        try stdout.writeAll("[interactive chat: Enter sends, Shift- or Alt-Enter adds a line, /exit or Ctrl-D quits]\n");
+    }
+    try stdout.writeAll("\n");
+    try stdout.flush();
+
+    const cap = try capacityPlan(opts, prompt, ids.items.len, false);
+    if (profile) {
+        TensorPencil.prof.reset();
+        TensorPencil.prof.enabled = true;
+    }
+    defer if (profile) TensorPencil.prof.report(stdout) catch {};
+
+    const dev: llm.session.Devices = .{ .cu_be = be_cuda, .vk_ctx = vk_ctx };
+    const Spec = llm.session.UniformSpec(
+        gemma4.Model,
+        gemma4.CpuModel,
+        TensorPencil.models.gemma4_cuda.CudaLM,
+        TensorPencil.models.gemma4_gpu.VulkanLM,
+    );
+    const prefiller: llm.session.ImagePrefiller(ImgEmbeds) = .{
+        .img = if (img) |*e| e else null,
+        .n_pre = n_pre,
+        .n_img = n_img,
+        .ids = ids.items,
+    };
+    var img_chat: ?ImageChat = null;
+    if (prompt == null and be_cuda != null) if (vit) |*v| {
+        img_chat = .{ .muse_glimmer = .{ .vit = v, .be = be_cuda.? } };
+    };
+    if (prompt == null and img_chat != null)
+        try stdout.writeAll("[attach images with @path.jpg / @\"path with spaces.png\" (png/jpeg/webp/gif/tiff), anywhere in a message]\n");
+    const driver: SimpleDriver = .{ .tok = &tok, .io = io, .gpa = gpa, .ids = &ids, .opts = opts, .stdout = stdout, .prompt = prompt, .img_chat = img_chat };
+
+    const t_init = Io.Clock.real.now(io).nanoseconds;
+    const res = try llm.session.run(Spec, dev, backend, &lm, ids.items.len, prefiller, driver, io, gpa, cap, stdout);
     if (profile) if (be_cuda) |be| {
         llm.session.printCudaProfile(stdout, be) catch {};
         stdout.flush() catch {};

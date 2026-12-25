@@ -44,9 +44,13 @@ pub const LayerSpec = struct {
     /// llama/Mistral family, which has no q_norm/k_norm tensors, those layer
     /// fields go unread, so the arch's Layer struct may leave them empty.
     qk_norm: bool = true,
+    /// Gate the attention output: attn_out *= sigmoid(gate_proj(normed)) before o_proj.
+    attn_gate: bool = false,
 };
 
 pub const qwen3_spec: LayerSpec = .{ .activation = .silu_mul };
+/// Muse Glimmer: Gemma sandwich norms, SwiGLU, QK norm and the attention output gate.
+pub const muse_glimmer_spec: LayerSpec = .{ .activation = .silu_mul, .sandwich_norms = true, .attn_gate = true };
 /// llama/Mistral: SwiGLU, no QK-norm. (RoPE is made rotate-half-compatible by
 /// un-permuting q/k weights at load, see qwen3.loadLayersCfg.)
 pub const llama_spec: LayerSpec = .{ .activation = .silu_mul, .qk_norm = false };
@@ -80,6 +84,13 @@ pub const Dims = struct {
     kv_dim: usize,
     intermediate: usize,
     sliding_window: usize = 0,
+    /// Epsilon for the post-attention and post-FFN norms; 0 reuses the caller's `eps`.
+    post_eps: f32 = 0,
+    /// Skip RoPE for the whole layer (Muse Glimmer's NoPE full-attention layers).
+    no_rope: bool = false,
+    /// Rotate adjacent pairs (ggml NORM layout) instead of rotate-half; Muse
+    /// Glimmer's Q/K weights are in NORM layout and its rope is interleaved.
+    rope_interleaved: bool = false,
 };
 
 /// The shared MLP block: norm -> gate/up -> gated activation -> down -> [post-ffn
@@ -99,8 +110,12 @@ fn mlpBlock(comptime spec: LayerSpec, io: std.Io, gpa: std.mem.Allocator, layer:
         .gelu_tanh_mul => ops.act.geluTanhMul(gate, up),
     }
     try ops.matmul.matmul(io, gpa, tmp, gate, seq, layer.down, null);
-    if (comptime spec.sandwich_norms) ops.norm.rmsNorm(tmp, tmp, layer.post_ffn_norm, eps);
+    if (comptime spec.sandwich_norms) ops.norm.rmsNorm(tmp, tmp, layer.post_ffn_norm, postEps(dims, eps));
     for (x, tmp) |*xi, ti| xi.* += ti;
+}
+
+fn postEps(dims: Dims, eps: f32) f32 {
+    return if (dims.post_eps != 0) dims.post_eps else eps;
 }
 
 /// Project + norm + rope Q/K/V into `s.q`/`s.k`/`s.v` (sliced to the layer's
@@ -108,7 +123,7 @@ fn mlpBlock(comptime spec: LayerSpec, io: std.Io, gpa: std.mem.Allocator, layer:
 /// is called by the caller AFTER this only for the tree path (which needs
 /// per-node positions); for fresh/cached this applies rope directly with
 /// `pos0`. Returns the exact-length q/k/v slices.
-fn qkvProject(comptime spec: LayerSpec, io: std.Io, gpa: std.mem.Allocator, layer: anytype, normed: []const f32, seq: usize, dims: Dims, eps: f32, s: anytype) !struct { q: []f32, k: []f32, v: []f32 } {
+fn qkvProject(comptime spec: LayerSpec, io: std.Io, gpa: std.mem.Allocator, layer: anytype, normed: []const f32, seq: usize, dims: Dims, eps: f32, s: anytype) !struct { q: []f32, k: []f32, v: []f32, gate: ?[]f32 } {
     const q = s.q[0 .. seq * dims.q_dim];
     const k = s.k[0 .. seq * dims.kv_dim];
     const v = s.v[0 .. seq * dims.kv_dim];
@@ -123,14 +138,22 @@ fn qkvProject(comptime spec: LayerSpec, io: std.Io, gpa: std.mem.Allocator, laye
             @memcpy(v, k);
         }
     } else {
-        try ops.matmul.matmul(io, gpa, v, normed, seq, layer.v, null);
+        const vw = if (comptime @typeInfo(@TypeOf(layer.v)) == .optional) layer.v.? else layer.v;
+        try ops.matmul.matmul(io, gpa, v, normed, seq, vw, null);
+    }
+    var gate: ?[]f32 = null;
+    if (comptime spec.attn_gate) {
+        const g = s.gate[0 .. seq * dims.q_dim];
+        const aw = if (comptime @typeInfo(@TypeOf(layer.attn_gate)) == .optional) layer.attn_gate.? else layer.attn_gate;
+        try ops.matmul.matmul(io, gpa, g, normed, seq, aw, null);
+        gate = g;
     }
     if (comptime spec.qk_norm) {
         ops.norm.rmsNorm(q, q, layer.q_norm, eps); // per-head: rows of head_dim
         ops.norm.rmsNorm(k, k, layer.k_norm, eps);
     }
     if (comptime spec.v_norm_unit) ops.norm.rmsNormUnit(v, v, dims.head_dim, eps);
-    return .{ .q = q, .k = k, .v = v };
+    return .{ .q = q, .k = k, .v = v, .gate = gate };
 }
 
 /// One decoder layer over `x` [seq, hidden], residuals added in place.
@@ -167,8 +190,15 @@ pub fn layerForward(
     ops.norm.rmsNorm(normed, x, layer.input_norm, eps);
     const qkv = try qkvProject(spec, io, gpa, layer, normed, seq, dims, eps, s);
     // applyRotateHalfAt at pos0 == applyRotateHalf for pos0 == 0 (fresh).
-    ops.rope.applyRotateHalfAt(qkv.q, freqs, pos0, seq, dims.n_heads, dims.head_dim);
-    ops.rope.applyRotateHalfAt(qkv.k, freqs, pos0, seq, dims.n_kv, dims.head_dim);
+    if (!dims.no_rope) {
+        if (dims.rope_interleaved) {
+            ops.rope.applyInterleavedAt(qkv.q, freqs, pos0, seq, dims.n_heads, dims.head_dim);
+            ops.rope.applyInterleavedAt(qkv.k, freqs, pos0, seq, dims.n_kv, dims.head_dim);
+        } else {
+            ops.rope.applyRotateHalfAt(qkv.q, freqs, pos0, seq, dims.n_heads, dims.head_dim);
+            ops.rope.applyRotateHalfAt(qkv.k, freqs, pos0, seq, dims.n_kv, dims.head_dim);
+        }
+    }
 
     if (comptime mode == .cached) {
         cache.write(l, qkv.k, qkv.v);
@@ -202,8 +232,9 @@ pub fn layerForward(
             .radius = if (bidirectional) dims.sliding_window else 0,
         });
     }
+    if (comptime spec.attn_gate) ops.act.sigmoidMul(attn_out, qkv.gate.?);
     try ops.matmul.matmul(io, gpa, tmp, attn_out, seq, layer.o, null);
-    if (comptime spec.sandwich_norms) ops.norm.rmsNorm(tmp, tmp, layer.post_attn_norm, eps);
+    if (comptime spec.sandwich_norms) ops.norm.rmsNorm(tmp, tmp, layer.post_attn_norm, postEps(dims, eps));
     for (x, tmp) |*xi, ti| xi.* += ti;
 
     // --- MLP ---
@@ -251,8 +282,15 @@ pub fn layerForwardBatchedFresh(
         const L = row_off[i + 1] - row_off[i];
         const qs = row_off[i] * dims.q_dim;
         const ks = row_off[i] * dims.kv_dim;
-        ops.rope.applyRotateHalfAt(qkv.q[qs..][0 .. L * dims.q_dim], freqs, 0, L, dims.n_heads, dims.head_dim);
-        ops.rope.applyRotateHalfAt(qkv.k[ks..][0 .. L * dims.kv_dim], freqs, 0, L, dims.n_kv, dims.head_dim);
+        if (!dims.no_rope) {
+            if (dims.rope_interleaved) {
+                ops.rope.applyInterleavedAt(qkv.q[qs..][0 .. L * dims.q_dim], freqs, 0, L, dims.n_heads, dims.head_dim);
+                ops.rope.applyInterleavedAt(qkv.k[ks..][0 .. L * dims.kv_dim], freqs, 0, L, dims.n_kv, dims.head_dim);
+            } else {
+                ops.rope.applyRotateHalfAt(qkv.q[qs..][0 .. L * dims.q_dim], freqs, 0, L, dims.n_heads, dims.head_dim);
+                ops.rope.applyRotateHalfAt(qkv.k[ks..][0 .. L * dims.kv_dim], freqs, 0, L, dims.n_kv, dims.head_dim);
+            }
+        }
         try ops.attention.attention(io, gpa, attn_out[qs..][0 .. L * dims.q_dim], qkv.q[qs..][0 .. L * dims.q_dim], qkv.k[ks..][0 .. L * dims.kv_dim], qkv.v[ks..][0 .. L * dims.kv_dim], .{
             .seq_q = L,
             .seq_kv = L,
@@ -265,8 +303,9 @@ pub fn layerForwardBatchedFresh(
             .radius = if (bidirectional) dims.sliding_window else 0,
         });
     }
+    if (comptime spec.attn_gate) ops.act.sigmoidMul(attn_out, qkv.gate.?);
     try ops.matmul.matmul(io, gpa, tmp, attn_out, total, layer.o, null);
-    if (comptime spec.sandwich_norms) ops.norm.rmsNorm(tmp, tmp, layer.post_attn_norm, eps);
+    if (comptime spec.sandwich_norms) ops.norm.rmsNorm(tmp, tmp, layer.post_attn_norm, postEps(dims, eps));
     for (x, tmp) |*xi, ti| xi.* += ti;
 
     // --- MLP (batched over all rows) ---
@@ -322,6 +361,7 @@ pub fn layerForwardTree(
         .n_kv_heads = dims.n_kv,
         .head_dim = dims.head_dim,
     });
+    if (comptime spec.attn_gate) ops.act.sigmoidMul(attn_out, qkv.gate.?);
     try ops.matmul.matmul(io, gpa, tmp, attn_out, n, layer.o, null);
     for (x, tmp) |*xi, ti| xi.* += ti;
 

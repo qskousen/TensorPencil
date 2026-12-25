@@ -199,7 +199,9 @@ fn isTekLo(cp: u21) bool {
 /// qwen2 in two places: letter runs are [\p{L}\p{M}]+ (combining marks join
 /// the run) and the punctuation class also excludes \p{M}.
 /// llama3 is qwen2's regex with digits in runs of up to three, as K2 has them.
-pub const Pretok = enum { qwen2, qwen35, k2_horizon, tekken, llama3 };
+/// llama4 is the GPT-4o pattern (case-split words with contractions, digits in
+/// threes, punctuation runs keeping slashes).
+pub const Pretok = enum { qwen2, qwen35, k2_horizon, tekken, llama3, llama4 };
 
 /// Tokenizer algorithm. `bpe` is GPT-2 byte-level BPE (Qwen family);
 /// `spm` is SentencePiece (tokenizer.ggml.model == "llama"; Gemma 3, Llama);
@@ -403,7 +405,7 @@ pub const Tokenizer = struct {
         const alloc = self.arena.allocator();
         const merged = try alloc.alloc(Special, self.specials.len + extra.len);
         @memcpy(merged[0..self.specials.len], self.specials);
-        @memcpy(merged[self.specials.len ..], extra);
+        @memcpy(merged[self.specials.len..], extra);
         std.mem.sort(Special, merged, {}, struct {
             fn lt(_: void, a: Special, b: Special) bool {
                 return a.text.len > b.text.len;
@@ -433,6 +435,8 @@ pub const Tokenizer = struct {
                 // Mistral (Nemo etc.): case-split letter runs, single-digit. llama.cpp splits
                 // "pixtral" with llama3's regex, but those tokenizer.json files carry tekken's.
                 pretok = .tekken;
+            } else if (std.mem.eql(u8, pre, "llama4")) {
+                pretok = .llama4;
             } else if (!std.mem.eql(u8, pre, "qwen2")) {
                 std.log.warn("gguf pretokenizer '{s}' not implemented; using the qwen2 regex", .{pre});
             }
@@ -494,7 +498,9 @@ pub const Tokenizer = struct {
         t.arena = arena;
         const eos: ?u32 = if (g.getUint("tokenizer.ggml.eos_token_id")) |e| @intCast(e) else null;
         t.turn_end = findSpecial(t.specials, "<|im_end|>") orelse
-            findSpecial(t.specials, "<|ifm|im_end|>") orelse eos orelse return error.MissingTokenizer;
+            findSpecial(t.specials, "<|ifm|im_end|>") orelse
+            findSpecial(t.specials, "<|eot|>") orelse
+            eos orelse return error.MissingTokenizer;
         t.eos = eos;
         t.pad = if (g.getUint("tokenizer.ggml.padding_token_id")) |p| @intCast(p) else eos orelse t.turn_end;
         // Prepend BOS only when the model asks for it (Mistral/llama: true;
@@ -1207,6 +1213,7 @@ pub const Tokenizer = struct {
     /// \p{M} from the punctuation class.
     fn pretokenEnd(pretok: Pretok, cps: []const u21, i: usize) usize {
         if (pretok == .tekken) return pretokenEndTekken(cps, i);
+        if (pretok == .llama4) return pretokenEndLlama4(cps, i);
         const n = cps.len;
         const c0 = cps[i];
 
@@ -1280,6 +1287,79 @@ pub const Tokenizer = struct {
 
     fn asciiLower(cp: u21) u21 {
         return if (cp >= 'A' and cp <= 'Z') cp + 32 else cp;
+    }
+
+    /// End index (exclusive) of the GPT-4o / llama4 pretoken starting at `i`:
+    ///   <o200k words> | \p{N}{1,3} | ?[^\s\p{L}\p{N}]+[\r\n/]* | \s*[\r\n]+
+    ///   | \s+(?!\S) | \s+
+    /// where a word is a case-split letter run with an optional contraction.
+    fn pretokenEndLlama4(cps: []const u21, i: usize) usize {
+        const n = cps.len;
+        const c0 = cps[i];
+        const isLM = struct {
+            fn f(cp: u21) bool {
+                return isLetter(cp) or isMark(cp);
+            }
+        }.f;
+
+        // 1: optional non-letter/number/CRLF prefix + case-split letter run.
+        var end: usize = undefined;
+        if (isLM(c0)) {
+            end = caseRun(cps, i);
+        } else if (c0 != '\r' and c0 != '\n' and !isLetter(c0) and !isNumber(c0) and
+            i + 1 < n and isLM(cps[i + 1]))
+        {
+            end = caseRun(cps, i + 1);
+        } else {
+            end = 0;
+        }
+        if (end != 0) {
+            // Optional (?i:'s|'t|'re|'ve|'m|'ll|'d) after the word.
+            if (end < n and cps[end] == '\'') {
+                if (end + 1 < n) {
+                    const c1 = asciiLower(cps[end + 1]);
+                    if (c1 == 's' or c1 == 't' or c1 == 'm' or c1 == 'd') return end + 2;
+                    if (end + 2 < n) {
+                        const c2 = asciiLower(cps[end + 2]);
+                        if ((c1 == 'r' and c2 == 'e') or (c1 == 'v' and c2 == 'e') or (c1 == 'l' and c2 == 'l')) return end + 3;
+                    }
+                }
+            }
+            return end;
+        }
+
+        // 2: \p{N}{1,3}
+        if (isNumber(c0)) {
+            var j = i + 1;
+            while (j < n and j - i < 3 and isNumber(cps[j])) j += 1;
+            return j;
+        }
+
+        // 3: optional space + punctuation run + trailing [\r\n/]* run.
+        {
+            var j = i;
+            if (cps[j] == ' ') j += 1;
+            var k = j;
+            while (k < n and !isWs(cps[k]) and !isLetter(cps[k]) and !isNumber(cps[k])) k += 1;
+            if (k > j) {
+                while (k < n and (cps[k] == '\r' or cps[k] == '\n' or cps[k] == '/')) k += 1;
+                return k;
+            }
+        }
+
+        // 4-6: whitespace runs (the qwen2 tail).
+        if (isWs(c0)) {
+            var e = i;
+            var last_rn: ?usize = null;
+            while (e < n and isWs(cps[e])) : (e += 1) {
+                if (cps[e] == '\r' or cps[e] == '\n') last_rn = e;
+            }
+            if (last_rn) |lr| return lr + 1; // \s*[\r\n]+
+            if (e == n) return e; // \s+(?!\S) at end of text
+            if (e - i >= 2) return e - 1; // \s+(?!\S) backs off one
+            return e; // \s+
+        }
+        return i + 1; // never loop forever
     }
 
     /// End index (exclusive) of the tekken (Mistral) pretoken starting at `i`.
@@ -2064,6 +2144,40 @@ test "unigram tokenizer.json matches HF tokenizers" {
         try std.testing.expectEqual(want.len, out.items.len);
         for (want, out.items) |w, g| try std.testing.expectEqual(@as(u32, @intCast(w.integer)), g);
     }
+}
+
+// Muse Glimmer's GGUF tokenizer (`tokenizer.ggml.pre == "llama4"`, GPT-4o
+// pattern with `llama4` names): golden ids from HF `tokenizers` on the same
+// tokenizer.json, with no special tokens. Skipped when the model file is absent.
+test "muse glimmer gguf tokenizer matches HF tokenizers" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const path = "/mnt/watch/models/llm/TheDrummer/Amuse-Glummer-30B-v1-GGUF/TheDrummer_Amuse-Glummer-30B-v1-Q4_K_M.gguf";
+    // Self-skip rather than go through `test_gate`: that lives outside tp_core.
+    if (!build_options.integration) return error.SkipZigTest;
+    std.Io.Dir.cwd().access(io, path, .{}) catch return error.SkipZigTest;
+
+    var g = try gguf_mod.Gguf.open(gpa, io, path);
+    defer g.deinit();
+    var tok = try Tokenizer.initFromGguf(gpa, &g);
+    defer tok.deinit();
+
+    try std.testing.expectEqual(Pretok.llama4, tok.pretok);
+    try std.testing.expectEqual(@as(u32, 200008), tok.turn_end); // <|eot|>
+    try std.testing.expectEqual(@as(u32, 200000), tok.bos.?);
+    try std.testing.expectEqual(@as(u32, 200001), tok.eos.?);
+
+    try expectEncode(&tok, "Hi", &.{25181});
+    try expectEncode(
+        &tok,
+        "Hello world! 12345 can't foo/bar\n\n  x",
+        &.{ 19873, 3817, 13, 220, 7235, 2127, 12337, 31360, 94889, 368, 220, 831 },
+    );
+    try expectEncode(
+        &tok,
+        "What is 2+2? Reply with just the number.",
+        &.{ 3668, 373, 220, 30, 23, 30, 43, 37081, 517, 1910, 290, 1416, 26 },
+    );
 }
 
 test "decode round trips" {
